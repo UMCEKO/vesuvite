@@ -252,7 +252,7 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let backend = crate::backend::backend()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let buffer = backend.create_buffer(MemoryKind::Upload, MemoryPool::Upload, bytes, false, false).ok()?;
+        let buffer = backend.create_buffer(MemoryKind::UploadCard, MemoryPool::Upload, bytes, false, false).ok()?;
         let Some(data) = backend.buffer_mapped_ptr(buffer) else {
             backend.destroy_buffer(buffer);
             return None;

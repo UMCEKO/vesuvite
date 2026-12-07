@@ -6,7 +6,8 @@ use larp_gpu_abi::{
     AccelStructCopyMode, AccelStructHandle, AccelStructInputs, AccelStructLevel,
     AccelStructPrebuildInfo, BackendResult, Box3d, BufferBarrier, BufferId, BufferSrvDesc,
     BufferUavDesc, CardComparePassDesc, CardFetchPassDesc, CbvDesc, ClearValue, CmdListHandle,
-    CmdSigHandle, ComputePipelineDesc, DescHeapHandle, DescHeapInfo, DescHeapKind,
+    CmdSigHandle, ComputePipelineDesc, CopyBufferRegion, DescHeapHandle, DescHeapInfo,
+    DescHeapKind,
     DeviceCapabilities, DsvDesc, DxgiFormat, FenceHandle, FrameGenCaps, FrameGenCreateDesc,
     FrameGenEvalDesc, FrameGenHandle, GlobalBarrier, GraphicsPipelineDesc, HeapId, HostBackend,
     ImageId, ImageSrvDesc, ImageUavDesc, IndexBufferView, IndirectClampParams, IndirectKind,
@@ -775,6 +776,16 @@ impl HostBackend for VulkanBackend {
     ) {
         self.cmd
             .cmd_copy_buffer_region(cmd, dst, dst_offset, src, src_offset, bytes);
+    }
+
+    fn cmd_copy_buffer_regions(
+        &self,
+        cmd: CmdListHandle,
+        dst: BufferId,
+        src: BufferId,
+        regions: &[CopyBufferRegion],
+    ) {
+        self.cmd.cmd_copy_buffer_regions(cmd, dst, src, regions);
     }
 
     fn cmd_copy_image_whole(&self, cmd: CmdListHandle, dst: ImageId, src: ImageId) {

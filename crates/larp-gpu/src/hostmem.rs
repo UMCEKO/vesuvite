@@ -184,9 +184,10 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn place_of_kind(kind: larp_gpu_abi::MemoryKind) -> Place {
+pub(crate) fn place_of_kind(kind: larp_gpu_abi::MemoryKind, has_rebar: bool) -> Place {
     match kind {
         larp_gpu_abi::MemoryKind::Card | larp_gpu_abi::MemoryKind::CardMapped => Place::Card,
+        larp_gpu_abi::MemoryKind::UploadCard if has_rebar => Place::Card,
         _ => Place::Pc,
     }
 }
@@ -521,4 +522,23 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{Place, place_of_kind};
+    use larp_gpu_abi::MemoryKind;
+
+    #[test]
+    fn place_of_kind_accounts_rebar_upload_card_as_card() {
+        for has_rebar in [false, true] {
+            assert_eq!(place_of_kind(MemoryKind::Card, has_rebar), Place::Card);
+            assert_eq!(place_of_kind(MemoryKind::CardMapped, has_rebar), Place::Card);
+            assert_eq!(place_of_kind(MemoryKind::Upload, has_rebar), Place::Pc);
+            assert_eq!(place_of_kind(MemoryKind::ReadBack, has_rebar), Place::Pc);
+            assert_eq!(place_of_kind(MemoryKind::Shared, has_rebar), Place::Pc);
+        }
+        assert_eq!(place_of_kind(MemoryKind::UploadCard, true), Place::Card);
+        assert_eq!(place_of_kind(MemoryKind::UploadCard, false), Place::Pc);
+    }
 }

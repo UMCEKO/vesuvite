@@ -148,6 +148,13 @@ pub enum LatencyMarkerKind {
     PresentEnd = 5,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct CopyBufferRegion {
+    pub dst_offset: u64,
+    pub src_offset: u64,
+    pub size: u64,
+}
+
 pub trait HostBackend: Send + Sync + 'static {
     fn capabilities(&self) -> DeviceCapabilities;
     fn format_supports_rt_uav(&self, format: DxgiFormat) -> bool;
@@ -475,6 +482,17 @@ pub trait HostBackend: Send + Sync + 'static {
         src_offset: u64,
         bytes: u64,
     );
+    fn cmd_copy_buffer_regions(
+        &self,
+        cmd: CmdListHandle,
+        dst: BufferId,
+        src: BufferId,
+        regions: &[CopyBufferRegion],
+    ) {
+        for r in regions {
+            self.cmd_copy_buffer_region(cmd, dst, r.dst_offset, src, r.src_offset, r.size);
+        }
+    }
     fn cmd_copy_image_whole(&self, cmd: CmdListHandle, dst: ImageId, src: ImageId);
     fn cmd_copy_buffer_whole(&self, cmd: CmdListHandle, dst: BufferId, src: BufferId);
     fn cmd_copy_texture_region(

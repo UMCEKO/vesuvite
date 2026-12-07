@@ -10810,7 +10810,11 @@ mod linux {
                 return false;
             }
             static TRACE_OPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let group_base_ud = if kind == 2 && max == 1 && count.is_none() {
+            let bound = (indirect_kind == IndirectKind::Dispatch)
+                .then(|| p.stages.first())
+                .flatten()
+                .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            let group_base_ud = if indirect_kind == IndirectKind::Dispatch && max == 1 && count.is_none() {
                 p.stages.first().and_then(|s| {
                     s.spv
                         .user_data
@@ -10821,10 +10825,7 @@ mod linux {
             } else {
                 None
             };
-            let exempt = group_base_ud
-                .and(p.stages.first())
-                .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-            if let Some((dword, uses_bda)) = group_base_ud.filter(|_| exempt.is_none()) {
+            if let Some((dword, uses_bda)) = group_base_ud.filter(|_| bound.is_none()) {
                 let bytes = u64::from(stride) * u64::from(max.max(1));
                 let Some((arg_buf, arg_off)) =
                     crate::memory::host_buffer(list, arguments, bytes, Ask::sized(Who::Indirect, bytes))
@@ -10898,16 +10899,10 @@ mod linux {
                 DISPATCHED.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
-            let ready = if kind == 2 {
-                self.bind(list, p, true)
-            } else {
-                self.prepare_graphics(list, kind == 1)
-            };
-            if !ready {
-                return false;
-            }
             let bytes = u64::from(stride) * u64::from(max.max(1));
-            let Some((arg_buf, arg_off)) = crate::memory::host_buffer(list, arguments, bytes, Ask::sized(Who::Indirect, bytes)) else {
+            let Some((arg_buf, arg_off)) =
+                crate::memory::host_buffer(list, arguments, bytes, Ask::sized(Who::Indirect, bytes))
+            else {
                 return false;
             };
             let count_buf = match count {
@@ -10920,6 +10915,41 @@ mod linux {
             let Some(sig) = self.cmd_sig(backend, kind, stride, indirect_kind) else {
                 return false;
             };
+            let direct_compute = crate::indirect::can_dispatch_indirect_direct(
+                indirect_kind,
+                bound,
+                count_buf.is_some(),
+                max,
+                backend.capabilities().max_compute_work_group_count,
+            );
+            #[cfg(feature = "diagnostics")]
+            if direct_compute
+                && let Some(budget_va) = list.indirect_budget_va()
+            {
+                let tag = p
+                    .stages
+                    .first()
+                    .and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok())
+                    .unwrap_or(u32::MAX);
+                let mut checked = false;
+                let step = u64::from(stride.max(12));
+                for i in 0..u64::from(max) {
+                    if let Some(rec_off) = arg_off.checked_add(i * step) {
+                        checked |= crate::indirect::record_check(list.list, budget_va, (arg_buf, rec_off), tag);
+                    }
+                }
+                if checked {
+                    self.host_compute_lost();
+                }
+            }
+            let ready = if kind == 2 {
+                self.bind(list, p, true)
+            } else {
+                self.prepare_graphics(list, kind == 1)
+            };
+            if !ready {
+                return false;
+            }
             if *TRACE_OPS.get_or_init(|| std::env::var("LARP_TRACE_OPS").is_ok_and(|v| v == "1")) {
                 list.note_pipeline(&format!("[indirect kind={} max={} stride={} count={}]", kind, max, stride, count.is_some()));
             }
@@ -10935,22 +10965,8 @@ mod linux {
             if crate::host::breadcrumbs_on() {
                 backend.cmd_set_marker(list.list, &format!("indirect:{} k={kind} max={max}", p.name));
             }
-            let direct_compute = kind == 2
-                && max == 1
-                && count.is_none()
-                && p.stages
-                    .first()
-                    .and_then(|s| crate::indirect::bounded(s.shader.hash.as_str()))
-                    .is_some_and(|b| {
-                        matches!(
-                            b,
-                            crate::indirect::Bound::Writer
-                                | crate::indirect::Bound::Screen
-                                | crate::indirect::Bound::Cpu
-                        )
-                    });
             if direct_compute {
-                backend.cmd_execute_indirect_direct(list.list, sig, max, arg_buf, arg_off, count_buf);
+                backend.cmd_execute_indirect_direct(list.list, sig, max, arg_buf, arg_off, None);
             } else {
                 backend.cmd_execute_indirect(list.list, sig, max, arg_buf, arg_off, count_buf);
             }

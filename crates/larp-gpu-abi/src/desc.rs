@@ -154,6 +154,8 @@ pub enum MemoryKind {
     ReadBack = 2,
     Shared = 3,
     CardMapped = 4,
+    /// Host-visible device-local ReBAR upload memory; falls back to `Upload` when unavailable or < 1 GiB.
+    UploadCard = 5,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -204,7 +206,7 @@ pub enum ShaderTarget {
     Spirv,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct DeviceCapabilities {
     pub shader_target: ShaderTarget,
     pub mesh_shaders: bool,
@@ -224,6 +226,33 @@ pub struct DeviceCapabilities {
     pub supports_dlss: bool,
     pub supports_dlss_fg: bool,
     pub supports_low_latency: bool,
+    pub max_compute_work_group_count: [u32; 3],
+}
+
+impl Default for DeviceCapabilities {
+    fn default() -> Self {
+        Self {
+            shader_target: ShaderTarget::Dxil,
+            mesh_shaders: false,
+            depth_bounds: false,
+            raytracing_tier: 0,
+            tiled_resources_tier: 0,
+            relaxed_format_casting: false,
+            byte_offset_views: false,
+            max_wave_size: 0,
+            view_heap_limit: 0,
+            is_amd: false,
+            is_nvidia: false,
+            is_lavapipe: false,
+            timestamp_period_ns: 0.0,
+            supports_descriptor_buffer: false,
+            supports_hdr10: false,
+            supports_dlss: false,
+            supports_dlss_fg: false,
+            supports_low_latency: false,
+            max_compute_work_group_count: [65535, 65535, 65535],
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -258,3 +287,16 @@ pub struct IndexBufferView {
     pub format: DxgiFormat,
 }
 const _: () = assert!(size_of::<IndexBufferView>() == 16);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_capabilities_default_workgroup_count() {
+        let caps = DeviceCapabilities::default();
+        assert_eq!(caps.max_compute_work_group_count, [65535, 65535, 65535]);
+        assert_eq!(caps.shader_target, ShaderTarget::Dxil);
+        assert_eq!(MemoryKind::UploadCard as u8, 5);
+    }
+}

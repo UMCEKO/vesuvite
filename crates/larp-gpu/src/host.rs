@@ -15784,9 +15784,9 @@ mod linux {
     use std::time::Instant;
 
     use larp_gpu_abi::{
-        AccelStructHandle, BackendResult, BufferId, CmdListHandle, DeviceCapabilities, DxgiFormat, FenceHandle,
-        HeapId, HostBackend, ImageId, MemoryKind, MemoryPool, PipelineId, PlacedSubresourceFootprint, QueueKind,
-        SwapchainHandle,
+        AccelStructHandle, BackendResult, BufferId, CmdListHandle, CopyBufferRegion, DeviceCapabilities, DxgiFormat,
+        FenceHandle, HeapId, HostBackend, ImageId, MemoryKind, MemoryPool, PipelineId, PlacedSubresourceFootprint,
+        QueueKind, SwapchainHandle,
     };
 
     static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -16027,6 +16027,102 @@ mod linux {
 
         fn clear(&mut self) {
             self.0.clear();
+        }
+    }
+
+    pub(crate) struct CopyRegionBatcher {
+        pair: Option<(BufferId, BufferId)>,
+        regions: Vec<CopyBufferRegion>,
+    }
+
+    impl CopyRegionBatcher {
+        pub(crate) fn new() -> Self {
+            Self { pair: None, regions: Vec::new() }
+        }
+
+        pub(crate) fn push<F>(&mut self, dst: BufferId, src: BufferId, region: CopyBufferRegion, emit: &mut F)
+        where
+            F: FnMut(BufferId, BufferId, &[CopyBufferRegion]),
+        {
+            if region.size == 0 {
+                return;
+            }
+            if self.pair != Some((dst, src)) {
+                self.flush(emit);
+                self.pair = Some((dst, src));
+            }
+            self.regions.push(region);
+        }
+
+        pub(crate) fn flush<F>(&mut self, emit: &mut F)
+        where
+            F: FnMut(BufferId, BufferId, &[CopyBufferRegion]),
+        {
+            if let Some((dst, src)) = self.pair.take()
+                && !self.regions.is_empty()
+            {
+                emit(dst, src, &self.regions);
+            }
+            self.regions.clear();
+        }
+    }
+
+    #[inline]
+    fn can_sweep_retired(v: u64, copy_v: u64, done: u64, copy_done: u64) -> bool {
+        v <= done && copy_v <= copy_done
+    }
+
+    #[inline]
+    fn sparse_needs_copy_bridge(pending_copy: u64, waited_copy: u64) -> bool {
+        pending_copy > waited_copy
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CopySyncInput {
+        phase_count: usize,
+        sparse_sent: u64,
+        sparse_waited: u64,
+        prior_gfx_value: u64,
+        has_unwaited_copy: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CopySyncPlan {
+        submit_copy: bool,
+        wait_sparse: Option<u64>,
+        wait_prior_gfx: Option<u64>,
+        leading_waw_barrier: bool,
+        inter_phase_barrier: bool,
+        gfx_wait_copy: bool,
+    }
+
+    impl CopySyncPlan {
+        fn combined_gfx_wait(self) -> Option<u64> {
+            match (self.wait_sparse, self.wait_prior_gfx) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        }
+    }
+
+    fn plan_copy_sync(input: CopySyncInput) -> CopySyncPlan {
+        if input.phase_count == 0 {
+            return CopySyncPlan {
+                submit_copy: false,
+                wait_sparse: None,
+                wait_prior_gfx: None,
+                leading_waw_barrier: false,
+                inter_phase_barrier: false,
+                gfx_wait_copy: false,
+            };
+        }
+        CopySyncPlan {
+            submit_copy: true,
+            wait_sparse: (input.sparse_sent > input.sparse_waited).then_some(input.sparse_sent),
+            wait_prior_gfx: (input.prior_gfx_value > 0).then_some(input.prior_gfx_value),
+            leading_waw_barrier: input.has_unwaited_copy,
+            inter_phase_barrier: input.phase_count > 1,
+            gfx_wait_copy: true,
         }
     }
 
@@ -16635,13 +16731,21 @@ mod linux {
     unsafe impl Send for CardUploadRing {}
 
     #[derive(Default)]
+    struct CopyQueueBatch {
+        cmd: Option<CmdListHandle>,
+        fence_val: Option<u64>,
+        held: Vec<Box<dyn std::any::Any + Send>>,
+        copy_send_stats: (u64, u64),
+        small_send_stats: (u64, u64),
+    }
+
+    #[derive(Default)]
     struct SideSendBatch {
         cmd: Option<CmdListHandle>,
         held: Vec<Box<dyn std::any::Any + Send>>,
         card_seq: Option<u64>,
         card_ring_reserve: Option<RingReserve>,
         card_sync_stats: (u64, u64),
-        copy_send_stats: (u64, u64),
         small_send_stats: (u64, u64),
         object_hosts: Vec<Arc<crate::resource::HostTexture>>,
     }
@@ -16650,6 +16754,7 @@ mod linux {
     struct InFlightSubmit {
         fence_val: u64,
         submission: u64,
+        copy_cmd: Option<CmdListHandle>,
         side_cmd: Option<CmdListHandle>,
         behind_cmd: Option<CmdListHandle>,
         detached: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
@@ -16742,15 +16847,24 @@ mod linux {
         sync_config: SyncConfig,
         fence: FenceHandle,
         fence_value: AtomicU64,
+        copy_fence: FenceHandle,
+        copy_fence_value: AtomicU64,
+        gfx_submitted_value: AtomicU64,
+        gfx_waited_copy: AtomicU64,
+        sparse_fence_value: AtomicU64,
+        sparse_waited_by_copy: AtomicU64,
+        tiles_sent: AtomicU64,
+        tiles_waited: AtomicU64,
         present_seq: AtomicU64,
         swapchain: Mutex<Option<SwapchainState>>,
-        retired_buffers: Mutex<VecDeque<(u64, u64, BufferId)>>,
+        retired_buffers: Mutex<VecDeque<(u64, u64, u64, BufferId)>>,
         retired_images: Mutex<VecDeque<(u64, u64, ImageId)>>,
-        retired_heaps: Mutex<VecDeque<(u64, u64, HeapId)>>,
+        retired_heaps: Mutex<VecDeque<(u64, u64, u64, HeapId)>>,
         retired_pipelines: Mutex<VecDeque<(u64, u64, PipelineId)>>,
         retired_accel_structs: Mutex<VecDeque<(u64, u64, AccelStructHandle)>>,
         retired_cmd_lists: Mutex<VecDeque<(u64, CmdListHandle)>>,
-        retired_objects: Mutex<VecDeque<(u64, Retired)>>,
+        retired_copy_cmd_lists: Mutex<VecDeque<(u64, CmdListHandle)>>,
+        retired_objects: Mutex<VecDeque<(u64, u64, Retired)>>,
         last_queue: Mutex<(Option<QueueKind>, bool)>,
         submit_lock: Mutex<()>,
         execute_lock: Mutex<()>,
@@ -16784,6 +16898,14 @@ mod linux {
                     return None;
                 }
             };
+            let copy_fence = match backend.create_fence(0) {
+                Ok(f) => f,
+                Err(e) => {
+                    backend.destroy_fence(fence);
+                    tracing::error!(error = %e, "host: failed to create copy timeline fence");
+                    return None;
+                }
+            };
             tracing::info!(
                 descriptor_slots,
                 frame_latency = sync_config.frame_latency,
@@ -16802,6 +16924,14 @@ mod linux {
                 sync_config,
                 fence,
                 fence_value: AtomicU64::new(0),
+                copy_fence,
+                copy_fence_value: AtomicU64::new(0),
+                gfx_submitted_value: AtomicU64::new(0),
+                gfx_waited_copy: AtomicU64::new(0),
+                sparse_fence_value: AtomicU64::new(0),
+                sparse_waited_by_copy: AtomicU64::new(0),
+                tiles_sent: AtomicU64::new(0),
+                tiles_waited: AtomicU64::new(0),
                 present_seq: AtomicU64::new(0),
                 swapchain: Mutex::new(None),
                 retired_buffers: Mutex::new(VecDeque::new()),
@@ -16810,6 +16940,7 @@ mod linux {
                 retired_pipelines: Mutex::new(VecDeque::new()),
                 retired_accel_structs: Mutex::new(VecDeque::new()),
                 retired_cmd_lists: Mutex::new(VecDeque::new()),
+                retired_copy_cmd_lists: Mutex::new(VecDeque::new()),
                 retired_objects: Mutex::new(VecDeque::new()),
                 last_queue: Mutex::new((None, false)),
                 submit_lock: Mutex::new(()),
@@ -16864,14 +16995,16 @@ mod linux {
         fn retire_object(&self, obj: Retired) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            self.retired_objects.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, obj));
+            let copy_v = self.copy_fence_value.load(Ordering::Acquire);
+            self.retired_objects.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, copy_v, obj));
         }
 
         pub(crate) fn retire_buffer(&self, id: BufferId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            let copy_v = self.copy_fence_value.load(Ordering::Acquire);
             let pf = self.present_seq.load(Ordering::Acquire).saturating_add(self.retire_present_lag);
-            self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
+            self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, copy_v, pf, id));
         }
 
         pub(crate) fn retire_image(&self, id: ImageId) {
@@ -16891,8 +17024,9 @@ mod linux {
         pub(crate) fn retire_heap(&self, id: HeapId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            let copy_v = self.copy_fence_value.load(Ordering::Acquire);
             let pf = self.present_seq.load(Ordering::Acquire).saturating_add(self.retire_present_lag);
-            self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
+            self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, copy_v, pf, id));
         }
 
         pub(crate) fn retire_pipeline(&self, id: PipelineId) {
@@ -16904,11 +17038,20 @@ mod linux {
 
         pub(crate) fn sweep_retired(&self) {
             let done = self.completed_fence_value();
+            let copy_done = self.backend.fence_completed_value(self.copy_fence);
             let cur_pf = self.present_seq.load(Ordering::Acquire);
             {
                 let mut cmds = self.retired_cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
                 while cmds.front().is_some_and(|&(v, _)| v <= done) {
                     if let Some((_, cmd)) = cmds.pop_front() {
+                        self.backend.destroy_cmd_list(cmd);
+                    }
+                }
+            }
+            {
+                let mut copy_cmds = self.retired_copy_cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+                while copy_cmds.front().is_some_and(|&(v, _)| v <= copy_done) {
+                    if let Some((_, cmd)) = copy_cmds.pop_front() {
                         self.backend.destroy_cmd_list(cmd);
                     }
                 }
@@ -16931,8 +17074,10 @@ mod linux {
             }
             {
                 let mut bufs = self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner());
-                while bufs.front().is_some_and(|&(v, pf, _)| v <= done && pf <= cur_pf) {
-                    if let Some((_, _, id)) = bufs.pop_front() {
+                while bufs.front().is_some_and(|&(v, copy_v, pf, _)| {
+                    can_sweep_retired(v, copy_v, done, copy_done) && pf <= cur_pf
+                }) {
+                    if let Some((_, _, _, id)) = bufs.pop_front() {
                         self.backend.destroy_buffer(id);
                     }
                 }
@@ -16947,8 +17092,10 @@ mod linux {
             }
             {
                 let mut heaps = self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner());
-                while heaps.front().is_some_and(|&(v, pf, _)| v <= done && pf <= cur_pf) {
-                    if let Some((_, _, id)) = heaps.pop_front() {
+                while heaps.front().is_some_and(|&(v, copy_v, pf, _)| {
+                    can_sweep_retired(v, copy_v, done, copy_done) && pf <= cur_pf
+                }) {
+                    if let Some((_, _, _, id)) = heaps.pop_front() {
                         self.backend.destroy_heap(id);
                     }
                 }
@@ -16956,8 +17103,11 @@ mod linux {
             let expired: Vec<Retired> = {
                 let mut objs = self.retired_objects.lock().unwrap_or_else(|e| e.into_inner());
                 let mut out = Vec::new();
-                while objs.front().is_some_and(|&(v, _)| v <= done) {
-                    if let Some((_, obj)) = objs.pop_front() {
+                while objs
+                    .front()
+                    .is_some_and(|&(v, copy_v, _)| can_sweep_retired(v, copy_v, done, copy_done))
+                {
+                    if let Some((_, _, obj)) = objs.pop_front() {
                         out.push(obj);
                     }
                 }
@@ -16981,6 +17131,10 @@ mod linux {
         pub(crate) fn wait_idle(&self) {
             PROF_WAIT_IDLE_CNT.fetch_add(1, Ordering::Relaxed);
             let wt = Instant::now();
+            let cv = self.copy_fence_value.load(Ordering::Acquire);
+            if cv > 0 {
+                self.wait_copy_fence(cv);
+            }
             let v = self.fence_value.load(Ordering::Acquire);
             if v > 0 {
                 self.wait_fence_raw(v);
@@ -17120,6 +17274,9 @@ mod linux {
         }
 
         fn finish_entry_work(&self, entry: &mut InFlightSubmit) {
+            if let Some(c) = entry.copy_cmd.take() {
+                self.backend.destroy_cmd_list(c);
+            }
             if let Some(s) = entry.side_cmd.take() {
                 self.backend.destroy_cmd_list(s);
             }
@@ -17166,9 +17323,19 @@ mod linux {
                     && let Some(rb) = self.read_back_buffer(MemoryPool::Upload, total)
                 {
                     if let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) {
+                        let mut batcher = CopyRegionBatcher::new();
+                        let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+                            self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+                        };
                         for (sh, _, _, from, n, off) in &spans {
-                            self.backend.cmd_copy_buffer_region(cmd, rb, *off, sh.buffer, *from as u64, *n as u64);
+                            batcher.push(
+                                rb,
+                                sh.buffer,
+                                CopyBufferRegion { dst_offset: *off, src_offset: *from as u64, size: *n as u64 },
+                                &mut emit,
+                            );
                         }
+                        batcher.flush(&mut emit);
                         if vk_stats_on() {
                             COPY_STAT_CARD_FETCH_CNT.fetch_add(spans.len() as u64, Ordering::Relaxed);
                             COPY_STAT_CARD_FETCH_BYTES.fetch_add(total, Ordering::Relaxed);
@@ -17297,37 +17464,165 @@ mod linux {
             ok
         }
 
-        pub(crate) fn submit(&self, queue: QueueKind, lists: &[CmdListHandle]) -> BackendResult<u64> {
+        fn submit_graphics_raw(
+            &self,
+            queue: QueueKind,
+            lists: &[CmdListHandle],
+            wait_copy: bool,
+            track_gfx_work: bool,
+        ) -> BackendResult<u64> {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let cur = self.fence_value.load(Ordering::Acquire);
             let next = cur + 1;
             let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
-            let wait_pair = [(self.fence, cur)];
             let (prev_q, was_sparse) = *last_q;
-            let need_wait = cur > 0 && (was_sparse || prev_q.is_some_and(|prev| prev != queue));
-            let waits: &[(FenceHandle, u64)] = if need_wait { &wait_pair } else { &[] };
+            let need_fence_wait = cur > 0 && (was_sparse || prev_q.is_some_and(|prev| prev != queue));
+            let pending_copy = self.copy_fence_value.load(Ordering::Acquire);
+            let waited_copy = self.gfx_waited_copy.load(Ordering::Acquire);
+            let need_copy_wait = wait_copy && queue == QueueKind::Graphics && pending_copy > waited_copy;
+            let mut wait_buf = [(self.fence, 0u64); 2];
+            let mut wait_len = 0usize;
+            if need_fence_wait {
+                wait_buf[wait_len] = (self.fence, cur);
+                wait_len += 1;
+            }
+            if need_copy_wait {
+                wait_buf[wait_len] = (self.copy_fence, pending_copy);
+                wait_len += 1;
+            }
             let st = Instant::now();
-            let submit_res = self.backend.queue_submit(queue, lists, waits, &[(self.fence, next)]);
+            let submit_res = self.backend.queue_submit(queue, lists, &wait_buf[..wait_len], &[(self.fence, next)]);
             PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
             submit_res?;
             self.fence_value.store(next, Ordering::Release);
+            if queue == QueueKind::Graphics {
+                if track_gfx_work {
+                    self.gfx_submitted_value.store(next, Ordering::Release);
+                }
+                if need_copy_wait {
+                    self.gfx_waited_copy.store(pending_copy, Ordering::Release);
+                }
+            }
             *last_q = (Some(queue), false);
             Ok(next)
         }
 
+        pub(crate) fn submit(&self, queue: QueueKind, lists: &[CmdListHandle]) -> BackendResult<u64> {
+            self.submit_graphics_raw(queue, lists, true, true)
+        }
+
+        fn wait_copy_fence(&self, value: u64) {
+            if value == 0 || self.backend.fence_completed_value(self.copy_fence) >= value {
+                return;
+            }
+            if let Err(e) = self.backend.fence_wait_cpu(self.copy_fence, value, 5_000_000_000) {
+                tracing::error!(copy_fence = value, error = %e, "host: copy fence_wait_cpu error");
+            }
+        }
+
+        #[inline]
+        fn has_unwaited_copy(&self) -> bool {
+            self.copy_fence_value.load(Ordering::Acquire) > self.gfx_waited_copy.load(Ordering::Acquire)
+        }
+
+        fn submit_copy(
+            &self,
+            cmd: CmdListHandle,
+            phase_count: usize,
+            had_leading_waw: bool,
+        ) -> BackendResult<Option<u64>> {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let sparse_sent = self.sparse_fence_value.load(Ordering::Acquire);
+            let sparse_waited = self.sparse_waited_by_copy.load(Ordering::Acquire);
+            let prior_gfx_value = self.gfx_submitted_value.load(Ordering::Acquire);
+            let pending_copy = self.copy_fence_value.load(Ordering::Acquire);
+            let waited_copy = self.gfx_waited_copy.load(Ordering::Acquire);
+            let has_unwaited_copy = pending_copy > waited_copy;
+            let plan = plan_copy_sync(CopySyncInput {
+                phase_count,
+                sparse_sent,
+                sparse_waited,
+                prior_gfx_value,
+                has_unwaited_copy,
+            });
+            if !plan.submit_copy {
+                return Ok(None);
+            }
+            let next_copy = pending_copy + 1;
+            let mut wait_buf = [(self.fence, 0u64); 2];
+            let mut wait_len = 0usize;
+            if let Some(gfx_wait) = plan.combined_gfx_wait() {
+                wait_buf[wait_len] = (self.fence, gfx_wait);
+                wait_len += 1;
+            }
+            if plan.leading_waw_barrier && !had_leading_waw {
+                wait_buf[wait_len] = (self.copy_fence, pending_copy);
+                wait_len += 1;
+            }
+            let st = Instant::now();
+            let submit_res = self.backend.queue_submit(
+                QueueKind::Copy,
+                &[cmd],
+                &wait_buf[..wait_len],
+                &[(self.copy_fence, next_copy)],
+            );
+            PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            submit_res?;
+            if plan.gfx_wait_copy {
+                self.copy_fence_value.store(next_copy, Ordering::Release);
+            }
+            if let Some(sv) = plan.wait_sparse {
+                self.sparse_waited_by_copy.fetch_max(sv, Ordering::Release);
+                let tiles = self.tiles_sent.load(Ordering::Acquire);
+                if tiles > self.tiles_waited.load(Ordering::Acquire) && sv >= tiles {
+                    self.tiles_waited.store(tiles, Ordering::Release);
+                    crate::pieces::copies_waited();
+                }
+            }
+            Ok(Some(next_copy))
+        }
+
         pub(crate) fn bind_sparse(&self, queue: QueueKind, ops: &[larp_gpu_abi::SparseBindOp]) -> BackendResult<u64> {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let cur = self.fence_value.load(Ordering::Acquire);
-            let next = cur + 1;
+            let mut cur = self.fence_value.load(Ordering::Acquire);
             let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let pending_copy = self.copy_fence_value.load(Ordering::Acquire);
+            let waited_copy = self.gfx_waited_copy.load(Ordering::Acquire);
+            if sparse_needs_copy_bridge(pending_copy, waited_copy) {
+                let bridge_v = cur + 1;
+                let mut wait_buf = [(self.fence, 0u64); 2];
+                let mut wait_len = 0usize;
+                if cur > 0 {
+                    wait_buf[wait_len] = (self.fence, cur);
+                    wait_len += 1;
+                }
+                wait_buf[wait_len] = (self.copy_fence, pending_copy);
+                wait_len += 1;
+                self.backend.queue_submit(
+                    QueueKind::Graphics,
+                    &[],
+                    &wait_buf[..wait_len],
+                    &[(self.fence, bridge_v)],
+                )?;
+                self.fence_value.store(bridge_v, Ordering::Release);
+                self.gfx_submitted_value.store(bridge_v, Ordering::Release);
+                self.gfx_waited_copy.store(pending_copy, Ordering::Release);
+                *last_q = (Some(QueueKind::Graphics), false);
+                cur = bridge_v;
+            }
+            let next = cur + 1;
             let wait = (cur > 0).then_some((self.fence, cur));
             self.backend.queue_bind_sparse(queue, ops, wait, Some((self.fence, next)))?;
             self.fence_value.store(next, Ordering::Release);
+            self.sparse_fence_value.store(next, Ordering::Release);
             *last_q = (Some(queue), true);
             Ok(next)
         }
 
-        pub(crate) fn geometry_tiles_sent(&self) {}
+        pub(crate) fn geometry_tiles_sent(&self) {
+            let v = self.sparse_fence_value.load(Ordering::Acquire);
+            self.tiles_sent.fetch_max(v, Ordering::Release);
+        }
 
         fn submit_cmd_async(&self, cmd: CmdListHandle) -> bool {
             if let Err(e) = self.backend.close_cmd_list(cmd) {
@@ -17335,7 +17630,7 @@ mod linux {
                 self.backend.destroy_cmd_list(cmd);
                 return false;
             }
-            match self.submit(QueueKind::Graphics, &[cmd]) {
+            match self.submit_graphics_raw(QueueKind::Graphics, &[cmd], false, false) {
                 Ok(v) => {
                     self.retired_cmd_lists
                         .lock()
@@ -17372,7 +17667,8 @@ mod linux {
                     }
                     return (0, 0);
                 }
-                self.backend.cmd_copy_buffer_region(cmd, c.to, c.at, c.from.id(), c.offset, c.len);
+                let region = CopyBufferRegion { dst_offset: c.at, src_offset: c.offset, size: c.len };
+                self.backend.cmd_copy_buffer_regions(cmd, c.to, c.from.id(), std::slice::from_ref(&region));
                 COPY_BYTES.fetch_add(c.len, Ordering::Relaxed);
                 return (1, c.len);
             }
@@ -17423,10 +17719,15 @@ mod linux {
             let mut written: FastMap<BufferId, CopySpans> = FastMap::default();
             let mut waw_barriers = 0u64;
             let mut total_bytes = 0u64;
+            let mut batcher = CopyRegionBatcher::new();
+            let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+                self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+            };
             for run in &runs {
                 let end = run.at.saturating_add(run.len);
                 let spans = written.entry(run.to).or_default();
                 if spans.meets(run.at, end) {
+                    batcher.flush(&mut emit);
                     let waw = BufferBarrier {
                         sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
                         access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_DEST.0],
@@ -17439,10 +17740,16 @@ mod linux {
                     spans.clear();
                 }
                 spans.add(run.at, end);
-                self.backend.cmd_copy_buffer_region(cmd, run.to, run.at, run.from, run.offset, run.len);
+                batcher.push(
+                    run.to,
+                    run.from,
+                    CopyBufferRegion { dst_offset: run.at, src_offset: run.offset, size: run.len },
+                    &mut emit,
+                );
                 COPY_BYTES.fetch_add(run.len, Ordering::Relaxed);
                 total_bytes = total_bytes.saturating_add(run.len);
             }
+            batcher.flush(&mut emit);
             if vk_stats_on() {
                 if deduped > 0 {
                     COPY_STAT_DEDUPED.fetch_add(deduped, Ordering::Relaxed);
@@ -17462,22 +17769,52 @@ mod linux {
             if copies.is_empty() {
                 return;
             }
-            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+            let phase_plan = plan_copy_sync(CopySyncInput {
+                phase_count: 1,
+                sparse_sent: 0,
+                sparse_waited: 0,
+                prior_gfx_value: 0,
+                has_unwaited_copy: self.has_unwaited_copy(),
+            });
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Copy, true) else {
                 tracing::warn!("host: copy_send failed to create command list");
                 return;
             };
-            let before = GlobalBarrier {
-                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
-                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
-            };
-            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+            if phase_plan.leading_waw_barrier {
+                let inter_copy = GlobalBarrier {
+                    sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
+                    access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_DEST.0],
+                };
+                self.backend.cmd_barrier(cmd, &[inter_copy], &[], &[]);
+            }
             let (cnt, bytes) = self.record_copy_ups(cmd, copies);
-            let barrier = GlobalBarrier {
-                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
-                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
-            };
-            self.backend.cmd_barrier(cmd, &[barrier], &[], &[]);
-            self.submit_cmd_async(cmd);
+            if cnt == 0 {
+                let _ = self.backend.close_cmd_list(cmd);
+                self.backend.destroy_cmd_list(cmd);
+                return;
+            }
+            if let Err(e) = self.backend.close_cmd_list(cmd) {
+                tracing::warn!(error = %e, "host: copy_send close failed");
+                self.backend.destroy_cmd_list(cmd);
+                return;
+            }
+            match self.submit_copy(cmd, 1, phase_plan.leading_waw_barrier) {
+                Ok(Some(v)) => {
+                    self.retired_copy_cmd_lists
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back((v, cmd));
+                }
+                Ok(None) => {
+                    self.backend.destroy_cmd_list(cmd);
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "host: copy_send submit failed");
+                    self.backend.destroy_cmd_list(cmd);
+                    return;
+                }
+            }
             if vk_stats_on() && cnt > 0 {
                 COPY_STAT_COPY_SEND_CNT.fetch_add(cnt, Ordering::Relaxed);
                 COPY_STAT_COPY_SEND_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -17808,11 +18145,20 @@ mod linux {
             self.backend.cmd_barrier(cmd, &[before], &[], &[]);
             let mut sync_cnt = 0u64;
             let mut sync_bytes = 0u64;
+            let mut batcher = CopyRegionBatcher::new();
+            let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+                self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+            };
             for &(shadow, staging, _, ranges) in entries {
                 for &(a, b) in ranges {
                     if b > a {
                         let len = (b - a) as u64;
-                        self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, staging, a as u64, len);
+                        batcher.push(
+                            shadow.buffer,
+                            staging,
+                            CopyBufferRegion { dst_offset: a as u64, src_offset: a as u64, size: len },
+                            &mut emit,
+                        );
                         COPY_BYTES.fetch_add(len, Ordering::Relaxed);
                         crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
                         sync_cnt += 1;
@@ -17821,6 +18167,7 @@ mod linux {
                 }
                 crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
             }
+            batcher.flush(&mut emit);
             self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
             self.submit_and_wait_cmd(cmd);
             self.card_send_submitted.fetch_max(seq, Ordering::Release);
@@ -17878,12 +18225,152 @@ mod linux {
             None
         }
 
-        fn record_side_sends(
+        fn record_and_submit_copy_queue(
             &self,
-            object_uploads: Vec<crate::texevents::ObjectUpload>,
             pieces_copies: Vec<CopyUp>,
             small_owned: Vec<crate::shadow::OwnedSend>,
             heap_sends: Option<(Vec<crate::heapfeed::Queued>, BufferId)>,
+        ) -> CopyQueueBatch {
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
+            let mut batch = CopyQueueBatch::default();
+
+            let small_copies: Vec<CopyUp> = small_owned
+                .iter()
+                .map(|send| CopyUp {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    to: send.copy.buffer,
+                    from: send.upload.clone(),
+                    offset: send.offset,
+                    at: 0,
+                    len: send.len,
+                })
+                .collect();
+
+            let heap_copies: Vec<CopyUp> = heap_sends
+                .as_ref()
+                .map(|(queued, buffer)| {
+                    queued
+                        .iter()
+                        .map(|q| CopyUp {
+                            class: CopyClass::Heap,
+                            to: *buffer,
+                            from: q.buffer.clone(),
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let has_pieces = pieces_copies.iter().any(|c| c.len > 0);
+            let has_small = small_copies.iter().any(|c| c.len > 0);
+            let has_heap = heap_copies.iter().any(|c| c.len > 0);
+            let phase_count = usize::from(has_pieces) + usize::from(has_small) + usize::from(has_heap);
+            let phase_plan = plan_copy_sync(CopySyncInput {
+                phase_count,
+                sparse_sent: 0,
+                sparse_waited: 0,
+                prior_gfx_value: 0,
+                has_unwaited_copy: self.has_unwaited_copy(),
+            });
+            if !phase_plan.submit_copy {
+                return batch;
+            }
+
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Copy, true) else {
+                tracing::warn!("host: record_and_submit_copy_queue failed to create Copy command list");
+                return batch;
+            };
+            let inter_phase = GlobalBarrier {
+                sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
+                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_DEST.0],
+            };
+            if phase_plan.leading_waw_barrier {
+                self.backend.cmd_barrier(cmd, &[inter_phase], &[], &[]);
+            }
+            let mut recorded_phases = 0usize;
+
+            if has_pieces {
+                let (cnt, bytes) = self.record_copy_ups(cmd, &pieces_copies);
+                if cnt > 0 {
+                    recorded_phases += 1;
+                }
+                crate::pieces::sent(&pieces_copies);
+                batch.copy_send_stats.0 += cnt;
+                batch.copy_send_stats.1 = batch.copy_send_stats.1.saturating_add(bytes);
+                batch.held.push(Box::new(pieces_copies));
+            }
+
+            if has_small {
+                if phase_plan.inter_phase_barrier && recorded_phases > 0 {
+                    self.backend.cmd_barrier(cmd, &[inter_phase], &[], &[]);
+                }
+                let (cnt, bytes) = self.record_copy_ups(cmd, &small_copies);
+                if cnt > 0 {
+                    recorded_phases += 1;
+                }
+                batch.small_send_stats = (cnt, bytes);
+                drop(small_copies);
+                batch.held.push(Box::new(small_owned));
+            }
+
+            if has_heap {
+                if phase_plan.inter_phase_barrier && recorded_phases > 0 {
+                    self.backend.cmd_barrier(cmd, &[inter_phase], &[], &[]);
+                }
+                let (cnt, bytes) = self.record_copy_ups(cmd, &heap_copies);
+                if cnt > 0 {
+                    recorded_phases += 1;
+                }
+                batch.copy_send_stats.0 += cnt;
+                batch.copy_send_stats.1 = batch.copy_send_stats.1.saturating_add(bytes);
+                drop(heap_copies);
+                if let Some((queued, _)) = heap_sends {
+                    let owned_bufs: Vec<OwnedBuffer> =
+                        queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer).collect();
+                    if !owned_bufs.is_empty() {
+                        batch.held.push(Box::new(owned_bufs));
+                    }
+                }
+            }
+
+            if recorded_phases == 0 {
+                let _ = self.backend.close_cmd_list(cmd);
+                self.backend.destroy_cmd_list(cmd);
+                batch.held.clear();
+                return batch;
+            }
+
+            if let Err(e) = self.backend.close_cmd_list(cmd) {
+                tracing::warn!(error = %e, "host: record_and_submit_copy_queue close failed");
+                self.backend.destroy_cmd_list(cmd);
+                batch.held.clear();
+                return batch;
+            }
+
+            match self.submit_copy(cmd, recorded_phases, phase_plan.leading_waw_barrier) {
+                Ok(Some(v)) => {
+                    batch.cmd = Some(cmd);
+                    batch.fence_val = Some(v);
+                }
+                Ok(None) => {
+                    self.backend.destroy_cmd_list(cmd);
+                    batch.held.clear();
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "host: record_and_submit_copy_queue submit failed");
+                    self.backend.destroy_cmd_list(cmd);
+                    batch.held.clear();
+                }
+            }
+            batch
+        }
+
+        fn record_side_sends(
+            &self,
+            object_uploads: Vec<crate::texevents::ObjectUpload>,
+            small_readback: Vec<crate::shadow::OwnedSend>,
         ) -> SideSendBatch {
             use larp_gpu_abi::{
                 BarrierAccess, BarrierLayout, BarrierSync, GlobalBarrier, TextureBarrier, TextureCopyLocation,
@@ -17966,7 +18453,7 @@ mod linux {
                 }
             }
 
-            let small_copies: Vec<CopyUp> = small_owned
+            let readback_copies: Vec<CopyUp> = small_readback
                 .iter()
                 .map(|send| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
@@ -17978,28 +18465,8 @@ mod linux {
                 })
                 .collect();
 
-            let heap_copies: Vec<CopyUp> = heap_sends
-                .as_ref()
-                .map(|(queued, buffer)| {
-                    queued
-                        .iter()
-                        .map(|q| CopyUp {
-                            class: CopyClass::Heap,
-                            to: *buffer,
-                            from: q.buffer.clone(),
-                            offset: q.offset,
-                            at: q.at,
-                            len: q.len,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
             let has_objects = !object_uploads.is_empty();
-            let has_buf_copies = !pieces_copies.is_empty()
-                || !small_copies.is_empty()
-                || !heap_copies.is_empty()
-                || card_mapped_plan.is_some();
+            let has_buf_copies = !readback_copies.is_empty() || card_mapped_plan.is_some();
             if !has_objects && !has_buf_copies {
                 return batch;
             }
@@ -18062,33 +18529,11 @@ mod linux {
                 };
                 self.backend.cmd_barrier(cmd, &[before], &[], &[]);
 
-                if !pieces_copies.is_empty() {
-                    let (cnt, bytes) = self.record_copy_ups(cmd, &pieces_copies);
-                    crate::pieces::sent(&pieces_copies);
-                    batch.copy_send_stats.0 += cnt;
-                    batch.copy_send_stats.1 = batch.copy_send_stats.1.saturating_add(bytes);
-                    batch.held.push(Box::new(pieces_copies));
-                }
-
-                if !small_copies.is_empty() {
-                    let (cnt, bytes) = self.record_copy_ups(cmd, &small_copies);
+                if !readback_copies.is_empty() {
+                    let (cnt, bytes) = self.record_copy_ups(cmd, &readback_copies);
                     batch.small_send_stats = (cnt, bytes);
-                    drop(small_copies);
-                    batch.held.push(Box::new(small_owned));
-                }
-
-                if !heap_copies.is_empty() {
-                    let (cnt, bytes) = self.record_copy_ups(cmd, &heap_copies);
-                    batch.copy_send_stats.0 += cnt;
-                    batch.copy_send_stats.1 = batch.copy_send_stats.1.saturating_add(bytes);
-                    drop(heap_copies);
-                    if let Some((queued, _)) = heap_sends {
-                        let owned_bufs: Vec<OwnedBuffer> =
-                            queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer).collect();
-                        if !owned_bufs.is_empty() {
-                            batch.held.push(Box::new(owned_bufs));
-                        }
-                    }
+                    drop(readback_copies);
+                    batch.held.push(Box::new(small_readback));
                 }
 
                 if let Some((seq, dirty, ptrs, target)) = card_mapped_plan {
@@ -18098,6 +18543,10 @@ mod linux {
                     };
                     let mut off = 0u64;
                     let mut sync_cnt = 0u64;
+                    let mut batcher = CopyRegionBatcher::new();
+                    let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+                        self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+                    };
                     for (idx, src_ptr) in ptrs {
                         let (shadow, ranges) = &dirty[idx];
                         for &(a, b) in ranges {
@@ -18112,13 +18561,11 @@ mod linux {
                                         bytes,
                                     );
                                 }
-                                self.backend.cmd_copy_buffer_region(
-                                    cmd,
+                                batcher.push(
                                     shadow.buffer,
-                                    a as u64,
                                     up_id,
-                                    base_off + off,
-                                    len,
+                                    CopyBufferRegion { dst_offset: a as u64, src_offset: base_off + off, size: len },
+                                    &mut emit,
                                 );
                                 COPY_BYTES.fetch_add(len, Ordering::Relaxed);
                                 crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
@@ -18128,6 +18575,7 @@ mod linux {
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     }
+                    batcher.flush(&mut emit);
                     batch.card_seq = Some(seq);
                     batch.card_ring_reserve = reserve_opt;
                     batch.card_sync_stats = (sync_cnt, off);
@@ -18170,10 +18618,6 @@ mod linux {
                 self.card_send_submitted.fetch_max(seq, Ordering::Release);
             }
             if vk_stats_on() {
-                if side.copy_send_stats.0 > 0 {
-                    COPY_STAT_COPY_SEND_CNT.fetch_add(side.copy_send_stats.0, Ordering::Relaxed);
-                    COPY_STAT_COPY_SEND_BYTES.fetch_add(side.copy_send_stats.1, Ordering::Relaxed);
-                }
                 if side.small_send_stats.0 > 0 {
                     COPY_STAT_SMALL_SEND_CNT.fetch_add(side.small_send_stats.0, Ordering::Relaxed);
                     COPY_STAT_SMALL_SEND_BYTES.fetch_add(side.small_send_stats.1, Ordering::Relaxed);
@@ -18391,13 +18835,27 @@ mod linux {
                     }
                 }
                 let small_owned = self.take_small_sends(this_submission);
+                let (small_readback, small_copy_owned): (Vec<_>, Vec<_>) =
+                    small_owned.into_iter().partition(|send| send.copy.readback().is_some());
                 let heap_sends = if crate::heapfeed::queued() {
                     crate::heapfeed::take_for_send(this_submission)
                 } else {
                     None
                 };
                 crate::sparse::send(self);
-                let mut side = self.record_side_sends(object_uploads, pieces_copies, small_owned, heap_sends);
+                let mut copy_batch = self.record_and_submit_copy_queue(pieces_copies, small_copy_owned, heap_sends);
+                let copy_val = copy_batch.fence_val;
+                if vk_stats_on() {
+                    if copy_batch.copy_send_stats.0 > 0 {
+                        COPY_STAT_COPY_SEND_CNT.fetch_add(copy_batch.copy_send_stats.0, Ordering::Relaxed);
+                        COPY_STAT_COPY_SEND_BYTES.fetch_add(copy_batch.copy_send_stats.1, Ordering::Relaxed);
+                    }
+                    if copy_batch.small_send_stats.0 > 0 {
+                        COPY_STAT_SMALL_SEND_CNT.fetch_add(copy_batch.small_send_stats.0, Ordering::Relaxed);
+                        COPY_STAT_SMALL_SEND_BYTES.fetch_add(copy_batch.small_send_stats.1, Ordering::Relaxed);
+                    }
+                }
+                let mut side = self.record_side_sends(object_uploads, small_readback);
                 for l in lists {
                     l.layouts_submitted();
                 }
@@ -18405,10 +18863,12 @@ mod linux {
                 let behind = crate::copyback::behind(self, lists, this_submission, &mut moved);
                 let mut flight = InFlightSubmit {
                     submission: this_submission,
+                    copy_cmd: copy_batch.cmd.take(),
                     side_cmd: side.cmd.take(),
                     behind_cmd: behind,
                     ..InFlightSubmit::default()
                 };
+                flight._held.append(&mut copy_batch.held);
                 flight._held.append(&mut side.held);
                 for l in lists {
                     l.take_for_flight(&mut flight);
@@ -18550,8 +19010,16 @@ mod linux {
                         if had_trailing {
                             poke_late_helper();
                         }
-                    } else if let Some(b) = flight.behind_cmd.take() {
-                        self.backend.destroy_cmd_list(b);
+                    } else {
+                        if let Some(cv) = copy_val {
+                            self.wait_copy_fence(cv);
+                        }
+                        if let Some(c) = flight.copy_cmd.take() {
+                            self.backend.destroy_cmd_list(c);
+                        }
+                        if let Some(b) = flight.behind_cmd.take() {
+                            self.backend.destroy_cmd_list(b);
+                        }
                     }
                     None
                 } else {
@@ -18616,6 +19084,12 @@ mod linux {
                                         poke_late_helper();
                                     }
                                 } else {
+                                    if let Some(cv) = copy_val {
+                                        self.wait_copy_fence(cv);
+                                    }
+                                    if let Some(c) = flight.copy_cmd.take() {
+                                        self.backend.destroy_cmd_list(c);
+                                    }
                                     if let Some(s) = flight.side_cmd.take() {
                                         self.backend.destroy_cmd_list(s);
                                     }
@@ -18630,6 +19104,12 @@ mod linux {
                         }
                         Err(e) => {
                             tracing::error!(error = %e, "host: submit failed");
+                            if let Some(cv) = copy_val {
+                                self.wait_copy_fence(cv);
+                            }
+                            if let Some(c) = flight.copy_cmd.take() {
+                                self.backend.destroy_cmd_list(c);
+                            }
                             if let Some(s) = flight.side_cmd.take() {
                                 self.backend.destroy_cmd_list(s);
                             }
@@ -18917,7 +19397,7 @@ mod linux {
             self.backend.cmd_barrier(cmd, &[], &[to_final], &[]);
             let _ = self.backend.close_cmd_list(cmd);
             let capture_this_frame = want_capture || sync_submit_on() || crate::capture::is_dumping_now();
-            let submitted_val = match self.submit(QueueKind::Graphics, &[cmd]) {
+            let submitted_val = match self.submit_graphics_raw(QueueKind::Graphics, &[cmd], false, false) {
                 Ok(v) => {
                     let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(slot) = pool.slots.get_mut(slot_idx) {
@@ -18974,7 +19454,7 @@ mod linux {
                     };
                     self.backend.cmd_barrier(pcmd, &[], &[to_present], &[]);
                     let _ = self.backend.close_cmd_list(pcmd);
-                    if let Ok(v) = self.submit(QueueKind::Graphics, &[pcmd]) {
+                    if let Ok(v) = self.submit_graphics_raw(QueueKind::Graphics, &[pcmd], false, false) {
                         let wt = Instant::now();
                         self.wait_fence_raw(v);
                         PROF_PRESENT_WAIT_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -19156,8 +19636,11 @@ mod linux {
         }
 
         pub(crate) fn upload_buffer(&self, pool: MemoryPool, size: u64) -> Option<(BufferId, *mut u8)> {
-            let id = self.backend.create_buffer(MemoryKind::Upload, pool, size, false, false).ok()?;
-            let ptr = self.backend.buffer_mapped_ptr(id)?;
+            let id = self.backend.create_buffer(MemoryKind::UploadCard, pool, size, false, false).ok()?;
+            let Some(ptr) = self.backend.buffer_mapped_ptr(id) else {
+                self.backend.destroy_buffer(id);
+                return None;
+            };
             Some((id, ptr))
         }
 
@@ -20133,9 +20616,11 @@ mod linux {
         use std::sync::Arc;
 
         use super::{
-            HostList, SyncConfig, UploadRingState, intern_pipeline_name, resolve_sync_config, retire_present_lag,
+            CopyRegionBatcher, CopySyncInput, CopySyncPlan, HostList, SyncConfig, UploadRingState,
+            can_sweep_retired, intern_pipeline_name, plan_copy_sync, resolve_sync_config,
+            retire_present_lag, sparse_needs_copy_bridge,
         };
-        use larp_gpu_abi::CmdListHandle;
+        use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion};
 
         #[test]
         fn frame_latency_defaults_and_slot_clamping() {
@@ -20244,6 +20729,188 @@ mod linux {
             list.note_pipeline("ps_test_dedup_a");
             list.note_pipeline("ps_test_dedup_b");
             assert_eq!(list.pipeline_names(), vec!["ps_test_dedup_a", "ps_test_dedup_b"]);
+        }
+
+        #[test]
+        fn copy_region_batcher_groups_consecutive_pairs_and_preserves_order() {
+            let d1 = BufferId::from_parts(1, 1);
+            let d2 = BufferId::from_parts(2, 1);
+            let s1 = BufferId::from_parts(3, 1);
+            let s2 = BufferId::from_parts(4, 1);
+
+            let mut empty_batches = Vec::new();
+            let mut empty = CopyRegionBatcher::new();
+            let mut push_empty = |d, s, r: &[CopyBufferRegion]| empty_batches.push((d, s, r.to_vec()));
+            empty.push(d1, s1, CopyBufferRegion { dst_offset: 0, src_offset: 0, size: 0 }, &mut push_empty);
+            empty.flush(&mut push_empty);
+            assert!(empty_batches.is_empty());
+
+            let r_a = CopyBufferRegion { dst_offset: 0, src_offset: 64, size: 128 };
+            let r_b = CopyBufferRegion { dst_offset: 256, src_offset: 192, size: 64 };
+            let r_c = CopyBufferRegion { dst_offset: 32, src_offset: 0, size: 32 };
+            let r_d = CopyBufferRegion { dst_offset: 512, src_offset: 320, size: 256 };
+            let r_e = CopyBufferRegion { dst_offset: 1024, src_offset: 0, size: 48 };
+            let r_f = CopyBufferRegion { dst_offset: 1024, src_offset: 64, size: 48 };
+
+            let mut batches = Vec::new();
+            let mut batcher = CopyRegionBatcher::new();
+            let mut emit = |d, s, r: &[CopyBufferRegion]| batches.push((d, s, r.to_vec()));
+            batcher.push(d1, s1, r_a, &mut emit);
+            batcher.push(d2, s2, CopyBufferRegion { dst_offset: 0, src_offset: 0, size: 0 }, &mut emit);
+            batcher.push(d1, s1, r_b, &mut emit);
+            batcher.push(d2, s1, r_c, &mut emit);
+            batcher.push(d1, s1, r_d, &mut emit);
+            batcher.push(d1, s2, r_e, &mut emit);
+            batcher.flush(&mut emit);
+            batcher.push(d1, s2, r_f, &mut emit);
+            batcher.flush(&mut emit);
+
+            assert_eq!(
+                batches,
+                vec![
+                    (d1, s1, vec![r_a, r_b]),
+                    (d2, s1, vec![r_c]),
+                    (d1, s1, vec![r_d]),
+                    (d1, s2, vec![r_e]),
+                    (d1, s2, vec![r_f]),
+                ]
+            );
+        }
+
+        #[test]
+        fn copy_sync_plan_enforces_sparse_prior_gfx_inter_phase_and_empty_invariants() {
+            let empty = plan_copy_sync(CopySyncInput {
+                phase_count: 0,
+                sparse_sent: 5,
+                sparse_waited: 2,
+                prior_gfx_value: 10,
+                has_unwaited_copy: true,
+            });
+            assert_eq!(
+                empty,
+                CopySyncPlan {
+                    submit_copy: false,
+                    wait_sparse: None,
+                    wait_prior_gfx: None,
+                    leading_waw_barrier: false,
+                    inter_phase_barrier: false,
+                    gfx_wait_copy: false,
+                }
+            );
+            assert_eq!(empty.combined_gfx_wait(), None);
+
+            let cold = plan_copy_sync(CopySyncInput {
+                phase_count: 1,
+                sparse_sent: 0,
+                sparse_waited: 0,
+                prior_gfx_value: 0,
+                has_unwaited_copy: false,
+            });
+            assert_eq!(
+                cold,
+                CopySyncPlan {
+                    submit_copy: true,
+                    wait_sparse: None,
+                    wait_prior_gfx: None,
+                    leading_waw_barrier: false,
+                    inter_phase_barrier: false,
+                    gfx_wait_copy: true,
+                }
+            );
+            assert_eq!(cold.combined_gfx_wait(), None);
+
+            let back_to_back_cold = plan_copy_sync(CopySyncInput {
+                phase_count: 1,
+                sparse_sent: 0,
+                sparse_waited: 0,
+                prior_gfx_value: 0,
+                has_unwaited_copy: true,
+            });
+            assert_eq!(
+                back_to_back_cold,
+                CopySyncPlan {
+                    submit_copy: true,
+                    wait_sparse: None,
+                    wait_prior_gfx: None,
+                    leading_waw_barrier: true,
+                    inter_phase_barrier: false,
+                    gfx_wait_copy: true,
+                }
+            );
+            assert_eq!(back_to_back_cold.combined_gfx_wait(), None);
+
+            let sparse_only = plan_copy_sync(CopySyncInput {
+                phase_count: 1,
+                sparse_sent: 4,
+                sparse_waited: 2,
+                prior_gfx_value: 0,
+                has_unwaited_copy: false,
+            });
+            assert_eq!(sparse_only.wait_sparse, Some(4));
+            assert_eq!(sparse_only.wait_prior_gfx, None);
+            assert_eq!(sparse_only.combined_gfx_wait(), Some(4));
+            assert!(!sparse_only.leading_waw_barrier);
+            assert!(!sparse_only.inter_phase_barrier);
+            assert!(sparse_only.gfx_wait_copy);
+
+            let sparse_already_waited = plan_copy_sync(CopySyncInput {
+                phase_count: 1,
+                sparse_sent: 4,
+                sparse_waited: 4,
+                prior_gfx_value: 9,
+                has_unwaited_copy: false,
+            });
+            assert_eq!(sparse_already_waited.wait_sparse, None);
+            assert_eq!(sparse_already_waited.wait_prior_gfx, Some(9));
+            assert_eq!(sparse_already_waited.combined_gfx_wait(), Some(9));
+            assert!(!sparse_already_waited.leading_waw_barrier);
+
+            let multi_phase_sparse_ahead = plan_copy_sync(CopySyncInput {
+                phase_count: 2,
+                sparse_sent: 12,
+                sparse_waited: 4,
+                prior_gfx_value: 10,
+                has_unwaited_copy: true,
+            });
+            assert!(multi_phase_sparse_ahead.submit_copy);
+            assert_eq!(multi_phase_sparse_ahead.wait_sparse, Some(12));
+            assert_eq!(multi_phase_sparse_ahead.wait_prior_gfx, Some(10));
+            assert_eq!(multi_phase_sparse_ahead.combined_gfx_wait(), Some(12));
+            assert!(multi_phase_sparse_ahead.leading_waw_barrier);
+            assert!(multi_phase_sparse_ahead.inter_phase_barrier);
+            assert!(multi_phase_sparse_ahead.gfx_wait_copy);
+
+            let three_phases_gfx_ahead = plan_copy_sync(CopySyncInput {
+                phase_count: 3,
+                sparse_sent: 7,
+                sparse_waited: 4,
+                prior_gfx_value: 10,
+                has_unwaited_copy: false,
+            });
+            assert_eq!(three_phases_gfx_ahead.combined_gfx_wait(), Some(10));
+            assert!(!three_phases_gfx_ahead.leading_waw_barrier);
+            assert!(three_phases_gfx_ahead.inter_phase_barrier);
+            assert!(three_phases_gfx_ahead.gfx_wait_copy);
+        }
+
+        #[test]
+        fn can_sweep_retired_requires_both_gfx_and_copy_timelines() {
+            assert!(can_sweep_retired(0, 0, 0, 0));
+            assert!(can_sweep_retired(5, 0, 5, 0));
+            assert!(!can_sweep_retired(5, 3, 5, 2));
+            assert!(!can_sweep_retired(5, 3, 4, 3));
+            assert!(!can_sweep_retired(5, 3, 4, 2));
+            assert!(can_sweep_retired(5, 3, 5, 3));
+            assert!(can_sweep_retired(5, 3, 8, 6));
+        }
+
+        #[test]
+        fn sparse_needs_copy_bridge_triggers_only_for_unwaited_copy_work() {
+            assert!(!sparse_needs_copy_bridge(0, 0));
+            assert!(!sparse_needs_copy_bridge(4, 4));
+            assert!(!sparse_needs_copy_bridge(3, 4));
+            assert!(sparse_needs_copy_bridge(1, 0));
+            assert!(sparse_needs_copy_bridge(5, 4));
         }
     }
 } // mod linux

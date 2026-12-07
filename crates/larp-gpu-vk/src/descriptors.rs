@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use ash::vk;
 use ash::vk::Handle as _;
@@ -95,14 +95,219 @@ impl std::ops::BitOrAssign for SlotMask {
     }
 }
 
+struct SlotMasks(Box<[AtomicU8]>);
+
+impl SlotMasks {
+    fn new(len: usize) -> Self {
+        let slots: Vec<AtomicU8> = (0..len)
+            .map(|_| AtomicU8::new(SlotMask::EMPTY.0))
+            .collect();
+        Self(slots.into_boxed_slice())
+    }
+
+    #[inline]
+    fn load(&self, index: usize) -> SlotMask {
+        self.0
+            .get(index)
+            .map_or(SlotMask::EMPTY, |cell| SlotMask(cell.load(Ordering::Acquire)))
+    }
+
+    #[inline]
+    fn store(&self, index: usize, mask: SlotMask) {
+        if let Some(cell) = self.0.get(index) {
+            cell.store(mask.0, Ordering::Release);
+        }
+    }
+}
+
 struct DescHeapEntry {
     kind: DescHeapKind,
     count: u32,
-    slots: RwLock<Vec<SlotMask>>,
+    slots: SlotMasks,
 }
 
 const NULL_BUFFER_SIZE: u64 = 256;
 const SET0_BINDING_COUNT: usize = 7;
+const SLOT_STRIPE_COUNT: usize = 128;
+const SLOT_STRIPE_MASK: usize = SLOT_STRIPE_COUNT - 1;
+
+#[repr(align(64))]
+struct StripeLock(Mutex<()>);
+
+fn make_slot_stripes() -> Box<[StripeLock; SLOT_STRIPE_COUNT]> {
+    let stripes: Vec<StripeLock> = (0..SLOT_STRIPE_COUNT)
+        .map(|_| StripeLock(Mutex::new(())))
+        .collect();
+    stripes
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct StripeMask(u128);
+
+impl StripeMask {
+    #[inline]
+    fn insert_range(&mut self, start: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        if count as usize >= SLOT_STRIPE_COUNT {
+            self.0 = u128::MAX;
+            return;
+        }
+        let bits = (1u128 << count) - 1;
+        self.0 |= bits.rotate_left((start as usize & SLOT_STRIPE_MASK) as u32);
+    }
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    fn single_stripe(self) -> Option<usize> {
+        self.0
+            .is_power_of_two()
+            .then(|| self.0.trailing_zeros() as usize)
+    }
+
+    #[inline]
+    fn for_each_ascending(self, mut f: impl FnMut(usize)) {
+        let mut rem = self.0;
+        while rem != 0 {
+            let idx = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            f(idx);
+        }
+    }
+}
+
+fn with_slot_stripes<R>(
+    stripes: &[StripeLock; SLOT_STRIPE_COUNT],
+    mask: StripeMask,
+    f: impl FnOnce() -> R,
+) -> R {
+    if let Some(idx) = mask.single_stripe() {
+        let _guard = stripes[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+        return f();
+    }
+    let mut guards: [Option<MutexGuard<'_, ()>>; SLOT_STRIPE_COUNT] =
+        [const { None }; SLOT_STRIPE_COUNT];
+    let mut len = 0usize;
+    mask.for_each_ascending(|idx| {
+        guards[len] = Some(stripes[idx].0.lock().unwrap_or_else(|e| e.into_inner()));
+        len += 1;
+    });
+    let out = f();
+    drop(guards);
+    out
+}
+
+fn with_striped_tlas_lock<R>(
+    tlas_needs_serial: bool,
+    tlas_gate: &RwLock<()>,
+    slot_stripes: &[StripeLock; SLOT_STRIPE_COUNT],
+    stripes: StripeMask,
+    has_tlas: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    if tlas_needs_serial && has_tlas {
+        let _excl = tlas_gate.write().unwrap_or_else(|e| e.into_inner());
+        with_slot_stripes(slot_stripes, stripes, f)
+    } else if tlas_needs_serial {
+        let _shared = tlas_gate.read().unwrap_or_else(|e| e.into_inner());
+        with_slot_stripes(slot_stripes, stripes, f)
+    } else {
+        with_slot_stripes(slot_stripes, stripes, f)
+    }
+}
+
+#[inline]
+fn copy_range_has_tlas(
+    tlas_needs_serial: bool,
+    tlas_slots: u32,
+    src_slot: u32,
+    dst_slot: u32,
+) -> bool {
+    tlas_needs_serial && (src_slot < tlas_slots || dst_slot < tlas_slots)
+}
+
+enum Set0Target<'a> {
+    Direct {
+        set: vk::DescriptorSet,
+        direct_writes: &'a AtomicU64,
+    },
+    Buffered(&'a mut FrameSets),
+}
+
+struct Set0UpdateCtx<'a> {
+    device: &'a VkDevice,
+    target: Set0Target<'a>,
+}
+
+impl Set0UpdateCtx<'_> {
+    fn apply(
+        &mut self,
+        writes: &mut [vk::WriteDescriptorSet<'_>],
+        copies: &mut [vk::CopyDescriptorSet<'_>],
+    ) {
+        if writes.is_empty() && copies.is_empty() {
+            return;
+        }
+        match &mut self.target {
+            Set0Target::Direct { set, direct_writes } => {
+                let cur_set = *set;
+                let mut touched = 0u64;
+                for w in writes.iter_mut() {
+                    w.dst_set = cur_set;
+                    touched += u64::from(w.descriptor_count);
+                }
+                for c in copies.iter_mut() {
+                    c.src_set = cur_set;
+                    c.dst_set = cur_set;
+                    touched += u64::from(c.descriptor_count);
+                }
+                unsafe {
+                    self.device.raw.update_descriptor_sets(writes, copies);
+                }
+                direct_writes.fetch_add(touched, Ordering::Relaxed);
+            }
+            Set0Target::Buffered(state) => {
+                let cur_idx = state.current;
+                let cur_set = state.entries[cur_idx].set;
+                for w in writes.iter_mut() {
+                    w.dst_set = cur_set;
+                }
+                for c in copies.iter_mut() {
+                    c.src_set = cur_set;
+                    c.dst_set = cur_set;
+                }
+                unsafe {
+                    self.device.raw.update_descriptor_sets(writes, copies);
+                }
+                let mut touched = 0u64;
+                for w in writes.iter() {
+                    let count = w.descriptor_count;
+                    touched += u64::from(count);
+                    state.mark_dirty_others(cur_idx, w.dst_binding, w.dst_array_element, count);
+                }
+                for c in copies.iter() {
+                    let count = c.descriptor_count;
+                    touched += u64::from(count);
+                    state.mark_dirty_others(cur_idx, c.dst_binding, c.dst_array_element, count);
+                }
+                state.writes += touched;
+            }
+        }
+    }
+}
+
+enum NullWriteTarget {
+    InitSet(vk::DescriptorSet),
+    HeapSlot(DescHeapHandle, SlotMask),
+}
 
 struct FrameSet {
     set: vk::DescriptorSet,
@@ -164,6 +369,10 @@ pub struct DescriptorManager {
     set0_pool: vk::DescriptorPool,
     set0_handles: Box<[vk::DescriptorSet]>,
     sets: Mutex<FrameSets>,
+    slot_stripes: Box<[StripeLock; SLOT_STRIPE_COUNT]>,
+    tlas_needs_serial: bool,
+    tlas_gate: RwLock<()>,
+    direct_writes: AtomicU64,
     empty_set_layout: vk::DescriptorSetLayout,
     view_slots: u32,
     tlas_slots: u32,
@@ -207,7 +416,8 @@ impl DescriptorManager {
         } else {
             1
         };
-        let tlas_flags = if device.has_ray_query && !device.has_accel_update_after_bind {
+        let tlas_needs_serial = device.has_ray_query && !device.has_accel_update_after_bind;
+        let tlas_flags = if tlas_needs_serial {
             bind_flags & !vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
         } else {
             bind_flags
@@ -401,6 +611,10 @@ impl DescriptorManager {
                 flip_waits: 0,
                 flip_skips: 0,
             }),
+            slot_stripes: make_slot_stripes(),
+            tlas_needs_serial,
+            tlas_gate: RwLock::new(()),
+            direct_writes: AtomicU64::new(0),
             empty_set_layout,
             view_slots,
             tlas_slots: tlas_count,
@@ -443,9 +657,9 @@ impl DescriptorManager {
             unsafe {
                 mgr.device.raw.update_descriptor_sets(&[write], &[]);
             }
-            mgr.write_all_null_views_target(Some(set), 0);
+            mgr.write_all_null_views_target(NullWriteTarget::InitSet(set), 0);
             if view_slots > 1 {
-                mgr.write_all_null_views_target(Some(set), view_slots - 1);
+                mgr.write_all_null_views_target(NullWriteTarget::InitSet(set), view_slots - 1);
             }
             if mgr.device.has_ray_query
                 && mgr.device.has_robustness2
@@ -471,6 +685,8 @@ impl DescriptorManager {
         tracing::info!(
             target: "larp_gpu_vk::descriptors",
             frame_set_count,
+            striped_direct = frame_set_count == 1,
+            tlas_needs_serial,
             view_slots,
             sampler_slots,
             tlas_count,
@@ -481,52 +697,81 @@ impl DescriptorManager {
         Ok(mgr)
     }
 
-    fn update_set0(
+    fn get_heap_entry(&self, heap: DescHeapHandle) -> Option<Arc<DescHeapEntry>> {
+        self.heaps.read().unwrap().get(&heap).cloned()
+    }
+
+    fn with_set0_lock<R>(
         &self,
-        writes: &mut [vk::WriteDescriptorSet<'_>],
-        copies: &mut [vk::CopyDescriptorSet<'_>],
-    ) {
-        let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        let cur_idx = state.current;
-        let cur_set = state.entries[cur_idx].set;
-        for w in writes.iter_mut() {
-            w.dst_set = cur_set;
-        }
-        for c in copies.iter_mut() {
-            c.src_set = cur_set;
-            c.dst_set = cur_set;
-        }
-        unsafe {
-            self.device.raw.update_descriptor_sets(writes, copies);
-        }
-        let mut touched = 0u64;
-        if state.entries.len() > 1 {
-            for w in writes.iter() {
-                let count = w.descriptor_count;
-                touched += u64::from(count);
-                state.mark_dirty_others(cur_idx, w.dst_binding, w.dst_array_element, count);
-            }
-            for c in copies.iter() {
-                let count = c.descriptor_count;
-                touched += u64::from(count);
-                state.mark_dirty_others(cur_idx, c.dst_binding, c.dst_array_element, count);
-            }
+        stripes: StripeMask,
+        has_tlas: bool,
+        f: impl FnOnce(&mut Set0UpdateCtx<'_>) -> R,
+    ) -> R {
+        if self.set0_handles.len() == 1 {
+            let mut ctx = Set0UpdateCtx {
+                device: &self.device,
+                target: Set0Target::Direct {
+                    set: self.set0_handles[0],
+                    direct_writes: &self.direct_writes,
+                },
+            };
+            // Serialize non-UAB TLAS updates across set0 while keeping UAB updates striped per slot.
+            with_striped_tlas_lock(
+                self.tlas_needs_serial,
+                &self.tlas_gate,
+                &self.slot_stripes,
+                stripes,
+                has_tlas,
+                || f(&mut ctx),
+            )
         } else {
-            for w in writes.iter() {
-                touched += u64::from(w.descriptor_count);
-            }
-            for c in copies.iter() {
-                touched += u64::from(c.descriptor_count);
+            let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ctx = Set0UpdateCtx {
+                device: &self.device,
+                target: Set0Target::Buffered(&mut state),
+            };
+            f(&mut ctx)
+        }
+    }
+
+    fn update_set0_slot(
+        &self,
+        heap: DescHeapHandle,
+        slot: u32,
+        mask: SlotMask,
+        writes: &mut [vk::WriteDescriptorSet<'_>],
+    ) {
+        // Resolve heap Arc before taking set0 locks so self.heaps is never nested inside stripes/sets.
+        let entry = self.get_heap_entry(heap);
+        let mut stripes = StripeMask::default();
+        stripes.insert_range(slot, 1);
+        let mut has_tlas = mask.contains(SlotMask::TLAS);
+        for w in writes.iter() {
+            stripes.insert_range(w.dst_array_element, w.descriptor_count);
+            if w.dst_binding == BIND_TLAS {
+                has_tlas = true;
             }
         }
-        state.writes += touched;
+        self.with_set0_lock(stripes, has_tlas, |ctx| {
+            ctx.apply(writes, &mut []);
+            if let Some(ref entry) = entry {
+                entry.slots.store(slot as usize, mask);
+            }
+        });
     }
 
     pub fn frame_set_count(&self) -> u32 {
         self.set0_handles.len() as u32
     }
 
+    pub fn is_striped_direct(&self) -> bool {
+        self.set0_handles.len() == 1
+    }
+
     pub fn pin_current_set(&self) -> (u8, vk::DescriptorSet) {
+        if self.set0_handles.len() == 1 {
+            return (0, self.set0_handles[0]);
+        }
         let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
         let idx = state.current;
         let entry = &mut state.entries[idx];
@@ -542,15 +787,15 @@ impl DescriptorManager {
     }
 
     pub fn release_pinned_set(&self, idx: u8, submitted: Option<(FenceHandle, u64)>) {
+        if self.set0_handles.len() <= 1 {
+            return;
+        }
         let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        let buffered = state.entries.len() > 1;
         let Some(entry) = state.entries.get_mut(idx as usize) else {
             return;
         };
         entry.open_lists = entry.open_lists.saturating_sub(1);
-        if buffered
-            && let Some((fence, val)) = submitted
-        {
+        if let Some((fence, val)) = submitted {
             if let Some(existing) = entry.pending.iter_mut().find(|(f, _)| *f == fence) {
                 existing.1 = existing.1.max(val);
             } else {
@@ -717,6 +962,9 @@ impl DescriptorManager {
     }
 
     pub fn stats(&self) -> (u64, u64, u64, u64) {
+        if self.set0_handles.len() == 1 {
+            return (self.direct_writes.load(Ordering::Relaxed), 0, 0, 0);
+        }
         let state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
         (state.writes, state.replayed, state.flip_waits, state.flip_skips)
     }
@@ -736,6 +984,9 @@ impl DescriptorManager {
     }
 
     pub fn set0(&self) -> vk::DescriptorSet {
+        if self.set0_handles.len() == 1 {
+            return self.set0_handles[0];
+        }
         let state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
         state.entries[state.current].set
     }
@@ -1016,7 +1267,7 @@ impl DescriptorManager {
         let entry = Arc::new(DescHeapEntry {
             kind,
             count: clamped,
-            slots: RwLock::new(vec![SlotMask::EMPTY; clamped as usize]),
+            slots: SlotMasks::new(clamped as usize),
         });
         self.heaps.write().unwrap().insert(handle, entry);
         let info = DescHeapInfo {
@@ -1079,8 +1330,12 @@ impl DescriptorManager {
                 .dst_array_element(slot)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(&info);
-            self.update_set0(std::slice::from_mut(&mut write), &mut []);
-            self.record_slot(heap, slot, SlotMask::STORAGE_BUFFER);
+            self.update_set0_slot(
+                heap,
+                slot,
+                SlotMask::STORAGE_BUFFER,
+                std::slice::from_mut(&mut write),
+            );
         } else {
             self.write_null_buffer(heap, slot);
         }
@@ -1175,8 +1430,7 @@ impl DescriptorManager {
                         len += 1;
                         mask |= SlotMask::STORAGE_BUFFER;
                     }
-                    self.update_set0(&mut writes[..len], &mut []);
-                    self.record_slot(heap, slot, mask);
+                    self.update_set0_slot(heap, slot, mask, &mut writes[..len]);
                 }
                 Err(e) => {
                     self.warn_limited(format_args!(
@@ -1227,8 +1481,12 @@ impl DescriptorManager {
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&info);
-        self.update_set0(std::slice::from_mut(&mut write), &mut []);
-        self.record_slot(heap, slot, SlotMask::STORAGE_BUFFER);
+        self.update_set0_slot(
+            heap,
+            slot,
+            SlotMask::STORAGE_BUFFER,
+            std::slice::from_mut(&mut write),
+        );
     }
 
     pub fn write_srv_image(
@@ -1319,8 +1577,12 @@ impl DescriptorManager {
                     .dst_array_element(slot)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&info);
-                self.update_set0(std::slice::from_mut(&mut write), &mut []);
-                self.record_slot(heap, slot, SlotMask::SAMPLED_IMAGE);
+                self.update_set0_slot(
+                    heap,
+                    slot,
+                    SlotMask::SAMPLED_IMAGE,
+                    std::slice::from_mut(&mut write),
+                );
             }
             Err(e) => {
                 self.warn_limited(format_args!(
@@ -1349,7 +1611,7 @@ impl DescriptorManager {
             .copied()
             .unwrap_or(vk::AccelerationStructureKHR::null());
         if accel == vk::AccelerationStructureKHR::null() && !self.device.has_robustness2 {
-            self.record_slot(heap, slot, SlotMask::EMPTY);
+            self.update_set0_slot(heap, slot, SlotMask::EMPTY, &mut []);
             return;
         }
         let accels = [accel];
@@ -1361,8 +1623,7 @@ impl DescriptorManager {
             .descriptor_count(1)
             .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
             .push_next(&mut as_write);
-        self.update_set0(std::slice::from_mut(&mut write), &mut []);
-        self.record_slot(heap, slot, SlotMask::TLAS);
+        self.update_set0_slot(heap, slot, SlotMask::TLAS, std::slice::from_mut(&mut write));
     }
 
     pub fn write_uav_buffer(
@@ -1455,8 +1716,7 @@ impl DescriptorManager {
                         len += 1;
                         mask |= SlotMask::STORAGE_BUFFER;
                     }
-                    self.update_set0(&mut writes[..len], &mut []);
-                    self.record_slot(heap, slot, mask);
+                    self.update_set0_slot(heap, slot, mask, &mut writes[..len]);
                 }
                 Err(e) => {
                     self.warn_limited(format_args!(
@@ -1505,8 +1765,12 @@ impl DescriptorManager {
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&info);
-        self.update_set0(std::slice::from_mut(&mut write), &mut []);
-        self.record_slot(heap, slot, SlotMask::STORAGE_BUFFER);
+        self.update_set0_slot(
+            heap,
+            slot,
+            SlotMask::STORAGE_BUFFER,
+            std::slice::from_mut(&mut write),
+        );
     }
 
     pub fn write_uav_image(
@@ -1599,8 +1863,7 @@ impl DescriptorManager {
                     len += 1;
                     mask |= SlotMask::SAMPLED_IMAGE;
                 }
-                self.update_set0(&mut writes[..len], &mut []);
-                self.record_slot(heap, slot, mask);
+                self.update_set0_slot(heap, slot, mask, &mut writes[..len]);
             }
             Err(e) => {
                 self.warn_limited(format_args!(
@@ -1624,7 +1887,6 @@ impl DescriptorManager {
             ));
             return;
         }
-        self.write_all_null_views(slot);
         let mask = match dimension {
             1 if format != DxgiFormat::UNKNOWN => {
                 SlotMask::UNIFORM_TEXEL | SlotMask::STORAGE_BUFFER
@@ -1639,7 +1901,7 @@ impl DescriptorManager {
             11 => SlotMask::EMPTY,
             _ => SlotMask::SAMPLED_IMAGE,
         };
-        self.record_slot(heap, slot, mask);
+        self.write_all_null_views(heap, slot, mask);
     }
 
     pub fn write_null_uav(
@@ -1656,7 +1918,6 @@ impl DescriptorManager {
             ));
             return;
         }
-        self.write_all_null_views(slot);
         let mask = match dimension {
             1 if format != DxgiFormat::UNKNOWN => {
                 SlotMask::STORAGE_TEXEL | SlotMask::UNIFORM_TEXEL | SlotMask::STORAGE_BUFFER
@@ -1664,7 +1925,7 @@ impl DescriptorManager {
             1 => SlotMask::STORAGE_BUFFER | SlotMask::STORAGE_TEXEL | SlotMask::UNIFORM_TEXEL,
             _ => SlotMask::STORAGE_IMAGE | SlotMask::SAMPLED_IMAGE,
         };
-        self.record_slot(heap, slot, mask);
+        self.write_all_null_views(heap, slot, mask);
     }
 
     pub fn write_sampler(&self, heap: DescHeapHandle, slot: u32, desc: &SamplerDesc) {
@@ -1684,8 +1945,12 @@ impl DescriptorManager {
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::SAMPLER)
             .image_info(&info);
-        self.update_set0(std::slice::from_mut(&mut write), &mut []);
-        self.record_slot(heap, slot, SlotMask::SAMPLER);
+        self.update_set0_slot(
+            heap,
+            slot,
+            SlotMask::SAMPLER,
+            std::slice::from_mut(&mut write),
+        );
     }
 
     pub fn copy_descriptors_simple(
@@ -1729,97 +1994,99 @@ impl DescriptorManager {
             (SlotMask::SAMPLER, BIND_SAMPLER_HEAP),
         ];
 
+        let mut stripes = StripeMask::default();
+        stripes.insert_range(src_slot, max_count);
+        stripes.insert_range(dst_slot, max_count);
+        let has_tlas =
+            copy_range_has_tlas(self.tlas_needs_serial, self.tlas_slots, src_slot, dst_slot);
+
         if max_count == 1 {
-            let mask = {
-                let slots = src_entry.slots.read().unwrap();
-                slots[src_slot as usize]
-            };
-            if !mask.is_empty() && src_slot != dst_slot {
-                let mut copies = [vk::CopyDescriptorSet::default(); 7];
-                let mut len = 0usize;
+            self.with_set0_lock(stripes, has_tlas, |ctx| {
+                let mask = src_entry.slots.load(src_slot as usize);
+                if !mask.is_empty() && src_slot != dst_slot {
+                    let mut copies = [vk::CopyDescriptorSet::default(); 7];
+                    let mut len = 0usize;
+                    for (bit, binding) in BINDING_BITS {
+                        if !mask.contains(bit) {
+                            continue;
+                        }
+                        if bit == SlotMask::TLAS
+                            && (src_slot >= self.tlas_slots || dst_slot >= self.tlas_slots)
+                        {
+                            continue;
+                        }
+                        copies[len] = vk::CopyDescriptorSet::default()
+                            .src_binding(binding)
+                            .src_array_element(src_slot)
+                            .dst_binding(binding)
+                            .dst_array_element(dst_slot)
+                            .descriptor_count(1);
+                        len += 1;
+                    }
+                    if len > 0 {
+                        ctx.apply(&mut [], &mut copies[..len]);
+                    }
+                }
+                dst_entry.slots.store(dst_slot as usize, mask);
+            });
+            return;
+        }
+
+        let mut src_masks = Vec::with_capacity(max_count as usize);
+        let mut copies = Vec::with_capacity(max_count as usize);
+        self.with_set0_lock(stripes, has_tlas, |ctx| {
+            for s in src_slot..src_slot + max_count {
+                src_masks.push(src_entry.slots.load(s as usize));
+            }
+            let reverse = dst_slot > src_slot;
+            for step in 0..max_count as usize {
+                let i = if reverse {
+                    max_count as usize - 1 - step
+                } else {
+                    step
+                };
+                let mask = src_masks[i];
+                if mask.is_empty() {
+                    continue;
+                }
+                let s_idx = src_slot + i as u32;
+                let d_idx = dst_slot + i as u32;
+                if s_idx == d_idx {
+                    continue;
+                }
                 for (bit, binding) in BINDING_BITS {
                     if !mask.contains(bit) {
                         continue;
                     }
                     if bit == SlotMask::TLAS
-                        && (src_slot >= self.tlas_slots || dst_slot >= self.tlas_slots)
+                        && (s_idx >= self.tlas_slots || d_idx >= self.tlas_slots)
                     {
                         continue;
                     }
-                    copies[len] = vk::CopyDescriptorSet::default()
-                        .src_binding(binding)
-                        .src_array_element(src_slot)
-                        .dst_binding(binding)
-                        .dst_array_element(dst_slot)
-                        .descriptor_count(1);
-                    len += 1;
-                }
-                if len > 0 {
-                    self.update_set0(&mut [], &mut copies[..len]);
+                    copies.push(
+                        vk::CopyDescriptorSet::default()
+                            .src_binding(binding)
+                            .src_array_element(s_idx)
+                            .dst_binding(binding)
+                            .dst_array_element(d_idx)
+                            .descriptor_count(1),
+                    );
                 }
             }
-            let mut dst_slots = dst_entry.slots.write().unwrap();
-            dst_slots[dst_slot as usize] = mask;
-            return;
-        }
-
-        let src_masks: Vec<SlotMask> = {
-            let slots = src_entry.slots.read().unwrap();
-            slots[src_slot as usize..(src_slot + max_count) as usize].to_vec()
-        };
-
-        let mut copies = Vec::with_capacity(max_count as usize);
-        let reverse = dst_slot > src_slot;
-        for step in 0..max_count as usize {
-            let i = if reverse {
-                max_count as usize - 1 - step
-            } else {
-                step
-            };
-            let mask = src_masks[i];
-            if mask.is_empty() {
-                continue;
+            if !copies.is_empty() {
+                ctx.apply(&mut [], &mut copies);
             }
-            let s_idx = src_slot + i as u32;
-            let d_idx = dst_slot + i as u32;
-            if s_idx == d_idx {
-                continue;
+            for (i, &mask) in src_masks.iter().enumerate() {
+                dst_entry.slots.store(dst_slot as usize + i, mask);
             }
-            for (bit, binding) in BINDING_BITS {
-                if !mask.contains(bit) {
-                    continue;
-                }
-                if bit == SlotMask::TLAS
-                    && (s_idx >= self.tlas_slots || d_idx >= self.tlas_slots)
-                {
-                    continue;
-                }
-                copies.push(
-                    vk::CopyDescriptorSet::default()
-                        .src_binding(binding)
-                        .src_array_element(s_idx)
-                        .dst_binding(binding)
-                        .dst_array_element(d_idx)
-                        .descriptor_count(1),
-                );
-            }
-        }
-
-        if !copies.is_empty() {
-            self.update_set0(&mut [], &mut copies);
-        }
-
-        let mut dst_slots = dst_entry.slots.write().unwrap();
-        for (i, mask) in src_masks.into_iter().enumerate() {
-            dst_slots[dst_slot as usize + i] = mask;
-        }
+        });
     }
 
-    fn write_all_null_views(&self, slot: u32) {
-        self.write_all_null_views_target(None, slot);
+    fn write_all_null_views(&self, heap: DescHeapHandle, slot: u32, mask: SlotMask) {
+        self.write_all_null_views_target(NullWriteTarget::HeapSlot(heap, mask), slot);
     }
 
-    fn write_all_null_views_target(&self, target: Option<vk::DescriptorSet>, slot: u32) {
+    fn write_all_null_views_target(&self, target: NullWriteTarget, slot: u32) {
         let img_info = [vk::DescriptorImageInfo::default()
             .image_view(self.null_res.image_view)
             .image_layout(vk::ImageLayout::GENERAL)];
@@ -1874,34 +2141,27 @@ impl DescriptorManager {
                 .buffer_info(&buf_info);
             len += 1;
         }
-        if let Some(set) = target {
-            for w in &mut writes[..len] {
-                w.dst_set = set;
+        match target {
+            NullWriteTarget::InitSet(set) => {
+                for w in &mut writes[..len] {
+                    w.dst_set = set;
+                }
+                unsafe {
+                    self.device.raw.update_descriptor_sets(&writes[..len], &[]);
+                }
             }
-            unsafe {
-                self.device.raw.update_descriptor_sets(&writes[..len], &[]);
+            NullWriteTarget::HeapSlot(heap, mask) => {
+                self.update_set0_slot(heap, slot, mask, &mut writes[..len]);
             }
-        } else {
-            self.update_set0(&mut writes[..len], &mut []);
         }
     }
 
     fn write_null_buffer(&self, heap: DescHeapHandle, slot: u32) {
-        self.write_all_null_views(slot);
-        self.record_slot(
+        self.write_all_null_views(
             heap,
             slot,
             SlotMask::STORAGE_BUFFER | SlotMask::UNIFORM_TEXEL | SlotMask::STORAGE_TEXEL,
         );
-    }
-
-    fn record_slot(&self, heap: DescHeapHandle, slot: u32, mask: SlotMask) {
-        if let Some(entry) = self.heaps.read().unwrap().get(&heap) {
-            let mut slots = entry.slots.write().unwrap();
-            if let Some(cell) = slots.get_mut(slot as usize) {
-                *cell = mask;
-            }
-        }
     }
 
     fn alloc_static_sampler_set(
@@ -2684,5 +2944,266 @@ mod tests {
             (1 << BIND_SAMPLED_IMAGE) | (1 << BIND_STORAGE_BUFFER)
         );
         assert_eq!(fs.entries[1].dirty_mask[5], 1 << BIND_SAMPLED_IMAGE);
+    }
+
+    #[test]
+    fn slot_masks_atomic_load_store_and_concurrent_disjoint_updates() {
+        let slots = Arc::new(SlotMasks::new(64));
+        assert_eq!(slots.load(0), SlotMask::EMPTY);
+        assert_eq!(slots.load(999), SlotMask::EMPTY);
+        slots.store(999, SlotMask::SAMPLER);
+        assert_eq!(slots.load(999), SlotMask::EMPTY);
+
+        let combo = SlotMask::STORAGE_BUFFER | SlotMask::UNIFORM_TEXEL | SlotMask::TLAS;
+        slots.store(7, combo);
+        assert_eq!(slots.load(7), combo);
+        slots.store(7, SlotMask::EMPTY);
+        assert_eq!(slots.load(7), SlotMask::EMPTY);
+
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let slots = Arc::clone(&slots);
+            threads.push(std::thread::spawn(move || {
+                let mask = match t % 4 {
+                    0 => SlotMask::SAMPLED_IMAGE,
+                    1 => SlotMask::STORAGE_IMAGE | SlotMask::SAMPLED_IMAGE,
+                    2 => SlotMask::STORAGE_BUFFER,
+                    _ => SlotMask::STORAGE_TEXEL | SlotMask::UNIFORM_TEXEL,
+                };
+                for iter in 0..200u32 {
+                    for off in 0..8usize {
+                        let idx = t * 8 + off;
+                        slots.store(idx, if iter % 2 == 0 { SlotMask::EMPTY } else { mask });
+                    }
+                }
+                mask
+            }));
+        }
+        for (t, h) in threads.into_iter().enumerate() {
+            let expected = h.join().unwrap();
+            for off in 0..8usize {
+                assert_eq!(slots.load(t * 8 + off), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn stripe_mask_orders_dedups_overlaps_wraps_and_locks_without_deadlock() {
+        let collect = |m: StripeMask| {
+            let mut out = Vec::new();
+            m.for_each_ascending(|i| out.push(i));
+            out
+        };
+
+        let mut empty = StripeMask::default();
+        empty.insert_range(10, 0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.single_stripe(), None);
+        assert!(collect(empty).is_empty());
+
+        let mut single = StripeMask::default();
+        single.insert_range(263, 1);
+        assert_eq!(single.single_stripe(), Some(7));
+        assert_eq!(collect(single), vec![7]);
+
+        let mut unsorted = StripeMask::default();
+        unsorted.insert_range(256 + 7, 1);
+        unsorted.insert_range(7, 1);
+        unsorted.insert_range(3, 1);
+        unsorted.insert_range(130, 1);
+        unsorted.insert_range(127, 1);
+        unsorted.insert_range(0, 1);
+        assert_eq!(unsorted.single_stripe(), None);
+        assert_eq!(collect(unsorted), vec![0, 2, 3, 7, 127]);
+
+        let mut overlap = StripeMask::default();
+        overlap.insert_range(12, 6);
+        overlap.insert_range(10, 5);
+        assert_eq!(collect(overlap), vec![10, 11, 12, 13, 14, 15, 16, 17]);
+
+        let mut wrapped = StripeMask::default();
+        wrapped.insert_range(126, 4);
+        assert_eq!(collect(wrapped), vec![0, 1, 126, 127]);
+
+        let mut full = StripeMask::default();
+        full.insert_range(50, 128);
+        assert_eq!(collect(full), (0..128).collect::<Vec<_>>());
+
+        let stripes = Arc::new(make_slot_stripes());
+        let counter = Arc::new(AtomicU32::new(0));
+        let mut threads = Vec::new();
+        for t in 0..8u32 {
+            let stripes = Arc::clone(&stripes);
+            let counter = Arc::clone(&counter);
+            threads.push(std::thread::spawn(move || {
+                for step in 0..250u32 {
+                    let mut m = StripeMask::default();
+                    m.insert_range((t * 37 + step * 13) % 512, 3);
+                    m.insert_range((127u32.wrapping_sub(t * 11 + step * 7)) % 512, 4);
+                    with_slot_stripes(&stripes, m, || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+            }));
+        }
+        for h in threads {
+            h.join().unwrap();
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 8 * 250);
+    }
+
+    #[test]
+    fn unified_set0_lock_keeps_descriptor_and_slot_mask_atomic() {
+        assert!(!copy_range_has_tlas(false, 8, 0, 1));
+        assert!(copy_range_has_tlas(true, 8, 7, 20));
+        assert!(copy_range_has_tlas(true, 8, 20, 7));
+        assert!(!copy_range_has_tlas(true, 8, 8, 20));
+
+        for tlas_needs_serial in [false, true] {
+            let slot_count = 32usize;
+            let tlas_slots = 8u32;
+            let vk_slots = Arc::new(SlotMasks::new(slot_count));
+            let heap_slots = Arc::new(SlotMasks::new(slot_count));
+            let stripes = Arc::new(make_slot_stripes());
+            let tlas_gate = Arc::new(RwLock::new(()));
+            let non_tlas_active = Arc::new(AtomicU32::new(0));
+            let tlas_active = Arc::new(AtomicU32::new(0));
+
+            let mut threads = Vec::new();
+            for t in 0..4u32 {
+                let vk_slots = Arc::clone(&vk_slots);
+                let heap_slots = Arc::clone(&heap_slots);
+                let stripes = Arc::clone(&stripes);
+                let tlas_gate = Arc::clone(&tlas_gate);
+                let non_tlas_active = Arc::clone(&non_tlas_active);
+                let tlas_active = Arc::clone(&tlas_active);
+                threads.push(std::thread::spawn(move || {
+                    for step in 0..250u32 {
+                        let slot = (t * 7 + step * 3) % (slot_count as u32);
+                        let (mask, has_tlas) = match (t + step) % 5 {
+                            0 => (SlotMask::SAMPLED_IMAGE, false),
+                            1 => (SlotMask::STORAGE_BUFFER | SlotMask::UNIFORM_TEXEL, false),
+                            2 => (SlotMask::STORAGE_IMAGE | SlotMask::SAMPLED_IMAGE, false),
+                            3 if slot < tlas_slots => (SlotMask::TLAS, true),
+                            _ => (SlotMask::EMPTY, false),
+                        };
+                        let mut sm = StripeMask::default();
+                        sm.insert_range(slot, 1);
+                        with_striped_tlas_lock(
+                            tlas_needs_serial,
+                            &tlas_gate,
+                            &stripes,
+                            sm,
+                            has_tlas,
+                            || {
+                                if tlas_needs_serial {
+                                    if has_tlas {
+                                        assert_eq!(non_tlas_active.load(Ordering::Acquire), 0);
+                                        assert_eq!(tlas_active.fetch_add(1, Ordering::AcqRel), 0);
+                                    } else {
+                                        assert_eq!(tlas_active.load(Ordering::Acquire), 0);
+                                        non_tlas_active.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                }
+                                if !mask.is_empty() {
+                                    vk_slots.store(slot as usize, mask);
+                                }
+                                heap_slots.store(slot as usize, mask);
+                                if tlas_needs_serial {
+                                    if has_tlas {
+                                        tlas_active.fetch_sub(1, Ordering::AcqRel);
+                                    } else {
+                                        non_tlas_active.fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }));
+            }
+            for t in 0..4u32 {
+                let vk_slots = Arc::clone(&vk_slots);
+                let heap_slots = Arc::clone(&heap_slots);
+                let stripes = Arc::clone(&stripes);
+                let tlas_gate = Arc::clone(&tlas_gate);
+                let non_tlas_active = Arc::clone(&non_tlas_active);
+                let tlas_active = Arc::clone(&tlas_active);
+                threads.push(std::thread::spawn(move || {
+                    for step in 0..250u32 {
+                        let count = 1 + (step % 4);
+                        let limit = (slot_count as u32) - count;
+                        let src = (t * 5 + step * 11) % (limit + 1);
+                        let dst = limit - ((t * 3 + step * 7) % (limit + 1));
+                        let mut sm = StripeMask::default();
+                        sm.insert_range(src, count);
+                        sm.insert_range(dst, count);
+                        let has_tlas = copy_range_has_tlas(tlas_needs_serial, tlas_slots, src, dst);
+                        with_striped_tlas_lock(
+                            tlas_needs_serial,
+                            &tlas_gate,
+                            &stripes,
+                            sm,
+                            has_tlas,
+                            || {
+                                if tlas_needs_serial {
+                                    if has_tlas {
+                                        assert_eq!(non_tlas_active.load(Ordering::Acquire), 0);
+                                        assert_eq!(tlas_active.fetch_add(1, Ordering::AcqRel), 0);
+                                    } else {
+                                        assert_eq!(tlas_active.load(Ordering::Acquire), 0);
+                                        non_tlas_active.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                }
+                                let mut snap = [SlotMask::EMPTY; 4];
+                                for i in 0..count as usize {
+                                    let m = heap_slots.load(src as usize + i);
+                                    let vk_m = vk_slots.load(src as usize + i);
+                                    assert!(
+                                        vk_m.contains(m),
+                                        "stale src mask {m:?} not in vk {vk_m:?}"
+                                    );
+                                    snap[i] = m;
+                                }
+                                let reverse = dst > src;
+                                for step_i in 0..count as usize {
+                                    let i = if reverse {
+                                        count as usize - 1 - step_i
+                                    } else {
+                                        step_i
+                                    };
+                                    let m = snap[i];
+                                    let s_idx = src as usize + i;
+                                    let d_idx = dst as usize + i;
+                                    if !m.is_empty() && s_idx != d_idx {
+                                        vk_slots.store(d_idx, m);
+                                    }
+                                }
+                                for (i, &m) in snap[..count as usize].iter().enumerate() {
+                                    heap_slots.store(dst as usize + i, m);
+                                }
+                                if tlas_needs_serial {
+                                    if has_tlas {
+                                        tlas_active.fetch_sub(1, Ordering::AcqRel);
+                                    } else {
+                                        non_tlas_active.fetch_sub(1, Ordering::AcqRel);
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }));
+            }
+            for h in threads {
+                h.join().unwrap();
+            }
+            for i in 0..slot_count {
+                let m = heap_slots.load(i);
+                let vk_m = vk_slots.load(i);
+                assert!(
+                    vk_m.contains(m),
+                    "slot {i} heap {m:?} missing from vk {vk_m:?}"
+                );
+            }
+        }
     }
 }

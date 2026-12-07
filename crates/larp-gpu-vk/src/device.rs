@@ -206,6 +206,9 @@ impl VkDevice {
         let mut ext_ptrs: Vec<*const std::ffi::c_char> =
             all_ext_names.iter().map(|s| s.as_ptr()).collect();
 
+        let is_nvidia = instance.vendor_id == 0x10DE;
+        let is_amd = instance.vendor_id == 0x1002;
+        let copy_queue_env = std::env::var("LARP_VK_COPY_QUEUE").ok();
         let queue_families =
             unsafe { vk_inst.get_physical_device_queue_family_properties(pdevice) };
         let gfx_family = pick_graphics_family(&queue_families)
@@ -214,14 +217,14 @@ impl VkDevice {
         let compute_family = gfx_family;
         let compute_index = if gfx_count >= 2 { 1 } else { 0 };
 
-        // Keep copy on the graphics family so EXCLUSIVE resources need no cross-family ownership transfers.
-        let (copy_family, copy_index) = if gfx_count >= 3 {
-            (gfx_family, 2)
-        } else if gfx_count >= 2 {
-            (gfx_family, 1)
-        } else {
-            (gfx_family, 0)
-        };
+        // Use a dedicated transfer family off AMD so RADV SDMA stays on graphics while buffers share concurrently.
+        let (copy_family, copy_index) = pick_copy_queue(
+            &queue_families,
+            gfx_family,
+            is_amd,
+            copy_queue_env.as_deref(),
+        );
+        let copy_queue_count = queue_families[copy_family as usize].queue_count;
         let copy_queue_supports_sparse = queue_families[copy_family as usize]
             .queue_flags
             .contains(vk::QueueFlags::SPARSE_BINDING);
@@ -730,9 +733,8 @@ impl VkDevice {
         let max_texel_buffer_elements = props2.properties.limits.max_texel_buffer_elements;
         let max_storage_buffer_range = u64::from(props2.properties.limits.max_storage_buffer_range);
         let per_stage_res = props2.properties.limits.max_per_stage_resources;
+        let max_compute_work_group_count = props2.properties.limits.max_compute_work_group_count;
 
-        let is_nvidia = instance.vendor_id == 0x10DE;
-        let is_amd = instance.vendor_id == 0x1002;
         let is_lavapipe = props2.properties.device_type == vk::PhysicalDeviceType::CPU
             || instance
                 .device_name
@@ -819,6 +821,7 @@ impl VkDevice {
             supports_dlss: false,
             supports_dlss_fg: false,
             supports_low_latency: has_low_latency2,
+            max_compute_work_group_count,
         };
 
         let ext_mesh_shader =
@@ -841,6 +844,17 @@ impl VkDevice {
         let diag = BreadcrumbTracker::new(vk_inst, pdevice, &raw);
         let busy_tracker = GpuBusyTracker::new();
 
+        let dedicated_copy_queue = copy_family != gfx_family;
+        tracing::info!(
+            dedicated_copy_queue,
+            gfx_family,
+            copy_family,
+            copy_index,
+            copy_queue_count,
+            copy_sparse = copy_queue_supports_sparse,
+            is_amd,
+            "selected Vulkan copy queue"
+        );
         tracing::info!(
             robust_access,
             robust_buffer_access = robust_buf_enabled,
@@ -850,6 +864,7 @@ impl VkDevice {
             maintenance8 = maintenance8_enabled,
             host_query_reset = host_query_reset_enabled,
             max_uab_descriptors = max_update_after_bind_descriptors_in_all_pools,
+            max_compute_work_group_count = ?max_compute_work_group_count,
             "created Vulkan logical device"
         );
 
@@ -912,6 +927,15 @@ impl VkDevice {
 
     pub fn max_update_after_bind_descriptors(&self) -> u32 {
         self.max_update_after_bind_descriptors_in_all_pools
+    }
+
+    pub fn has_dedicated_copy_queue(&self) -> bool {
+        self.copy_queue.family != self.graphics_queue.family
+    }
+
+    pub fn buffer_sharing_families(&self) -> Option<[u32; 2]> {
+        self.has_dedicated_copy_queue()
+            .then_some([self.graphics_queue.family, self.copy_queue.family])
     }
 
     pub fn queue(&self, kind: QueueKind) -> &QueueSlot {
@@ -1254,6 +1278,13 @@ impl VkDevice {
             if compute_distinct {
                 self.dump_queue_checkpoints(cp, "compute", &self.compute_queue);
             }
+            let copy_distinct = (self.copy_queue.family != self.graphics_queue.family
+                || self.copy_queue.index != self.graphics_queue.index)
+                && (self.copy_queue.family != self.compute_queue.family
+                    || self.copy_queue.index != self.compute_queue.index);
+            if copy_distinct {
+                self.dump_queue_checkpoints(cp, "copy", &self.copy_queue);
+            }
         }
         if self.diag.is_device_lost()
             && let Some(fault) = self.ext_device_fault.as_ref()
@@ -1434,6 +1465,80 @@ fn pick_graphics_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
         .map(|(i, _)| i as u32)
 }
 
+fn pick_dedicated_transfer_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
+    let special = vk::QueueFlags::OPTICAL_FLOW_NV
+        | vk::QueueFlags::VIDEO_DECODE_KHR
+        | vk::QueueFlags::VIDEO_ENCODE_KHR;
+    let pure_sparse = families.iter().enumerate().find(|(_, f)| {
+        f.queue_count > 0
+            && f.queue_flags
+                .contains(vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING)
+            && !f
+                .queue_flags
+                .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | special)
+    });
+    if let Some((i, _)) = pure_sparse {
+        return Some(i as u32);
+    }
+    let pure = families.iter().enumerate().find(|(_, f)| {
+        f.queue_count > 0
+            && f.queue_flags.contains(vk::QueueFlags::TRANSFER)
+            && !f
+                .queue_flags
+                .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | special)
+    });
+    if let Some((i, _)) = pure {
+        return Some(i as u32);
+    }
+    families
+        .iter()
+        .enumerate()
+        .find(|(_, f)| {
+            f.queue_count > 0
+                && f.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                && !f.queue_flags.intersects(vk::QueueFlags::GRAPHICS | special)
+        })
+        .map(|(i, _)| i as u32)
+}
+
+fn allow_dedicated_copy_queue(is_amd: bool, env_val: Option<&str>) -> bool {
+    if is_amd {
+        return false;
+    }
+    if let Some(v) = env_val {
+        let t = v.trim();
+        if t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("no")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn pick_copy_queue(
+    families: &[vk::QueueFamilyProperties],
+    gfx_family: u32,
+    is_amd: bool,
+    env_override: Option<&str>,
+) -> (u32, u32) {
+    if allow_dedicated_copy_queue(is_amd, env_override)
+        && let Some(fam) = pick_dedicated_transfer_family(families)
+    {
+        return (fam, 0);
+    }
+    let gfx_count = families[gfx_family as usize].queue_count;
+    if gfx_count >= 3 {
+        (gfx_family, 2)
+    } else if gfx_count >= 2 {
+        (gfx_family, 1)
+    } else {
+        (gfx_family, 0)
+    }
+}
+
 fn pick_optical_flow_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
     families
         .iter()
@@ -1472,7 +1577,15 @@ fn vk_err(op: &str, err: vk::Result) -> BackendError {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_maint8_env;
+    use ash::vk;
+
+    use super::{allow_dedicated_copy_queue, parse_maint8_env, pick_copy_queue};
+
+    fn make_family(flags: vk::QueueFlags, queue_count: u32) -> vk::QueueFamilyProperties {
+        vk::QueueFamilyProperties::default()
+            .queue_flags(flags)
+            .queue_count(queue_count)
+    }
 
     #[test]
     fn maint8_env_defaults_off_and_honors_opt_in() {
@@ -1490,5 +1603,72 @@ mod tests {
         assert!(parse_maint8_env(Some("TRUE")));
         assert!(parse_maint8_env(Some("on")));
         assert!(parse_maint8_env(Some("yes")));
+    }
+
+    #[test]
+    fn copy_queue_prefers_pure_transfer_and_gates_off_amd_and_env() {
+        let gfx = vk::QueueFlags::GRAPHICS
+            | vk::QueueFlags::COMPUTE
+            | vk::QueueFlags::TRANSFER
+            | vk::QueueFlags::SPARSE_BINDING;
+        let compute_xfer = vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+        let pure_xfer = vk::QueueFlags::TRANSFER;
+        let pure_xfer_sparse = vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING;
+
+        let nvidia_like = [
+            make_family(gfx, 16),
+            make_family(compute_xfer, 8),
+            make_family(pure_xfer, 1),
+            make_family(pure_xfer_sparse, 2),
+        ];
+        assert_eq!(pick_copy_queue(&nvidia_like, 0, false, None), (3, 0));
+        assert_eq!(pick_copy_queue(&nvidia_like, 0, false, Some("1")), (3, 0));
+        assert_eq!(pick_copy_queue(&nvidia_like, 0, true, None), (0, 2));
+        assert_eq!(pick_copy_queue(&nvidia_like, 0, true, Some("1")), (0, 2));
+        assert_eq!(pick_copy_queue(&nvidia_like, 0, false, Some("0")), (0, 2));
+        assert_eq!(
+            pick_copy_queue(&nvidia_like, 0, false, Some("false")),
+            (0, 2)
+        );
+        assert_eq!(pick_copy_queue(&nvidia_like, 0, false, Some("OFF")), (0, 2));
+
+        let no_sparse_pure = [
+            make_family(gfx, 4),
+            make_family(compute_xfer, 4),
+            make_family(pure_xfer, 2),
+        ];
+        assert_eq!(pick_copy_queue(&no_sparse_pure, 0, false, None), (2, 0));
+
+        let compute_fallback = [make_family(gfx, 4), make_family(compute_xfer, 4)];
+        assert_eq!(pick_copy_queue(&compute_fallback, 0, false, None), (1, 0));
+
+        let single_family = [make_family(gfx, 2)];
+        assert_eq!(pick_copy_queue(&single_family, 0, false, None), (0, 1));
+        let single_queue = [make_family(gfx, 1)];
+        assert_eq!(pick_copy_queue(&single_queue, 0, false, None), (0, 0));
+
+        let optical_and_video = [
+            make_family(gfx, 4),
+            make_family(pure_xfer_sparse | vk::QueueFlags::OPTICAL_FLOW_NV, 1),
+            make_family(pure_xfer | vk::QueueFlags::VIDEO_DECODE_KHR, 1),
+            make_family(compute_xfer | vk::QueueFlags::VIDEO_ENCODE_KHR, 1),
+            make_family(pure_xfer, 2),
+        ];
+        assert_eq!(pick_copy_queue(&optical_and_video, 0, false, None), (4, 0));
+
+        let only_special_transfer = [
+            make_family(gfx, 4),
+            make_family(pure_xfer | vk::QueueFlags::OPTICAL_FLOW_NV, 1),
+            make_family(pure_xfer | vk::QueueFlags::VIDEO_DECODE_KHR, 1),
+            make_family(pure_xfer | vk::QueueFlags::VIDEO_ENCODE_KHR, 1),
+        ];
+        assert_eq!(
+            pick_copy_queue(&only_special_transfer, 0, false, None),
+            (0, 2)
+        );
+
+        assert!(allow_dedicated_copy_queue(false, None));
+        assert!(!allow_dedicated_copy_queue(true, None));
+        assert!(!allow_dedicated_copy_queue(false, Some("no")));
     }
 }

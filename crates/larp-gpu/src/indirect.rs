@@ -815,6 +815,35 @@ pub(crate) fn bound_split(
     record_clamp(cmd, dst, budget_va, src, None, (2, 12, 1), IN_PARTS)
 }
 
+#[cfg(target_os = "linux")]
+impl Bound {
+    pub(crate) const fn max_work_group_count(self) -> [u32; 3] {
+        match self {
+            Self::Cpu | Self::Writer | Self::Screen | Self::Unread => [PART, PART, PART],
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn can_dispatch_indirect_direct(
+    kind: larp_gpu_abi::IndirectKind,
+    bound: Option<Bound>,
+    has_count_buffer: bool,
+    max_command_count: u32,
+    max_compute_work_group_count: [u32; 3],
+) -> bool {
+    if kind != larp_gpu_abi::IndirectKind::Dispatch || has_count_buffer || max_command_count == 0 {
+        return false;
+    }
+    let Some(bound) = bound else {
+        return false;
+    };
+    let required = bound.max_work_group_count();
+    required[0] <= max_compute_work_group_count[0]
+        && required[1] <= max_compute_work_group_count[1]
+        && required[2] <= max_compute_work_group_count[2]
+}
+
 #[cfg(all(target_os = "linux", feature = "diagnostics"))]
 pub(crate) fn record_check(
     cmd: larp_gpu_abi::CmdListHandle,
@@ -827,7 +856,10 @@ pub(crate) fn record_check(
     let base = backend.buffer_gpu_address(src);
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
         Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
+        None => {
+            let Some(rebased) = base.checked_add(src_offset) else { return false };
+            (rebased, 0)
+        }
     };
     if !src_gpu.is_multiple_of(4) || !budget_va.is_multiple_of(4) {
         return false;
@@ -842,4 +874,91 @@ pub(crate) fn record_check(
     };
     backend.cmd_clamp_indirect(cmd, &params, src_gpu, src_gpu, budget_va, budget_va);
     true
+}
+
+#[cfg(all(target_os = "linux", test))]
+mod tests {
+    use larp_gpu_abi::{DeviceCapabilities, IndirectKind};
+
+    use super::{Bound, PART, bounded, can_dispatch_indirect_direct};
+
+    #[test]
+    fn direct_indirect_allows_bounded_single_and_multi_dispatch() {
+        let caps_default = DeviceCapabilities::default().max_compute_work_group_count;
+        let caps_wide_x = [2_147_483_647, PART, PART];
+        for b in [Bound::Cpu, Bound::Writer, Bound::Screen, Bound::Unread] {
+            for max in [1, 2, 8, 64] {
+                assert!(can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), false, max, caps_default));
+                assert!(can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), false, max, caps_wide_x));
+            }
+        }
+        for hash in ["3b471c122be79b3e", "0184869d6e47e5fa", "2854b7f2e22168ed", "deadbeefcafebabe"] {
+            let b = bounded(hash);
+            assert!(b.is_some());
+            assert!(can_dispatch_indirect_direct(IndirectKind::Dispatch, b, false, 1, caps_default));
+            assert!(can_dispatch_indirect_direct(IndirectKind::Dispatch, b, false, 4, caps_wide_x));
+        }
+    }
+
+    #[test]
+    fn direct_indirect_clamps_count_buffer_unbounded_zero_and_non_dispatch() {
+        let caps_wide_x = [2_147_483_647, PART, PART];
+        for b in [Bound::Cpu, Bound::Writer, Bound::Screen, Bound::Unread] {
+            assert!(!can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), true, 1, caps_wide_x));
+            assert!(!can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), true, 4, caps_wide_x));
+            assert!(!can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), false, 0, caps_wide_x));
+            for kind in [IndirectKind::Draw, IndirectKind::DrawIndexed, IndirectKind::DispatchMesh] {
+                assert!(!can_dispatch_indirect_direct(kind, Some(b), false, 1, caps_wide_x));
+            }
+        }
+        assert_eq!(bounded("2dc364df5d3278b8"), None);
+        assert!(!can_dispatch_indirect_direct(IndirectKind::Dispatch, None, false, 1, caps_wide_x));
+        assert!(!can_dispatch_indirect_direct(IndirectKind::Dispatch, None, false, 4, caps_wide_x));
+    }
+
+    #[test]
+    fn direct_indirect_checks_every_workgroup_axis_and_exact_boundary() {
+        for b in [Bound::Cpu, Bound::Writer, Bound::Screen, Bound::Unread] {
+            let req = b.max_work_group_count();
+            assert_eq!(req, [PART, PART, PART]);
+            assert!(can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), false, 1, req));
+            assert!(can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), false, 4, req));
+            assert!(!can_dispatch_indirect_direct(
+                IndirectKind::Dispatch,
+                Some(b),
+                false,
+                1,
+                [req[0] - 1, req[1], req[2]],
+            ));
+            assert!(!can_dispatch_indirect_direct(
+                IndirectKind::Dispatch,
+                Some(b),
+                false,
+                1,
+                [req[0], req[1] - 1, req[2]],
+            ));
+            assert!(!can_dispatch_indirect_direct(
+                IndirectKind::Dispatch,
+                Some(b),
+                false,
+                1,
+                [req[0], req[1], req[2] - 1],
+            ));
+            assert!(!can_dispatch_indirect_direct(
+                IndirectKind::Dispatch,
+                Some(b),
+                false,
+                1,
+                [2_147_483_647, req[1] - 1, req[2]],
+            ));
+            assert!(!can_dispatch_indirect_direct(
+                IndirectKind::Dispatch,
+                Some(b),
+                false,
+                1,
+                [2_147_483_647, req[1], req[2] - 1],
+            ));
+            assert!(!can_dispatch_indirect_direct(IndirectKind::Dispatch, Some(b), false, 1, [0, 0, 0]));
+        }
+    }
 }

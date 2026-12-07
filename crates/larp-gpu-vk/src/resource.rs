@@ -511,10 +511,7 @@ impl ResourceStore {
         } else {
             byte_size
         };
-        if kind == MemoryKind::Card
-            && pool == MemoryPool::RayTracing
-            && self.device.caps.raytracing_tier > 0
-            && vk_size <= RT_POOL_MAX_BUFFER_BYTES
+        if buffer_uses_rt_pool(kind, pool, self.device.caps.raytracing_tier, vk_size)
             && let Some(reused) = self
                 .rt_buffer_pool
                 .lock()
@@ -543,16 +540,12 @@ impl ResourceStore {
             return Ok(id);
         }
         let usage = self.buffer_usage(accel_struct);
-        let create_info = vk::BufferCreateInfo::default()
-            .size(vk_size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe {
-            self.device
-                .raw
-                .create_buffer(&create_info, None)
-                .map_err(|e| vk_err(e, "vkCreateBuffer"))?
-        };
+        let buffer = self.create_vk_buffer(
+            vk_size,
+            usage,
+            vk::BufferCreateFlags::empty(),
+            "vkCreateBuffer",
+        )?;
         let req = unsafe { self.device.raw.get_buffer_memory_requirements(buffer) };
         let token = match self.memory.allocate(kind, pool, req, true) {
             Ok(t) => t,
@@ -594,12 +587,8 @@ impl ResourceStore {
         let id = self
             .buffers
             .insert(BufferId::from_parts, Arc::new(BufferRecord::new(entry)));
-        if zero_init
-            && kind == MemoryKind::Card
-            && size > 0
-            && !accel_struct
-            && pool != MemoryPool::RayTracing
-        {
+        // Only GPU-only Card buffers are GPU-zeroed; host-mapped UploadCard/CardMapped must keep CPU writes intact.
+        if buffer_needs_gpu_zero_init(kind, zero_init, size, accel_struct, pool) {
             self.pending_zero_buffers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -622,16 +611,12 @@ impl ResourceStore {
             .ok_or(BackendError::InvalidHandle("heap"))?;
         let byte_size = size.max(1);
         let usage = self.buffer_usage(false);
-        let create_info = vk::BufferCreateInfo::default()
-            .size(byte_size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe {
-            self.device
-                .raw
-                .create_buffer(&create_info, None)
-                .map_err(|e| vk_err(e, "vkCreateBuffer(placed)"))?
-        };
+        let buffer = self.create_vk_buffer(
+            byte_size,
+            usage,
+            vk::BufferCreateFlags::empty(),
+            "vkCreateBuffer(placed)",
+        )?;
         if let Err(e) = unsafe {
             self.device
                 .raw
@@ -680,17 +665,7 @@ impl ResourceStore {
         let flags = vk::BufferCreateFlags::SPARSE_BINDING
             | vk::BufferCreateFlags::SPARSE_RESIDENCY
             | vk::BufferCreateFlags::SPARSE_ALIASED;
-        let create_info = vk::BufferCreateInfo::default()
-            .flags(flags)
-            .size(byte_size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let buffer = unsafe {
-            self.device
-                .raw
-                .create_buffer(&create_info, None)
-                .map_err(|e| vk_err(e, "vkCreateBuffer(sparse)"))?
-        };
+        let buffer = self.create_vk_buffer(byte_size, usage, flags, "vkCreateBuffer(sparse)")?;
         let gpu_va = self.query_buffer_bda(buffer);
         if gpu_va != 0 {
             self.bda_index
@@ -752,11 +727,13 @@ impl ResourceStore {
         }
         self.destroy_buffer_views(&record);
         if !record.entry.sparse
-            && record.entry.pool == MemoryPool::RayTracing
-            && self.device.caps.raytracing_tier > 0
-            && record.entry.vk_size <= RT_POOL_MAX_BUFFER_BYTES
             && let Some(token) = record.entry.alloc
-            && token.kind == MemoryKind::Card
+            && buffer_uses_rt_pool(
+                token.kind,
+                record.entry.pool,
+                self.device.caps.raytracing_tier,
+                record.entry.vk_size,
+            )
         {
             let candidate = PooledRtBuffer {
                 buffer: record.entry.buffer,
@@ -1336,6 +1313,33 @@ impl ResourceStore {
             .queue_bind_sparse(queue, &vk_ops, wait_fence, signal_fence)
     }
 
+    fn create_vk_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        flags: vk::BufferCreateFlags,
+        context: &'static str,
+    ) -> BackendResult<vk::Buffer> {
+        let sharing_families = self.device.buffer_sharing_families();
+        let mut create_info = vk::BufferCreateInfo::default()
+            .flags(flags)
+            .size(size)
+            .usage(usage);
+        if let Some(ref families) = sharing_families {
+            create_info = create_info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families);
+        } else {
+            create_info = create_info.sharing_mode(vk::SharingMode::EXCLUSIVE);
+        }
+        unsafe {
+            self.device
+                .raw
+                .create_buffer(&create_info, None)
+                .map_err(|e| vk_err(e, context))
+        }
+    }
+
     fn buffer_usage(&self, accel_struct: bool) -> vk::BufferUsageFlags {
         let mut usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
             | vk::BufferUsageFlags::TRANSFER_SRC
@@ -1562,6 +1566,32 @@ fn alloc_dummy_zero(
         }
     }
     Some((buffer, token, DUMMY_ZERO_BUFFER_SIZE))
+}
+
+fn buffer_uses_rt_pool(
+    kind: MemoryKind,
+    pool: MemoryPool,
+    raytracing_tier: u32,
+    vk_size: u64,
+) -> bool {
+    kind == MemoryKind::Card
+        && pool == MemoryPool::RayTracing
+        && raytracing_tier > 0
+        && vk_size <= RT_POOL_MAX_BUFFER_BYTES
+}
+
+fn buffer_needs_gpu_zero_init(
+    kind: MemoryKind,
+    zero_init: bool,
+    size: u64,
+    accel_struct: bool,
+    pool: MemoryPool,
+) -> bool {
+    zero_init
+        && kind == MemoryKind::Card
+        && size > 0
+        && !accel_struct
+        && pool != MemoryPool::RayTracing
 }
 
 fn buffer_resource_desc(size: u64, uav: bool) -> ResourceDesc {
@@ -1968,5 +1998,42 @@ mod tests {
             |_| {},
         );
         assert!(matches!(post, Err(BackendError::InvalidHandle("image"))));
+    }
+
+    #[test]
+    fn upload_card_skips_gpu_zero_init_and_unmapped_rt_pool() {
+        assert!(buffer_uses_rt_pool(
+            MemoryKind::Card,
+            MemoryPool::RayTracing,
+            11,
+            4096
+        ));
+        assert!(!buffer_uses_rt_pool(
+            MemoryKind::UploadCard,
+            MemoryPool::RayTracing,
+            11,
+            4096
+        ));
+        assert!(buffer_needs_gpu_zero_init(
+            MemoryKind::Card,
+            true,
+            4096,
+            false,
+            MemoryPool::Copies
+        ));
+        assert!(!buffer_needs_gpu_zero_init(
+            MemoryKind::UploadCard,
+            true,
+            4096,
+            false,
+            MemoryPool::Upload
+        ));
+        assert!(!buffer_needs_gpu_zero_init(
+            MemoryKind::CardMapped,
+            true,
+            4096,
+            false,
+            MemoryPool::Copies
+        ));
     }
 }

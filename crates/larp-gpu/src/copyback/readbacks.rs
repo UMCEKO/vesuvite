@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::Weak;
 
 #[cfg(target_os = "linux")]
-use larp_gpu_abi::{CmdListHandle, LegacyBarrier, MemoryKind, MemoryPool};
+use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion, LegacyBarrier, MemoryKind, MemoryPool};
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -463,17 +463,38 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
 }
 
 #[cfg(target_os = "linux")]
+fn emit_readback_ranges<'a, I, F>(items: I, mut emit: F)
+where
+    I: IntoIterator<Item = (BufferId, BufferId, &'a [(usize, usize)])>,
+    F: FnMut(BufferId, BufferId, &[CopyBufferRegion]),
+{
+    let mut batcher = crate::host::CopyRegionBatcher::new();
+    for (dst, src, ranges) in items {
+        for &(from, to) in ranges {
+            if to > from {
+                batcher.push(
+                    dst,
+                    src,
+                    CopyBufferRegion { dst_offset: from as u64, src_offset: from as u64, size: (to - from) as u64 },
+                    &mut emit,
+                );
+            }
+        }
+    }
+    batcher.flush(&mut emit);
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn record(list: CmdListHandle, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
     let Some(backend) = crate::backend::backend() else { return };
     backend.cmd_legacy_barriers(list, &[LegacyBarrier::Uav { buffer: None }]);
-    for c in copies {
-        for &(from, to) in &c.ranges {
-            backend.cmd_copy_buffer_region(list, c.buffer.id(), from as u64, c.shadow.buffer, from as u64, (to - from) as u64);
-        }
-    }
+    emit_readback_ranges(
+        copies.iter().map(|c| (c.buffer.id(), c.shadow.buffer, c.ranges.as_slice())),
+        |dst, src, regions| backend.cmd_copy_buffer_regions(list, dst, src, regions),
+    );
 }
 
 /// The list holding `copies` could not be recorded.
@@ -905,4 +926,45 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::emit_readback_ranges;
+    use larp_gpu_abi::{BufferId, CopyBufferRegion};
+
+    #[test]
+    fn readback_ranges_batch_per_object_and_skip_empty_ranges() {
+        let rb1 = BufferId::from_parts(1, 1);
+        let sh1 = BufferId::from_parts(2, 1);
+        let rb2 = BufferId::from_parts(3, 1);
+        let sh2 = BufferId::from_parts(4, 1);
+        let r1 = [(16, 48), (64, 64), (128, 256), (96, 80)];
+        let r2 = [(0, 32), (64, 96)];
+        let mut batches = Vec::new();
+        emit_readback_ranges([(rb1, sh1, r1.as_slice()), (rb2, sh2, r2.as_slice())], |dst, src, regions| {
+            batches.push((dst, src, regions.to_vec()));
+        });
+        assert_eq!(
+            batches,
+            vec![
+                (
+                    rb1,
+                    sh1,
+                    vec![
+                        CopyBufferRegion { dst_offset: 16, src_offset: 16, size: 32 },
+                        CopyBufferRegion { dst_offset: 128, src_offset: 128, size: 128 },
+                    ],
+                ),
+                (
+                    rb2,
+                    sh2,
+                    vec![
+                        CopyBufferRegion { dst_offset: 0, src_offset: 0, size: 32 },
+                        CopyBufferRegion { dst_offset: 64, src_offset: 64, size: 32 },
+                    ],
+                ),
+            ]
+        );
+    }
 }

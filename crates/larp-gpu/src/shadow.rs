@@ -3639,13 +3639,405 @@ struct Entry {
     object: Option<Arc<crate::bufobj::Object>>,
 }
 
-/// Title buffers by (start address, resource), with their copy once made.
-/// Read by every lookup ([`find`]) of every recording thread; written where
-/// an entry is registered, removed or reclassed, or its copy is made or let
-/// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+const NO_NODE: u32 = u32::MAX;
 
-type Buffers = BTreeMap<(u64, usize), Entry>;
+#[derive(Clone, Copy)]
+struct IntervalNode {
+    key: (u64, usize),
+    end: u64,
+    max_end: u64,
+    left: u32,
+    right: u32,
+    height: u8,
+}
+
+struct IntervalTree {
+    nodes: Vec<IntervalNode>,
+    free: Vec<u32>,
+    root: u32,
+}
+
+impl IntervalTree {
+    const fn new() -> Self {
+        Self { nodes: Vec::new(), free: Vec::new(), root: NO_NODE }
+    }
+
+    #[inline]
+    fn node_height(&self, idx: u32) -> u8 {
+        if idx == NO_NODE { 0 } else { self.nodes[idx as usize].height }
+    }
+
+    #[inline]
+    fn node_max_end(&self, idx: u32) -> u64 {
+        if idx == NO_NODE { 0 } else { self.nodes[idx as usize].max_end }
+    }
+
+    #[inline]
+    fn update(&mut self, idx: u32) {
+        let n = self.nodes[idx as usize];
+        let lh = self.node_height(n.left);
+        let rh = self.node_height(n.right);
+        let lm = self.node_max_end(n.left);
+        let rm = self.node_max_end(n.right);
+        let node = &mut self.nodes[idx as usize];
+        node.height = 1 + lh.max(rh);
+        node.max_end = n.end.max(lm).max(rm);
+    }
+
+    #[inline]
+    fn balance_factor(&self, idx: u32) -> i32 {
+        let n = self.nodes[idx as usize];
+        i32::from(self.node_height(n.left)) - i32::from(self.node_height(n.right))
+    }
+
+    fn rotate_right(&mut self, y: u32) -> u32 {
+        let x = self.nodes[y as usize].left;
+        let t2 = self.nodes[x as usize].right;
+        self.nodes[x as usize].right = y;
+        self.nodes[y as usize].left = t2;
+        self.update(y);
+        self.update(x);
+        x
+    }
+
+    fn rotate_left(&mut self, x: u32) -> u32 {
+        let y = self.nodes[x as usize].right;
+        let t2 = self.nodes[y as usize].left;
+        self.nodes[y as usize].left = x;
+        self.nodes[x as usize].right = t2;
+        self.update(x);
+        self.update(y);
+        y
+    }
+
+    fn rebalance(&mut self, idx: u32) -> u32 {
+        self.update(idx);
+        let bf = self.balance_factor(idx);
+        if bf > 1 {
+            let left = self.nodes[idx as usize].left;
+            if self.balance_factor(left) < 0 {
+                let rotated = self.rotate_left(left);
+                self.nodes[idx as usize].left = rotated;
+            }
+            return self.rotate_right(idx);
+        }
+        if bf < -1 {
+            let right = self.nodes[idx as usize].right;
+            if self.balance_factor(right) > 0 {
+                let rotated = self.rotate_right(right);
+                self.nodes[idx as usize].right = rotated;
+            }
+            return self.rotate_left(idx);
+        }
+        idx
+    }
+
+    fn alloc_node(&mut self, key: (u64, usize), end: u64) -> u32 {
+        let node = IntervalNode { key, end, max_end: end, left: NO_NODE, right: NO_NODE, height: 1 };
+        if let Some(idx) = self.free.pop() {
+            self.nodes[idx as usize] = node;
+            idx
+        } else {
+            let idx = self.nodes.len() as u32;
+            self.nodes.push(node);
+            idx
+        }
+    }
+
+    fn insert(&mut self, key: (u64, usize), end: u64) {
+        self.root = self.insert_at(self.root, key, end);
+    }
+
+    fn insert_at(&mut self, idx: u32, key: (u64, usize), end: u64) -> u32 {
+        if idx == NO_NODE {
+            return self.alloc_node(key, end);
+        }
+        match key.cmp(&self.nodes[idx as usize].key) {
+            std::cmp::Ordering::Less => {
+                let left = self.insert_at(self.nodes[idx as usize].left, key, end);
+                self.nodes[idx as usize].left = left;
+            }
+            std::cmp::Ordering::Greater => {
+                let right = self.insert_at(self.nodes[idx as usize].right, key, end);
+                self.nodes[idx as usize].right = right;
+            }
+            std::cmp::Ordering::Equal => {
+                self.nodes[idx as usize].end = end;
+                self.update(idx);
+                return idx;
+            }
+        }
+        self.rebalance(idx)
+    }
+
+    fn remove(&mut self, key: (u64, usize)) {
+        self.root = self.remove_at(self.root, key);
+    }
+
+    fn take_min(&mut self, idx: u32) -> (u32, (u64, usize), u64) {
+        let left = self.nodes[idx as usize].left;
+        if left == NO_NODE {
+            let n = self.nodes[idx as usize];
+            self.free.push(idx);
+            return (n.right, n.key, n.end);
+        }
+        let (new_left, min_key, min_end) = self.take_min(left);
+        self.nodes[idx as usize].left = new_left;
+        (self.rebalance(idx), min_key, min_end)
+    }
+
+    fn remove_at(&mut self, idx: u32, key: (u64, usize)) -> u32 {
+        if idx == NO_NODE {
+            return NO_NODE;
+        }
+        match key.cmp(&self.nodes[idx as usize].key) {
+            std::cmp::Ordering::Less => {
+                let left = self.remove_at(self.nodes[idx as usize].left, key);
+                self.nodes[idx as usize].left = left;
+                self.rebalance(idx)
+            }
+            std::cmp::Ordering::Greater => {
+                let right = self.remove_at(self.nodes[idx as usize].right, key);
+                self.nodes[idx as usize].right = right;
+                self.rebalance(idx)
+            }
+            std::cmp::Ordering::Equal => {
+                let n = self.nodes[idx as usize];
+                if n.left == NO_NODE {
+                    self.free.push(idx);
+                    return n.right;
+                }
+                if n.right == NO_NODE {
+                    self.free.push(idx);
+                    return n.left;
+                }
+                let (new_right, succ_key, succ_end) = self.take_min(n.right);
+                let node = &mut self.nodes[idx as usize];
+                node.key = succ_key;
+                node.end = succ_end;
+                node.right = new_right;
+                self.rebalance(idx)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.root = NO_NODE;
+    }
+
+    fn holding(&self, address: u64, end: u64) -> Option<(u64, usize)> {
+        self.holding_in(self.root, (address, usize::MAX), end)
+    }
+
+    fn holding_in(&self, idx: u32, limit: (u64, usize), end: u64) -> Option<(u64, usize)> {
+        if idx == NO_NODE {
+            return None;
+        }
+        let n = self.nodes[idx as usize];
+        if n.max_end < end {
+            return None;
+        }
+        if n.key > limit {
+            return self.holding_in(n.left, limit, end);
+        }
+        if let Some(found) = self.holding_in(n.right, limit, end) {
+            return Some(found);
+        }
+        if n.end >= end {
+            return Some(n.key);
+        }
+        self.rightmost_with_end(n.left, end)
+    }
+
+    fn rightmost_with_end(&self, mut idx: u32, end: u64) -> Option<(u64, usize)> {
+        while idx != NO_NODE {
+            let n = self.nodes[idx as usize];
+            if n.max_end < end {
+                return None;
+            }
+            if n.right != NO_NODE && self.nodes[n.right as usize].max_end >= end {
+                idx = n.right;
+            } else if n.end >= end {
+                return Some(n.key);
+            } else {
+                idx = n.left;
+            }
+        }
+        None
+    }
+
+    fn max_key_le(&self, limit: (u64, usize)) -> Option<(u64, usize)> {
+        let mut idx = self.root;
+        let mut best = None;
+        while idx != NO_NODE {
+            let n = self.nodes[idx as usize];
+            if n.key <= limit {
+                best = Some(n.key);
+                idx = n.right;
+            } else {
+                idx = n.left;
+            }
+        }
+        best
+    }
+
+    fn min_key_gt(&self, limit: (u64, usize)) -> Option<(u64, usize)> {
+        let mut idx = self.root;
+        let mut best = None;
+        while idx != NO_NODE {
+            let n = self.nodes[idx as usize];
+            if n.key > limit {
+                best = Some(n.key);
+                idx = n.left;
+            } else {
+                idx = n.right;
+            }
+        }
+        best
+    }
+
+    fn range_max_end(&self, lo_excl: (u64, usize), hi_incl: (u64, usize)) -> u64 {
+        if lo_excl >= hi_incl {
+            return 0;
+        }
+        let mut cur = self.root;
+        while cur != NO_NODE {
+            let n = self.nodes[cur as usize];
+            if n.key <= lo_excl {
+                cur = n.right;
+            } else if n.key > hi_incl {
+                cur = n.left;
+            } else {
+                let mut ans = n.end;
+                let mut l = n.left;
+                while l != NO_NODE {
+                    let ln = self.nodes[l as usize];
+                    if ln.key > lo_excl {
+                        ans = ans.max(ln.end).max(self.node_max_end(ln.right));
+                        l = ln.left;
+                    } else {
+                        l = ln.right;
+                    }
+                }
+                let mut r = n.right;
+                while r != NO_NODE {
+                    let rn = self.nodes[r as usize];
+                    if rn.key <= hi_incl {
+                        ans = ans.max(rn.end).max(self.node_max_end(rn.left));
+                        r = rn.right;
+                    } else {
+                        r = rn.left;
+                    }
+                }
+                return ans;
+            }
+        }
+        0
+    }
+
+    fn holding_span(&self, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+        let limit = (address, usize::MAX);
+        let key = self.holding_in(self.root, limit, end)?;
+        let last = self.max_key_le(limit)?;
+        let passed = self.range_max_end(key, last);
+        let until = self.min_key_gt(limit).map_or(u64::MAX, |k| k.0);
+        Some((key, last.0.max(passed), until))
+    }
+}
+
+struct Buffers {
+    map: BTreeMap<(u64, usize), Entry>,
+    index: IntervalTree,
+    epoch: u64,
+    global: bool,
+}
+
+impl Buffers {
+    #[cfg(test)]
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), index: IntervalTree::new(), epoch: 1, global: false }
+    }
+
+    const fn new_global() -> Self {
+        Self { map: BTreeMap::new(), index: IntervalTree::new(), epoch: 1, global: true }
+    }
+
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+        if self.global {
+            VIEW_EXTENT_EPOCH.store(self.epoch, Ordering::Release);
+        }
+    }
+
+    fn insert(&mut self, key: (u64, usize), entry: Entry) -> Option<Entry> {
+        self.index.insert(key, entry.end);
+        let prev = self.map.insert(key, entry);
+        self.bump_epoch();
+        prev
+    }
+
+    fn remove(&mut self, key: &(u64, usize)) -> Option<Entry> {
+        let prev = self.map.remove(key);
+        if prev.is_some() {
+            self.index.remove(*key);
+            self.bump_epoch();
+        }
+        prev
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        if !self.map.is_empty() {
+            self.map.clear();
+            self.index.clear();
+            self.bump_epoch();
+        }
+    }
+
+    fn get(&self, key: &(u64, usize)) -> Option<&Entry> {
+        self.map.get(key)
+    }
+
+    fn get_mut(&mut self, key: &(u64, usize)) -> Option<&mut Entry> {
+        self.map.get_mut(key)
+    }
+
+    fn range<R: std::ops::RangeBounds<(u64, usize)>>(
+        &self,
+        range: R,
+    ) -> std::collections::btree_map::Range<'_, (u64, usize), Entry> {
+        self.map.range(range)
+    }
+
+    fn range_mut<R: std::ops::RangeBounds<(u64, usize)>>(
+        &mut self,
+        range: R,
+    ) -> std::collections::btree_map::RangeMut<'_, (u64, usize), Entry> {
+        self.map.range_mut(range)
+    }
+
+    fn values(&self) -> std::collections::btree_map::Values<'_, (u64, usize), Entry> {
+        self.map.values()
+    }
+}
+
+impl std::ops::Index<&(u64, usize)> for Buffers {
+    type Output = Entry;
+
+    fn index(&self, key: &(u64, usize)) -> &Entry {
+        &self.map[key]
+    }
+}
+
+// Title buffers by (start address, resource), protected for concurrent reads and rare structural writes.
+static BUFFERS: RwLock<Buffers> = RwLock::new(Buffers::new_global());
+static VIEW_EXTENT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
@@ -3653,8 +4045,6 @@ fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
 
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
     map
 }
@@ -4266,11 +4656,11 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
-        .rev()
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+    let end = address.checked_add(1)?;
+    let map = buffers();
+    let k = holding(&map, address, end)?;
+    let e = map.get(&k)?;
+    Some((k.0, e.end - k.0))
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
@@ -4412,7 +4802,7 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
 
 /// The innermost title buffer holding `[address, end)`.
 fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX)).rev().find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+    map.index.holding(address, end)
 }
 
 /// The outermost registered title buffer of the graphics heap that holds
@@ -4437,68 +4827,123 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
 fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
-    let mut from = None;
-    let mut passed = 0;
-    for (k, e) in map.range(..=(address, usize::MAX)).rev() {
-        let from = *from.get_or_insert(k.0);
-        if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
-        }
-        passed = passed.max(e.end);
-    }
-    None
+    map.index.holding_span(address, end)
 }
 
-/// The bytes from `base` a buffer view described as `[base, base + width)`
-/// is found by, the view's elements ending at `read_end`: `width`, or the
-/// size of the buffer registered at `base` where the description pads it.
-///
-/// The title describes the placed views of its vertex and index buffers
-/// with the buffer's count x stride rounded up to 16 B
-/// (`desc_create_buffer_srv_r16_q` 0x1415E6C70, `desc_create_buffer_srv_raw_q`
-/// 0x144EC5A70; `gbuf_create_resource` 0x14006DC20 sizes their API resource
-/// so too), while their memory is count x stride, allocated on 16 B, and
-/// such a buffer with no API resource is registered with count x stride
-/// (`crate::bufobj`). The view's elements end inside count x stride; the 4
-/// to 12 bytes past it are the allocation's alignment. Found by the padded
-/// width, no registered buffer held the view and the lookup made a window
-/// outside buffers over it. So when
-/// no registered buffer holds `[base, base + width)`, `width` is the
-/// longest buffer at `base` rounded up to 16 B and the view's elements end
-/// inside that buffer, the view is that buffer's.
+const VIEW_EXTENT_CACHE_CAP: usize = 1024;
+
+#[derive(Clone, Copy)]
+enum ViewExtentEntry {
+    Width,
+    AtBase {
+        len: u64,
+        #[cfg(feature = "diagnostics")]
+        tail_held: bool,
+        #[cfg(feature = "diagnostics")]
+        chain: Option<[u64; crate::writers::DEPTH]>,
+    },
+}
+
+struct ViewExtentCache {
+    epoch: u64,
+    map: crate::host::FastMap<(u64, u64), ViewExtentEntry>,
+}
+
+impl ViewExtentCache {
+    fn new() -> Self {
+        Self { epoch: 0, map: crate::host::FastMap::default() }
+    }
+
+    fn get(&self, epoch: u64, base: u64, width: u64) -> Option<ViewExtentEntry> {
+        (self.epoch == epoch).then(|| self.map.get(&(base, width)).copied()).flatten()
+    }
+
+    fn insert(&mut self, epoch: u64, base: u64, width: u64, entry: ViewExtentEntry) {
+        if self.epoch != epoch {
+            self.map.clear();
+            self.epoch = epoch;
+        } else if self.map.len() >= VIEW_EXTENT_CACHE_CAP {
+            self.map.clear();
+        }
+        self.map.insert((base, width), entry);
+    }
+}
+
+thread_local! {
+    static VIEW_EXTENT_CACHE: std::cell::RefCell<ViewExtentCache> =
+        std::cell::RefCell::new(ViewExtentCache::new());
+}
+
+fn compute_view_extent(map: &Buffers, base: u64, end: u64) -> ViewExtentEntry {
+    if holding(map, base, end).is_some() {
+        return ViewExtentEntry::Width;
+    }
+    let Some((_, entry)) = map.range((base, 0)..=(base, usize::MAX)).max_by_key(|(_, e)| e.end) else {
+        return ViewExtentEntry::Width;
+    };
+    let len = entry.end - base;
+    ViewExtentEntry::AtBase {
+        len,
+        #[cfg(feature = "diagnostics")]
+        tail_held: map.range((entry.end, 0)..(end, 0)).next().is_some(),
+        #[cfg(feature = "diagnostics")]
+        chain: entry.object.as_ref().map(|o| o.chain()),
+    }
+}
+
+fn finish_view_extent(entry: ViewExtentEntry, base: u64, width: u64, read_end: u64) -> u64 {
+    match entry {
+        ViewExtentEntry::Width => width,
+        ViewExtentEntry::AtBase {
+            len,
+            #[cfg(feature = "diagnostics")]
+            tail_held,
+            #[cfg(feature = "diagnostics")]
+            chain,
+        } => {
+            let padded = len.next_multiple_of(16) == width;
+            let inside = read_end <= base + len;
+            #[cfg(feature = "diagnostics")]
+            padded::seen(base, len, width, padded, inside, tail_held, chain);
+            if padded && inside { len } else { width }
+        }
+    }
+}
+
+#[cfg(test)]
+fn view_extent_in(map: &Buffers, cache: &mut ViewExtentCache, base: u64, width: u64, read_end: u64) -> u64 {
+    if width == 0 || !width.is_multiple_of(16) {
+        return width;
+    }
+    let Some(end) = base.checked_add(width) else { return width };
+    if let Some(entry) = cache.get(map.epoch, base, width) {
+        return finish_view_extent(entry, base, width, read_end);
+    }
+    let entry = compute_view_extent(map, base, end);
+    cache.insert(map.epoch, base, width, entry);
+    finish_view_extent(entry, base, width, read_end)
+}
+
+// Returns buffer length at `base` if `width` is its 16-byte padded size and `read_end` stays inside it.
 pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     if width == 0 || !width.is_multiple_of(16) {
         return width;
     }
     let Some(end) = base.checked_add(width) else { return width };
-    // (A kept answer: a registered buffer holds it.)
     if kept(base, end, |_| ()).is_some() {
         return width;
     }
-    let map = buffers();
-    if holding(&map, base, end).is_some() {
-        return width;
+    let epoch = VIEW_EXTENT_EPOCH.load(Ordering::Acquire);
+    let cached = VIEW_EXTENT_CACHE.with_borrow(|cache| cache.get(epoch, base, width));
+    if let Some(entry) = cached {
+        return finish_view_extent(entry, base, width, read_end);
     }
-    let Some((_, entry)) = map.range((base, 0)..=(base, usize::MAX)).max_by_key(|(_, e)| e.end) else {
-        return width;
+    let (entry, map_epoch) = {
+        let map = buffers();
+        (compute_view_extent(&map, base, end), map.epoch)
     };
-    let len = entry.end - base;
-    let padded = len.next_multiple_of(16) == width;
-    let inside = read_end <= entry.end;
-    #[cfg(feature = "diagnostics")]
-    {
-        // Another buffer registered in the bytes the cut leaves out: they
-        // would not be the allocation's alignment (must be 0).
-        let tail_held = map.range((entry.end, 0)..(end, 0)).next().is_some();
-        let chain = entry.object.as_ref().map(|o| o.chain());
-        drop(map);
-        padded::seen(base, len, width, padded, inside, tail_held, chain);
-    }
-    if padded && inside { len } else { width }
+    VIEW_EXTENT_CACHE.with_borrow_mut(|cache| cache.insert(map_epoch, base, width, entry));
+    finish_view_extent(entry, base, width, read_end)
 }
 
 /// Diagnostics of [`view_extent`] and of the windows outside buffers in the
@@ -5015,9 +5460,8 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
     // finds no registered object, and whether it begins inside a
     // registered buffer and ends beyond it.
     #[cfg(feature = "diagnostics")]
-    let crossing = crate::bufobj::counts_miss(address as usize).then(|| {
-        map.range(..=(address, usize::MAX)).rev().any(|(k, e)| k.0 <= address && e.end > address)
-    });
+    let crossing = crate::bufobj::counts_miss(address as usize)
+        .then(|| address.checked_add(1).is_some_and(|e| holding(&map, address, e).is_some()));
     drop(map);
     // An ask in the first 64 KiB, which nothing maps (one run: a window
     // at 0 refreshed 2.2 times a frame, 15 ms, reaching a thread's
@@ -5600,5 +6044,301 @@ mod linux_overlap_tests {
         assert!(!has_card_dirty());
         assert!(card_dirty(4).is_empty());
         assert!(!dirty.card.as_ref().unwrap().dirty_queued.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod interval_index_tests {
+    use super::*;
+
+    fn test_entry(end: u64) -> Entry {
+        Entry { end, shadow: None, taken: false, upload: false, object: None }
+    }
+
+    fn ref_holding(map: &BTreeMap<(u64, usize), u64>, address: u64, end: u64) -> Option<(u64, usize)> {
+        map.range(..=(address, usize::MAX)).rev().find(|&(_, &e)| e >= end).map(|(&k, _)| k)
+    }
+
+    fn ref_holding_span(map: &BTreeMap<(u64, usize), u64>, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+        let mut from = None;
+        let mut passed = 0;
+        for (&k, &e) in map.range(..=(address, usize::MAX)).rev() {
+            let from = *from.get_or_insert(k.0);
+            if e >= end {
+                let until = map
+                    .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+                    .next()
+                    .map_or(u64::MAX, |(&k, _)| k.0);
+                return Some((k, from.max(passed), until));
+            }
+            passed = passed.max(e);
+        }
+        None
+    }
+
+    fn ref_view_extent(map: &BTreeMap<(u64, usize), u64>, base: u64, width: u64, read_end: u64) -> u64 {
+        if width == 0 || !width.is_multiple_of(16) {
+            return width;
+        }
+        let Some(end) = base.checked_add(width) else { return width };
+        if ref_holding(map, base, end).is_some() {
+            return width;
+        }
+        let Some((_, &entry_end)) = map.range((base, 0)..=(base, usize::MAX)).max_by_key(|&(_, &e)| e) else {
+            return width;
+        };
+        let len = entry_end - base;
+        if len.next_multiple_of(16) == width && read_end <= entry_end { len } else { width }
+    }
+
+    fn check_tree_invariants(tree: &IntervalTree, expected_len: usize) {
+        fn verify(tree: &IntervalTree, idx: u32, lo: Option<(u64, usize)>, hi: Option<(u64, usize)>) -> (u8, u64, usize) {
+            if idx == NO_NODE {
+                return (0, 0, 0);
+            }
+            let n = tree.nodes[idx as usize];
+            if let Some(l) = lo {
+                assert!(n.key > l, "BST left ordering violated");
+            }
+            if let Some(h) = hi {
+                assert!(n.key < h, "BST right ordering violated");
+            }
+            let (lh, lm, lc) = verify(tree, n.left, lo, Some(n.key));
+            let (rh, rm, rc) = verify(tree, n.right, Some(n.key), hi);
+            assert!((i32::from(lh) - i32::from(rh)).abs() <= 1, "AVL balance violated");
+            assert_eq!(n.height, 1 + lh.max(rh), "AVL height mismatch");
+            assert_eq!(n.max_end, n.end.max(lm).max(rm), "max_end augmentation mismatch");
+            (n.height, n.max_end, 1 + lc + rc)
+        }
+        let (_, _, count) = verify(tree, tree.root, None, None);
+        assert_eq!(count, expected_len);
+        assert_eq!(count + tree.free.len(), tree.nodes.len());
+    }
+
+    #[test]
+    fn holding_and_holding_span_edge_cases_match_reference() {
+        let mut buffers = Buffers::new();
+        let mut reference: BTreeMap<(u64, usize), u64> = BTreeMap::new();
+        let check = |buffers: &Buffers, reference: &BTreeMap<(u64, usize), u64>, queries: &[(u64, u64)]| {
+            check_tree_invariants(&buffers.index, reference.len());
+            for &(addr, end) in queries {
+                assert_eq!(holding(buffers, addr, end), ref_holding(reference, addr, end), "holding({addr:#x}, {end:#x})");
+                assert_eq!(
+                    holding_span(buffers, addr, end),
+                    ref_holding_span(reference, addr, end),
+                    "holding_span({addr:#x}, {end:#x})"
+                );
+            }
+        };
+
+        // Empty map.
+        check(&buffers, &reference, &[(0, 0), (0, 1), (0x1000, 0x1001), (u64::MAX, u64::MAX)]);
+
+        // Non-overlapping intervals plus exact boundaries and u64::MAX saturation.
+        for (key, end) in [((0x1000, 1), 0x2000), ((0x4000, 2), 0x5000), ((u64::MAX - 0x100, 3), u64::MAX)] {
+            buffers.insert(key, test_entry(end));
+            reference.insert(key, end);
+        }
+        check(
+            &buffers,
+            &reference,
+            &[
+                (0x0FFF, 0x1000),
+                (0x1000, 0x1000),
+                (0x1000, 0x2000),
+                (0x1000, 0x2001),
+                (0x1FFF, 0x2000),
+                (0x2000, 0x2001),
+                (0x3000, 0x3001),
+                (0x4000, 0x5000),
+                (0x4000, 0x5001),
+                (u64::MAX - 0x100, u64::MAX),
+                (u64::MAX, u64::MAX),
+                (u64::MAX, 0),
+            ],
+        );
+
+        // Nested intervals: small inside large (large first, then small, plus reverse order in another range).
+        buffers.clear();
+        reference.clear();
+        for (key, end) in [
+            ((0x10_0000, 1), 0x20_0000),
+            ((0x12_0000, 2), 0x14_0000),
+            ((0x13_0000, 3), 0x13_8000),
+            ((0x32_0000, 4), 0x34_0000),
+            ((0x30_0000, 5), 0x40_0000),
+            // Same start address with multiple resources (largest resource wins when its end fits).
+            ((0x50_0000, 10), 0x58_0000),
+            ((0x50_0000, 20), 0x52_0000),
+            ((0x50_0000, 30), 0x54_0000),
+            // Overlapping intervals with staggered starts and ends.
+            ((0x60_0000, 1), 0x65_0000),
+            ((0x61_0000, 2), 0x63_0000),
+            ((0x62_0000, 3), 0x68_0000),
+            ((0x64_0000, 4), 0x64_8000),
+        ] {
+            buffers.insert(key, test_entry(end));
+            reference.insert(key, end);
+        }
+        check(
+            &buffers,
+            &reference,
+            &[
+                (0x10_0000, 0x10_0001),
+                (0x12_0000, 0x13_0000),
+                (0x13_0000, 0x13_8000),
+                (0x13_0000, 0x13_8001),
+                (0x13_0000, 0x14_0001),
+                (0x15_0000, 0x16_0000),
+                (0x32_0000, 0x34_0000),
+                (0x32_0000, 0x34_0001),
+                (0x35_0000, 0x3F_FFFF),
+                (0x50_0000, 0x51_0000),
+                (0x50_0000, 0x52_0001),
+                (0x50_0000, 0x54_0001),
+                (0x50_0000, 0x58_0000),
+                (0x50_0000, 0x58_0001),
+                (0x64_0000, 0x64_8000),
+                (0x64_0000, 0x64_8001),
+                (0x64_0000, 0x65_0000),
+                (0x64_0000, 0x67_0000),
+                (0x66_0000, 0x68_0000),
+            ],
+        );
+
+        // Overwrite same key with shorter and longer ends, then remove entries.
+        buffers.insert((0x50_0000, 30), test_entry(0x51_0000));
+        reference.insert((0x50_0000, 30), 0x51_0000);
+        check(&buffers, &reference, &[(0x50_0000, 0x51_0000), (0x50_0000, 0x51_0001), (0x50_0000, 0x53_0000)]);
+        buffers.remove(&(0x50_0000, 10));
+        reference.remove(&(0x50_0000, 10));
+        buffers.remove(&(0x10_0000, 1));
+        reference.remove(&(0x10_0000, 1));
+        check(&buffers, &reference, &[(0x13_0000, 0x14_0001), (0x50_0000, 0x52_0000), (0x50_0000, 0x52_0001)]);
+    }
+
+    #[test]
+    fn holding_and_holding_span_randomized_differential_against_btreemap() {
+        let mut buffers = Buffers::new();
+        let mut reference: BTreeMap<(u64, usize), u64> = BTreeMap::new();
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut keys_pool: Vec<(u64, usize)> = Vec::new();
+        for step in 0..20_000 {
+            let op = next() % 10;
+            if op < 4 {
+                let start = match next() % 6 {
+                    0 => 0,
+                    1 => u64::MAX - (next() % 32),
+                    2 => (next() % 16) * 0x1000,
+                    _ => next() % 0x10_0000,
+                };
+                let len = match next() % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 16,
+                    _ => next() % 0x8_0000,
+                };
+                let end = start.saturating_add(len);
+                let res = (next() % 4) as usize;
+                let key = (start, res);
+                buffers.insert(key, test_entry(end));
+                reference.insert(key, end);
+                if keys_pool.len() < 1024 {
+                    keys_pool.push(key);
+                }
+            } else if op < 6 && !keys_pool.is_empty() {
+                let idx = (next() as usize) % keys_pool.len();
+                let key = keys_pool.swap_remove(idx);
+                buffers.remove(&key);
+                reference.remove(&key);
+            } else {
+                let addr = match next() % 5 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => (next() % 16) * 0x1000,
+                    _ => next() % 0x12_0000,
+                };
+                let end = match next() % 4 {
+                    0 => 0,
+                    1 => addr,
+                    2 => addr.saturating_add(1),
+                    _ => addr.saturating_add(next() % 0x4_0000),
+                };
+                assert_eq!(holding(&buffers, addr, end), ref_holding(&reference, addr, end), "holding step {step}");
+                assert_eq!(
+                    holding_span(&buffers, addr, end),
+                    ref_holding_span(&reference, addr, end),
+                    "holding_span step {step}"
+                );
+            }
+            if step % 1000 == 0 {
+                check_tree_invariants(&buffers.index, reference.len());
+            }
+        }
+        check_tree_invariants(&buffers.index, reference.len());
+    }
+
+    #[test]
+    fn view_extent_and_cache_invalidation_match_reference() {
+        let mut buffers = Buffers::new();
+        let mut reference: BTreeMap<(u64, usize), u64> = BTreeMap::new();
+        let mut cache = ViewExtentCache::new();
+        let base = 0x2000_0000u64;
+
+        // Register a 20-byte buffer (padded width = 32 bytes).
+        buffers.insert((base, 1), test_entry(base + 20));
+        reference.insert((base, 1), base + 20);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), 20);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), ref_view_extent(&reference, base, 32, base + 20));
+        // Cached hit with read_end past the buffer's end keeps padded width.
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 24), 32);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 24), ref_view_extent(&reference, base, 32, base + 24));
+        // Non-multiple-of-16, zero, and overflow widths return unchanged.
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 0, base), 0);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 20, base + 20), 20);
+        assert_eq!(view_extent_in(&buffers, &mut cache, u64::MAX - 8, 16, u64::MAX), 16);
+
+        // Inserting an enclosing buffer invalidates the cache so width is returned.
+        buffers.insert((base - 0x100, 2), test_entry(base + 0x100));
+        reference.insert((base - 0x100, 2), base + 0x100);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), 32);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), ref_view_extent(&reference, base, 32, base + 20));
+
+        // Removing the enclosing buffer invalidates the cache back to cutting to 20.
+        buffers.remove(&(base - 0x100, 2));
+        reference.remove(&(base - 0x100, 2));
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), 20);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), ref_view_extent(&reference, base, 32, base + 20));
+
+        // Overwriting at the same base invalidates the cache to the updated length.
+        buffers.insert((base, 1), test_entry(base + 28));
+        reference.insert((base, 1), base + 28);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 28), 28);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 28), ref_view_extent(&reference, base, 32, base + 28));
+
+        // Clearing invalidates the cache so missing base returns padded width.
+        buffers.clear();
+        reference.clear();
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), 32);
+        assert_eq!(view_extent_in(&buffers, &mut cache, base, 32, base + 20), ref_view_extent(&reference, base, 32, base + 20));
+
+        // End-to-end check on global BUFFERS and thread-local VIEW_EXTENT_CACHE at an isolated address.
+        let gbase = 0x7d10_0000_0000u64;
+        buffers_mut().insert((gbase, 101), test_entry(gbase + 24));
+        assert_eq!(view_extent(gbase, 32, gbase + 24), 24);
+        assert_eq!(view_extent(gbase, 32, gbase + 24), 24);
+        assert_eq!(view_extent(gbase, 32, gbase + 28), 32);
+        buffers_mut().insert((gbase - 0x100, 102), test_entry(gbase + 0x100));
+        assert_eq!(view_extent(gbase, 32, gbase + 24), 32);
+        buffers_mut().remove(&(gbase - 0x100, 102));
+        assert_eq!(view_extent(gbase, 32, gbase + 24), 24);
+        buffers_mut().remove(&(gbase, 101));
+        assert_eq!(view_extent(gbase, 32, gbase + 24), 32);
     }
 }

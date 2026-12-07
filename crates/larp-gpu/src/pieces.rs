@@ -661,7 +661,7 @@ fn make_upload(want: Want) -> Option<Made> {
     let backend = crate::backend::backend()?;
     Some(match want {
         Want::Own(len) => {
-            let buffer = backend.create_buffer(MemoryKind::Upload, MemoryPool::Upload, len, false, false).ok()?;
+            let buffer = backend.create_buffer(MemoryKind::UploadCard, MemoryPool::Upload, len, false, false).ok()?;
             let Some(data) = backend.buffer_mapped_ptr(buffer) else {
                 backend.destroy_buffer(buffer);
                 return None;
@@ -669,7 +669,7 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(crate::host::OwnedBuffer::new(buffer), data)
         }
         Want::Upload => {
-            let buffer = backend.create_buffer(MemoryKind::Upload, MemoryPool::Upload, UPLOAD, false, false).ok()?;
+            let buffer = backend.create_buffer(MemoryKind::UploadCard, MemoryPool::Upload, UPLOAD, false, false).ok()?;
             let Some(data) = backend.buffer_mapped_ptr(buffer) else {
                 backend.destroy_buffer(buffer);
                 return None;
