@@ -31,6 +31,54 @@ fn frame_latency_forced_zero_under_capture_or_sync_submit() {
     assert_eq!(resolve_sync_config(Some("1"), None, 3, false, true).frame_latency, 0);
     assert_eq!(resolve_sync_config(None, Some("ring"), 3, true, false).frame_latency, 0);
     assert_eq!(resolve_sync_config(None, Some("present1"), 3, false, true).frame_latency, 0);
+    assert_eq!(resolve_sync_config(None, Some("backs,ring"), 3, true, true).frame_latency, 0);
+}
+
+#[test]
+fn frame_latency_matches_abi_seam_before_slot_clamp() {
+    for lat in [None, Some(""), Some("bad"), Some("0"), Some("1"), Some("2"), Some("9")] {
+        for mode in [None, Some(""), Some("present1"), Some("backs,ring"), Some("nolatesig")] {
+            let requested = larp_gpu_abi::requested_frame_latency(lat, mode);
+            for slots in 0..=4u32 {
+                assert_eq!(
+                    resolve_sync_config(lat, mode, slots, false, false).frame_latency,
+                    requested.min(slots.saturating_sub(1))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn frame_latency_invalid_env_falls_back_to_sync_mode_alias() {
+    assert_eq!(resolve_sync_config(Some("bad"), Some("present1"), 3, false, false).frame_latency, 1);
+    assert_eq!(resolve_sync_config(Some("  "), Some("ring"), 3, false, false).frame_latency, 2);
+    assert_eq!(resolve_sync_config(Some("-1"), Some("ring"), 2, false, false).frame_latency, 1);
+    assert_eq!(resolve_sync_config(Some("bad"), None, 3, false, false).frame_latency, 0);
+}
+
+#[test]
+fn frame_latency_comma_separated_modes_keep_flags_and_latency() {
+    assert_eq!(
+        resolve_sync_config(None, Some("backs,present1"), 3, false, false),
+        SyncConfig { frame_latency: 1, no_late_signal: false, sync_backs: true, sync_mapped: false }
+    );
+    assert_eq!(
+        resolve_sync_config(None, Some("nolatesig,ring"), 3, false, false),
+        SyncConfig { frame_latency: 2, no_late_signal: true, sync_backs: true, sync_mapped: true }
+    );
+    assert_eq!(
+        resolve_sync_config(None, Some(" mapped , present1 ,, "), 3, false, false),
+        SyncConfig { frame_latency: 1, no_late_signal: false, sync_backs: false, sync_mapped: true }
+    );
+    assert_eq!(
+        resolve_sync_config(None, Some("backs,ring"), 2, false, false),
+        SyncConfig { frame_latency: 1, no_late_signal: false, sync_backs: true, sync_mapped: false }
+    );
+    assert_eq!(
+        resolve_sync_config(None, Some("both,ring"), 3, true, false),
+        SyncConfig { frame_latency: 0, no_late_signal: false, sync_backs: true, sync_mapped: true }
+    );
 }
 
 #[test]

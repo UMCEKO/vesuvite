@@ -93,19 +93,28 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+#[allow(dead_code)]
+const SYNC_VERTEX_SHADING: u32 = 0x8;
+#[allow(dead_code)]
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+#[allow(dead_code)]
+const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+#[allow(dead_code)]
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -486,6 +495,19 @@ impl Global {
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
     }
 
+    /// Whether both syncs are shader stages and both accesses are CBV, SRV or UAV bits.
+    #[allow(dead_code)]
+    pub(crate) fn shader_only(&self) -> bool {
+        const SYNCS: u32 = SYNC_VERTEX_SHADING
+            | SYNC_PIXEL_SHADING
+            | SYNC_COMPUTE_SHADING
+            | SYNC_NON_PIXEL_SHADING
+            | SYNC_ALL_SHADING;
+        const ACCESSES: u32 = ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS;
+        self.sync.iter().all(|&s| s != SYNC_NONE && s & !SYNCS == 0)
+            && self.access.iter().all(|&a| a != ACCESS_COMMON && a & !ACCESSES == 0)
+    }
+
     /// Whether its values are in the image of the title's mappings.
     fn known(&self) -> bool {
         let access = |a: u32| a == ACCESS_NO_ACCESS || a & !ACCESS_IMAGE == 0;
@@ -778,6 +800,9 @@ pub(crate) fn sync_on(cmd: larp_gpu_abi::CmdListHandle) -> larp_gpu_abi::Backend
 mod track;
 #[allow(unused_imports)]
 pub use track::*;
+
+#[cfg(test)]
+mod narrow_tests;
 
 #[cfg(feature = "diagnostics")]
 pub(crate) mod stats;

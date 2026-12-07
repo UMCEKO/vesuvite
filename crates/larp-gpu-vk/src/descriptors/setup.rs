@@ -1,4 +1,71 @@
 use super::*;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+static SYNC_WAITS: AtomicU64 = AtomicU64::new(0);
+static SYNC_REPLAY_CALLS: AtomicU64 = AtomicU64::new(0);
+static SYNC_HAZARDS: AtomicU64 = AtomicU64::new(0);
+static SYNC_HAZARD_LOGGED: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT_SUBMITS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static SUMMARY_START: OnceLock<Instant> = OnceLock::new();
+static SUMMARY_LAST_MS: AtomicU64 = AtomicU64::new(0);
+const SUMMARY_PERIOD_MS: u64 = 5_000;
+
+pub struct PinnedSubmitGuard(u32);
+
+impl Drop for PinnedSubmitGuard {
+    fn drop(&mut self) {
+        let mut mask = self.0;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(c) = IN_FLIGHT_SUBMITS.get(idx) {
+                c.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+struct HazardCtx {
+    gfx_pso: Option<u64>,
+    compute_pso: Option<u64>,
+    target: usize,
+    cur: usize,
+    inflight: u32,
+    pending: usize,
+    invalid: u32,
+    open: u32,
+}
+
+fn report_sync_hazard(ctx: &HazardCtx) {
+    SYNC_HAZARDS.fetch_add(1, Ordering::Relaxed);
+    if !SYNC_HAZARD_LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            target: "larp_gpu_vk::lat",
+            "set0 write-while-in-flight: gfx_pso={:?} compute_pso={:?} target_set={} current_set={} inflight={} pending={} invalid_fence_drops={} open_lists={}",
+            ctx.gfx_pso,
+            ctx.compute_pso,
+            ctx.target,
+            ctx.cur,
+            ctx.inflight,
+            ctx.pending,
+            ctx.invalid,
+            ctx.open,
+        );
+    }
+}
+
+fn log_pinned_sync(target: usize, waits: u32, replayed: u64, psos: (Option<u64>, Option<u64>)) {
+    if waits > 0 || replayed > 0 {
+        tracing::debug!(
+            target: "larp_gpu_vk::lat",
+            "set0 pinned sync: target_set={target} waits={waits} replayed={replayed} gfx_pso={:?} compute_pso={:?}",
+            psos.0,
+            psos.1,
+        );
+    }
+}
 
 impl DescriptorManager {
     pub fn new(device: Arc<VkDevice>, resources: Arc<ResourceStore>) -> BackendResult<Self> {
@@ -439,8 +506,10 @@ impl DescriptorManager {
                     return;
                 }
                 let mut unready = None;
+                let mut invalid_drops = 0u32;
                 state.entries[next].pending.retain(|&(fence, val)| {
                     let Some(cur) = device.fence_value_raw(fence) else {
+                        invalid_drops += 1;
                         return false;
                     };
                     if cur >= val {
@@ -452,6 +521,20 @@ impl DescriptorManager {
                         true
                     }
                 });
+                if invalid_drops != 0 {
+                    report_sync_hazard(&HazardCtx {
+                        gfx_pso: None,
+                        compute_pso: None,
+                        target: next,
+                        cur: prev,
+                        inflight: IN_FLIGHT_SUBMITS
+                            .get(next)
+                            .map_or(0, |c| c.load(Ordering::Acquire)),
+                        pending: state.entries[next].pending.len(),
+                        invalid: invalid_drops,
+                        open: state.entries[next].open_lists,
+                    });
+                }
                 if let Some(target) = unready {
                     if !counted_wait {
                         state.flip_waits += 1;
@@ -505,21 +588,78 @@ impl DescriptorManager {
         }
     }
 
-    pub fn sync_pinned_set_before_submit(&self, device: &VkDevice, idx: u8) -> BackendResult<()> {
-        if self.set0_handles.len() <= 1 || device.diag.is_device_lost() {
-            return Ok(());
+    pub fn current_set0_index(&self) -> u8 {
+        if self.set0_handles.len() <= 1 {
+            return 0;
         }
+        self.sets.lock().unwrap_or_else(|e| e.into_inner()).current as u8
+    }
+
+    pub fn pinned_sync_stats(&self) -> (u64, u64, u64) {
+        (
+            SYNC_WAITS.load(Ordering::Relaxed),
+            SYNC_REPLAY_CALLS.load(Ordering::Relaxed),
+            SYNC_HAZARDS.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn begin_pinned_submit(&self, mask: u32) -> PinnedSubmitGuard {
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if let Some(c) = IN_FLIGHT_SUBMITS.get(idx) {
+                c.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        PinnedSubmitGuard(mask)
+    }
+
+    fn log_sync_summary_throttled(&self) {
+        let now_ms = SUMMARY_START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let last = SUMMARY_LAST_MS.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < SUMMARY_PERIOD_MS
+            || SUMMARY_LAST_MS
+                .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let (waits, replay_calls, hazards) = self.pinned_sync_stats();
+        let (_, replayed_descs, flip_waits, flip_skips) = self.stats();
+        tracing::info!(
+            target: "larp_gpu_vk::lat",
+            "set0 sync summary: sync_waits={waits} sync_replay_calls={replay_calls} replayed_descs={replayed_descs} flip_waits={flip_waits} flip_skips={flip_skips} hazards={hazards}"
+        );
+    }
+
+    pub fn sync_pinned_set_before_submit(
+        &self,
+        device: &VkDevice,
+        idx: u8,
+        psos: (Option<u64>, Option<u64>),
+    ) -> BackendResult<(u32, u64)> {
+        if self.set0_handles.len() <= 1 || device.diag.is_device_lost() {
+            return Ok((0, 0));
+        }
+        self.log_sync_summary_throttled();
         let target = idx as usize;
+        let mut waits = 0u32;
+        let mut replayed_total = 0u64;
         loop {
             let wait_target = {
                 let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
                 let cur = state.current;
                 if target == cur || target >= state.entries.len() || state.entries[target].dirty.is_empty() {
-                    return Ok(());
+                    drop(state);
+                    log_pinned_sync(target, waits, replayed_total, psos);
+                    return Ok((waits, replayed_total));
                 }
                 let mut unready = None;
+                let mut invalid_drops = 0u32;
                 state.entries[target].pending.retain(|&(fence, val)| {
                     let Some(done) = device.fence_value_raw(fence) else {
+                        invalid_drops += 1;
                         return false;
                     };
                     if done >= val {
@@ -536,6 +676,23 @@ impl DescriptorManager {
                 } else {
                     let src_set = state.entries[cur].set;
                     let dst_set = state.entries[target].set;
+                    let pending_left = state.entries[target].pending.len();
+                    let open_lists = state.entries[target].open_lists;
+                    let inflight = IN_FLIGHT_SUBMITS
+                        .get(target)
+                        .map_or(0, |c| c.load(Ordering::Acquire));
+                    if inflight != 0 || pending_left != 0 || invalid_drops != 0 {
+                        report_sync_hazard(&HazardCtx {
+                            gfx_pso: psos.0,
+                            compute_pso: psos.1,
+                            target,
+                            cur,
+                            inflight,
+                            pending: pending_left,
+                            invalid: invalid_drops,
+                            open: open_lists,
+                        });
+                    }
                     let FrameSets {
                         entries,
                         scratch_copies,
@@ -555,13 +712,18 @@ impl DescriptorManager {
                             device.raw.update_descriptor_sets(&[], scratch_copies);
                         }
                         *replayed += replayed_descs;
+                        replayed_total += replayed_descs;
+                        SYNC_REPLAY_CALLS.fetch_add(1, Ordering::Relaxed);
                     }
                     None
                 }
             };
             let Some((fence, val)) = wait_target else {
-                return Ok(());
+                log_pinned_sync(target, waits, replayed_total, psos);
+                return Ok((waits, replayed_total));
             };
+            waits += 1;
+            SYNC_WAITS.fetch_add(1, Ordering::Relaxed);
             match device.fence_wait_cpu(fence, val, 10_000_000_000) {
                 Ok(true) | Err(BackendError::InvalidHandle(_)) => continue,
                 Ok(false) => {

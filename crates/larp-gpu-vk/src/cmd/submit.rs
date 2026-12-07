@@ -1,5 +1,28 @@
 use super::*;
 
+type SetPsos = [(Option<u64>, Option<u64>); 4];
+
+fn slot_psos(slot: &CmdListSlot) -> (Option<u64>, Option<u64>) {
+    let id = |p: PipelineId| u64::from(p.index());
+    (
+        slot.bound_gfx_handle.map(id),
+        slot.bound_compute_handle.map(id),
+    )
+}
+
+struct PinnedPsos<'a>(u32, &'a SetPsos);
+
+impl std::fmt::Display for PinnedPsos<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (idx, (gfx, compute)) in self.1.iter().enumerate() {
+            if self.0 & (1 << idx) != 0 {
+                write!(f, "[set{idx} gfx={gfx:?} compute={compute:?}]")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CmdManager {
     pub fn queue_submit(
         &self,
@@ -25,6 +48,23 @@ impl CmdManager {
         let mut raw_stack = [vk::CommandBuffer::null(); INLINE_LISTS];
         let mut raw_heap = Vec::new();
         let mut pinned_mask = 0u32;
+        let mut per_set_pso: SetPsos = Default::default();
+        let tag_crumbs =
+            self.descriptors.frame_set_count() > 1 && crate::diag::breadcrumbs_enabled();
+        let mut crumb_lists: Vec<(u8, u64)> = Vec::new();
+        let mut note_slot = |slot: &CmdListSlot| {
+            let Some(idx) = slot.frame_set else {
+                return;
+            };
+            pinned_mask |= 1u32 << (idx & 31);
+            let (gfx, compute) = slot_psos(slot);
+            let entry = &mut per_set_pso[(idx & 3) as usize];
+            entry.0 = gfx.or(entry.0);
+            entry.1 = compute.or(entry.1);
+            if tag_crumbs {
+                crumb_lists.push((idx, slot.buf.as_raw()));
+            }
+        };
         if lists.len() > INLINE_LISTS {
             raw_heap.reserve(lists.len());
             for &h in lists {
@@ -32,9 +72,7 @@ impl CmdManager {
                     .get_slot(h)
                     .ok_or(BackendError::InvalidHandle("cmd_list"))?;
                 let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(idx) = slot.frame_set {
-                    pinned_mask |= 1u32 << (idx & 31);
-                }
+                note_slot(&slot);
                 raw_heap.push(slot.buf);
             }
         } else {
@@ -43,17 +81,40 @@ impl CmdManager {
                     .get_slot(h)
                     .ok_or(BackendError::InvalidHandle("cmd_list"))?;
                 let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(idx) = slot.frame_set {
-                    pinned_mask |= 1u32 << (idx & 31);
-                }
+                note_slot(&slot);
                 raw_stack[i] = slot.buf;
             }
         }
+        let submit_pinned_mask = pinned_mask;
+        let mut sync_waits = 0u32;
+        let mut sync_replayed = 0u64;
         while pinned_mask != 0 {
             let idx = pinned_mask.trailing_zeros() as u8;
             pinned_mask &= pinned_mask - 1;
-            self.descriptors.sync_pinned_set_before_submit(&self.device, idx)?;
+            let (w, r) = self.descriptors.sync_pinned_set_before_submit(
+                &self.device,
+                idx,
+                per_set_pso[(idx & 3) as usize],
+            )?;
+            sync_waits += w;
+            sync_replayed += r;
         }
+        let inflight_guard = self.descriptors.begin_pinned_submit(submit_pinned_mask);
+        let tag_submit = |submit_seq: u64| {
+            if submit_pinned_mask == 0 {
+                return;
+            }
+            let cur = self.descriptors.current_set0_index();
+            for &(idx, cmd_raw) in &crumb_lists {
+                let label = format!("submit#{submit_seq} set0={idx} cur={cur}");
+                self.device.diag.next_marker_for_cmd(cmd_raw, &label);
+            }
+            tracing::debug!(
+                target: "larp_gpu_vk::lat",
+                "submit seq={submit_seq} pinned_mask={submit_pinned_mask:#x} current_set0={cur} psos={} sync_waits={sync_waits} sync_replayed={sync_replayed}",
+                PinnedPsos(submit_pinned_mask, &per_set_pso),
+            );
+        };
         let raw_bufs: &[vk::CommandBuffer] = if lists.len() > INLINE_LISTS {
             raw_heap.as_slice()
         } else {
@@ -76,7 +137,7 @@ impl CmdManager {
             } else {
                 signals
             };
-            self.device.diag.record_submit();
+            tag_submit(self.device.diag.record_submit());
             return self
                 .device
                 .queue_submit_raw(queue, raw_bufs, waits, eff_signals, bin_waits, &[]);
@@ -125,7 +186,7 @@ impl CmdManager {
                         wait_heap.push((state.fence, wait_seq));
                         wait_heap.as_slice()
                     };
-                    self.device.diag.record_submit();
+                    tag_submit(self.device.diag.record_submit());
                     let r = self
                         .device
                         .queue_submit_raw(queue, raw_bufs, all_waits, eff_signals, bin_waits, &[]);
@@ -134,7 +195,7 @@ impl CmdManager {
                     }
                     r
                 } else {
-                    self.device.diag.record_submit();
+                    tag_submit(self.device.diag.record_submit());
                     self.device
                         .queue_submit_raw(queue, raw_bufs, waits, eff_signals, bin_waits, &[])
                 }
@@ -217,7 +278,7 @@ impl CmdManager {
                         sig_heap.push((state.fence, seq));
                         sig_heap.as_slice()
                     };
-                    self.device.diag.record_submit();
+                    tag_submit(self.device.diag.record_submit());
                     let r = self.device.queue_submit_raw(
                         QueueKind::Graphics,
                         submit_bufs,
@@ -265,7 +326,7 @@ impl CmdManager {
                         wait_heap.push((state.fence, seq));
                         wait_heap.as_slice()
                     };
-                    self.device.diag.record_submit();
+                    tag_submit(self.device.diag.record_submit());
                     let r = self
                         .device
                         .queue_submit_raw(queue, raw_bufs, all_waits, eff_signals, bin_waits, &[]);
@@ -283,6 +344,7 @@ impl CmdManager {
         if res.is_ok() {
             self.mark_lists_submitted(lists, signals, fallback_sig);
         }
+        drop(inflight_guard);
         res
     }
 

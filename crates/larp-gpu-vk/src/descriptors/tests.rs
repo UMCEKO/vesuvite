@@ -89,6 +89,28 @@ fn frame_set_count_respects_env_and_pool_budget() {
     assert_eq!(requested_frame_set_count(None, Some("present1")), 2);
     assert_eq!(requested_frame_set_count(None, Some("ring")), 3);
     assert_eq!(requested_frame_set_count(Some(""), Some("present0")), 1);
+    assert_eq!(
+        requested_frame_set_count(None, None),
+        (larp_gpu_abi::DEFAULT_FRAME_LATENCY + 1).min(3)
+    );
+    assert_eq!(requested_frame_set_count(None, Some("backs,present1")), 2);
+    assert_eq!(requested_frame_set_count(None, Some("nolatesig,ring")), 3);
+    assert_eq!(requested_frame_set_count(None, Some("backs,mapped,both")), 1);
+    assert_eq!(requested_frame_set_count(None, Some(" backs , ring ,, ")), 3);
+    assert_eq!(requested_frame_set_count(None, Some("RING")), 3);
+    assert_eq!(requested_frame_set_count(None, Some("present0,present1")), 2);
+    assert_eq!(requested_frame_set_count(Some("bad"), Some("present1")), 2);
+    assert_eq!(requested_frame_set_count(Some("  "), Some("ring")), 3);
+    assert_eq!(requested_frame_set_count(Some("bad"), None), 1);
+    assert_eq!(requested_frame_set_count(Some("1"), Some("backs,ring")), 2);
+    assert_eq!(requested_frame_set_count(Some("9"), Some("present0")), 3);
+    for lat in 0..=4 {
+        let text = lat.to_string();
+        assert_eq!(
+            requested_frame_set_count(Some(&text), None),
+            (larp_gpu_abi::requested_frame_latency(Some(&text), None) + 1).min(3)
+        );
+    }
 
     let per_set_rt = total_bindings_per_set(100_000, 2048, 100_000);
     assert_eq!(per_set_rt, 602_048);

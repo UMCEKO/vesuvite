@@ -19,7 +19,6 @@ pub(super) fn resolve_sync_config(
     let mut no_late_signal = false;
     let mut sync_backs = false;
     let mut sync_mapped = false;
-    let mut legacy_latency = None;
     if let Some(raw) = sync_mode_env {
         for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if tok.eq_ignore_ascii_case("nolatesig") {
@@ -33,22 +32,10 @@ pub(super) fn resolve_sync_config(
                 sync_backs = true;
             } else if tok.eq_ignore_ascii_case("mapped") {
                 sync_mapped = true;
-            } else if tok.eq_ignore_ascii_case("present0") {
-                legacy_latency = Some(0);
-            } else if tok.eq_ignore_ascii_case("present1") {
-                legacy_latency = Some(1);
-            } else if tok.eq_ignore_ascii_case("ring") {
-                legacy_latency = Some(2);
             }
         }
     }
-    let requested = frame_latency_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u32>().ok())
-        .map(|v| v.min(2))
-        .or(legacy_latency)
-        .unwrap_or(0);
+    let requested = larp_gpu_abi::requested_frame_latency(frame_latency_env, sync_mode_env);
     let frame_latency = if capture_world || sync_submit {
         0
     } else {
