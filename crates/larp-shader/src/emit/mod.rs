@@ -98,12 +98,15 @@
 
 pub(crate) mod alike;
 mod bitcode;
+/// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
+#[cfg(all(test, windows))]
+mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 pub(crate) mod container;
 mod counted;
-#[cfg(feature = "host")]
+#[cfg(all(windows, any(feature = "host", test)))]
 pub mod host;
 pub(crate) mod lower;
 pub(crate) mod made;
@@ -124,9 +127,9 @@ pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -724,18 +727,46 @@ fn emit_forms(
                 return again.map(|(shader, _)| shader);
             }
         }
+        // Still at 64 lanes: the host refuses the pipeline (E_INVALIDARG) and the program
+        // never runs. Once more without the cautious half of the stall guard of
+        // `ir::without_skips` (a skip kept in front of any region that reads lanes and has a
+        // loop; one in front of a loop that provably never ends for an empty wave stays): with
+        // it CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its two variants
+        // (67353810417f6c19, 4e9b58cc637d9272) keep the skip in front of the thread-0 prefix sum
+        // over the group's waves (0xfb8 in eae3...), whose two loops are bounded by scalar
+        // counters and end on any wave, and an RTX 4070 refused all three.
+        if matches!(&original, Ok((_, Some(64)))) {
+            if ir::stall_guard_off() {
+                ir::note_still_wide();
+            } else {
+                let (again, wide) =
+                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                if again.is_ok() && !wide {
+                    return again;
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, false);
+            let initial_needs = lower::take_needs();
+            let initial_wide = if initial_needs.is_empty() {
+                Vec::new()
+            } else {
+                lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
+            };
+            let again = widen_with(c, native, p, false, initial_wide);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                // rather than no translation)
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -754,7 +785,21 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
+        // no translation)
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .map(|(shader, _)| shader)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -779,6 +824,16 @@ fn widen(
     p: &ir::Program,
     per_lane_resources: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_with(c, native, p, per_lane_resources, Vec::new())
+}
+
+fn widen_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    initial_wide: Vec<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -789,7 +844,7 @@ fn widen(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
@@ -829,6 +884,8 @@ fn widen(
                     });
                 }
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
@@ -837,6 +894,8 @@ fn widen(
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         wide.extend(more);

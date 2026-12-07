@@ -11,15 +11,19 @@
 //! console's display lays them over each other.
 //!
 //! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
-//! gives them, the first as it is and each later one blended over what is
-//! there by its alpha. The blend takes the plane's colours as already
+//! all of it, stretched if it is of another size, the base plane as it is
+//! and each other one, in the order the title gives them, blended over what
+//! is there by its alpha. The blend takes the plane's colours as already
 //! weighted by its alpha (one, one minus alpha): that is what blending
 //! interface elements into a cleared target leaves in it.
 //!
+//! The base is the first plane, except under an HDR output mode with two
+//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
+//! the scene second (HDR10 colour space, 10 bits), and the scene is the
+//! base, the interface blended over it (`queue::base_plane`).
+//!
 //! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! same picture.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
@@ -413,7 +417,8 @@ pub(crate) fn record(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
+        let window_viewport = aspect_viewport(size);
+        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -421,7 +426,16 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if !blend && aspect_viewport(size).is_some() {
+        if blend && !crate::hud_layout::active()
+            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+            let source = plane.GetDesc();
+            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                vp.TopLeftX += (vp.Width - width) * 0.5;
+                vp.Width = width;
+            }
+        }
+        if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);

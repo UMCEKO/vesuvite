@@ -100,6 +100,8 @@
 // ---------------------------------------------------------------------------------------------------
 // Bindings: the translation's interface (README "Bindings").
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
 
 // The lists of host view slots the tables are read through, and the bytes (0, 4, 8, 12) the raw view at
@@ -120,9 +122,7 @@ SamplerState samp_4 : register(s4, space0);               // 0x1b6, 0x00c00000, 
 #define SAMPLER_00003092_00c00000_18500000_00000000 samp_3
 #define SAMPLER_000001b6_00c00000_14000000_00000000 samp_4
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_INDEX = 134217727u;     // and on a typed element index
 
@@ -142,7 +142,7 @@ uint list_word(uint t, uint b) { return table_lists.Load(((table_base(t) + b) >>
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-Buffer<float4> heap_buffer(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_rwbuffer(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_texture(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_texture_array(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -181,7 +181,7 @@ uint view_dword(uint2 w, uint k) { return heap_bab(w.x).Load((w.y + k) << 2u); }
 static const uint STRIDE_0_260 = 48u, STRIDE_0_60 = 32u, STRIDE_0_1e0 = 32u, STRIDE_0_220 = 4u, STRIDE_1_e0 = 16u;
 
 // Typed views: table 0 +0xa0 (read), +0x780 (read and written).
-uint typed_x(uint e, uint i) { return asuint(heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)).x); }
+uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
 uint typed_rw_x(uint e, uint i) { return asuint(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)].x); }
 void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = asfloat(uint4(w, w, w, w)); }
 

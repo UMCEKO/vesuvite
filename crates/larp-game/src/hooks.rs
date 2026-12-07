@@ -939,6 +939,32 @@ pub struct ViewItems {
     pub lods: usize,
     pub list_entry: usize,
     pub record_count_at: usize,
+    /// The frame's instance map, which the finish job asks for the slot of
+    /// each listed object whose entity has an item, and asks without an end:
+    /// its probe goes on to the next group until it finds the key, so an
+    /// object the map does not hold keeps the job (and with it the frame)
+    /// turning for ever. Offset in the image of the map's u32 count of
+    /// groups (a power of two); its u32 count of entries follows, its
+    /// groups' address at `map + 8`. A group is `map_group` bytes: 16
+    /// control bytes (the hash's low 7 bits, 0x80 empty), then 16 slots of
+    /// 8 bytes whose u32 key comes first.
+    pub map: usize,
+    pub map_group: usize,
+    /// Where an entry holds the object whose key the job asks for (the
+    /// entity is at `entry_entity_at`).
+    pub entry_object_at: usize,
+    /// The object's key: its pool's index is the byte at `pool_at`; the
+    /// pools' descriptors are eight bytes apart from `pools` (offset in the
+    /// image), each with the pool's base at 0, its u32 stride at
+    /// `pool_stride_at` and the address of its u32 generations at
+    /// `pool_generations_at`. The key is the object's index in the pool (17
+    /// bits), the pool's index (5 bits) above it and the index's
+    /// generation shifted left by five in the top ten bits; an entry
+    /// without an object has key 0x1FFFF.
+    pub pool_at: usize,
+    pub pools: usize,
+    pub pool_stride_at: usize,
+    pub pool_generations_at: usize,
 }
 
 /// The frame heaps as the title's globals hold them (offsets in the image),
@@ -1083,6 +1109,71 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The audio mixer's lock leak, and the title's mode without an audio
+/// output (`apps/larp` `hooks.rs` `audio_mix_unlock`).
+///
+/// `aud_mix_output_streams_q(manager, params)` (title+0x526_7720) takes
+/// the stream manager's lock (`manager+0`, a recursive lock of the title's)
+/// and, when the manager has no output stream (`manager+0x52C` is 0),
+/// returns at once without giving it back. It is the engine's vtable
+/// +0x80 (`aud_engine_mix_q`, title+0x526_7350), which every engine update
+/// (`aud_engine_update_q`, title+0x6D_8DA0, run on a job worker) calls
+/// last; the output setup also calls it to prefill, once the streams
+/// exist. The manager has no stream when the title's setup of the default
+/// playback device failed (`aud_engine_init_devices_q`, title+0x43A_EA20:
+/// the endpoint enumeration, then `ISpatialAudioClient` and its render
+/// stream, all the host's own COM): the engine then runs in its mode
+/// without an output (`aud_engine_set_no_output_q(engine, on)`,
+/// title+0x5A6_5430, `engine+0x3CDF9`). Its first update leaves the lock
+/// held by the job worker, the audio thread (title+0x1E9_5040) waits for it
+/// forever on its next pass, nothing empties the effect command buffers the
+/// game thread fills each tick, and the title breaks in
+/// `aud_cmdbuf_write_q` (title+0x4DC_BC9D) once one is full, about 15 s in
+/// (frame 82). On the console the setup does not fail, so the path is not
+/// taken. The early return is pointed at the function's own unlocking
+/// exit, which ends the same way otherwise: the title then runs, without
+/// sound, and the layer says so when it enters that mode. Whether sound
+/// comes back is up to the title: its recovery thread (title+0x1DA_8740)
+/// sets the outputs up again on a device change and leaves the mode when
+/// the setup had failed at init; entered from the audio loop (no render
+/// endpoint), nothing seen leaves it until the title restarts. The mode is
+/// also the engine's vtable +0x10, so a virtual call elsewhere would reach
+/// the hook too; none was found.
+///
+/// Seen on one PC on its first runs, with the default playback device's
+/// spatial sound never set; after it was set once (Windows Sonic for
+/// Headphones, then Off again) the setup succeeded every time. Which call
+/// failed is not known.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    /// Offset in the image of the early return's `je rel32` (after the
+    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset in the image of the function's unlocking exit (`mov rcx,
+    /// rdi`, the epilogue, `vzeroupper` and a jump to the unlock; `rdi`
+    /// holds the manager from before the lock on), with all its bytes. The
+    /// early return's epilogue is the same but for the unlock, so the frame
+    /// is as the exit expects it.
+    pub tail: usize,
+    pub tail_bytes: [u8; 30],
+    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
+    /// title gives up on an output, 0 when it has one again; hooked to say
+    /// so, every register kept.
+    pub no_output: Function,
+}
+
+impl AudioMixUnlock {
+    /// The `je rel32` that goes to [`Self::tail`] in place of
+    /// [`Self::bytes`]; `None` if the distance does not fit.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1164,6 +1255,8 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1762,6 +1855,13 @@ const HOOKS: &[Hooks] = &[Hooks {
             lods: 4,
             list_entry: 4,
             record_count_at: 32,
+            map: 0x876_FC48,
+            map_group: 0x90,
+            entry_object_at: 0,
+            pool_at: 0x30,
+            pools: 0xABB_E7C0,
+            pool_stride_at: 8,
+            pool_generations_at: 0x28,
         },
         frame_heaps: FrameHeapGlobals {
             base: 0x77A_E310,
@@ -1841,9 +1941,89 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
+        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
+        tail: 0x526_7C7F,
+        tail_bytes: [
+            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
+            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
+        ],
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+    }),
+    first_person: Some(FirstPerson {
+        // push r15, r14, rsi, rdi, rbx.
+        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        view_state: 0x507_3C20,
+        view_mode_at: 0x98,
+    }),
 }];
+
+/// The title's first-person view, which no control of its reaches
+/// (`larp_hle::firstperson`). Seen working in this build on foot and in a
+/// car (2026-12-04, under another layer, from the same hook). What did not
+/// work there: asking for the camera's hash at the camera switch
+/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
+/// +0xBEE) leaves the camera at the hips; the class
+/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+///
+/// Its field of view stays the title's (issue #490): the hook holds a view
+/// mode and reaches nothing of the camera picked. The one field of view
+/// the layer knows is the drawn frame's in [`Viewports`] (`perspective`),
+/// a copy the title has made by then: nothing is known to make a
+/// projection from it, and a value there other than the upscaler
+/// dispatch's has frame generation leave the frame out
+/// (`larp_gpu::dlssfg` `View::of`). Not found yet: where the picked camera,
+/// or its metadata, holds the field of view its frame is made from, on the
+/// camera thread; and whether on foot and at the wheel it is the same
+/// field (`larp_hle::vehicle` `seat` tells the two apart, while one of its
+/// own options is on). Written there, the record and the dispatch follow
+/// by the title's own path.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    /// The camera selector, on the title's camera thread: it picks the
+    /// first-person camera (metadata hash 0xE7F48565, the one the phone
+    /// uses in a car) when the title's own test (title+0xB79480) finds the
+    /// view mode 2. Its arguments are not known: the hook keeps every
+    /// register.
+    pub select: Function,
+    /// Offset in the image of the accessor (no arguments) of the object
+    /// that holds the view mode, a u32 at `view_mode_at` in it.
+    pub view_state: usize,
+    pub view_mode_at: usize,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The early return's `je` is retargeted from the plain epilogue to the
+    /// unlocking exit, and nothing else about the instruction changes.
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        for h in HOOKS {
+            let Some(p) = h.audio_mix_unlock else { continue };
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
+            assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.audio_mix_unlock)
+            .expect("the build's entry");
+        assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
 }

@@ -133,6 +133,12 @@ struct List {
     syncs: std::sync::atomic::AtomicU32,
 }
 
+impl Drop for List {
+    fn drop(&mut self) {
+        crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 struct Part {
@@ -334,6 +340,56 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    if crate::perf_flags::opt_list_reuse() {
+        let mut states = Vec::with_capacity(lists.len());
+        let mut to_idle = Vec::with_capacity(lists.len());
+        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let mut projected = idle_len;
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            if let Some(mut state) = _state {
+                state.clear();
+                states.push(state);
+            }
+            drop(_uploads);
+            if !ran.contains(&i) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                continue;
+            }
+            if projected >= IDLE_MOST.0 {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                continue;
+            }
+            host.release();
+            let bytes = host.scratch_kept();
+            to_idle.push((host, bytes));
+            projected += 1;
+        }
+        if !states.is_empty() {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            for state in states {
+                if spare.len() < IDLE_MOST.0 {
+                    spare.push(state);
+                } else {
+                    break;
+                }
+            }
+        }
+        if !to_idle.is_empty() {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for (host, bytes) in to_idle {
+                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                    idle.0.push(Idle(host, bytes));
+                    idle.1 += bytes;
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                }
+            }
+        }
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
@@ -852,6 +908,7 @@ extern "win64" fn list_type(this: This) -> u32 {
 extern "win64" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
     S_OK
@@ -862,6 +919,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -879,6 +937,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     with_state(this, |host, state| {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
@@ -2676,13 +2735,14 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 /// A GPU wait for a memory value: the list's commands after it run when
-/// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// the value at `address` compares as asked with `reference`. Only
+/// 32-bit waits mask the observed word.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
-    wide: bool,
+    mask: Option<u32>,
 }
 
 impl ValueWait {
@@ -2716,40 +2776,36 @@ impl ValueWait {
     }
 
     fn holds(&self) -> bool {
-        let bytes = if self.wide { 8 } else { 4 };
-        if self.address == 0 {
+        let (address, bytes) = self.place();
+        if address == 0 {
             return true;
         }
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
-        if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+        if !crate::host::read_into(address as *const u8, &mut raw[..bytes]) {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
     }
 
-    /// The value at the address now (its low half for a 32-bit wait), if
-    /// the memory is there: for the stall report.
+    /// The raw value at the address now, if the memory is there: for the
+    /// stall report.
     pub(crate) fn now(&self) -> Option<u64> {
-        let bytes = if self.wide { 8 } else { 4 };
+        let (address, bytes) = self.place();
         let mut raw = [0u8; 8];
-        (self.address != 0 && crate::host::read_into(self.address as *const u8, &mut raw[..bytes]))
+        (address != 0 && crate::host::read_into(address as *const u8, &mut raw[..bytes]))
             .then(|| u64::from_le_bytes(raw))
     }
 
     /// Where the value waited for is: address and bytes.
     pub(crate) fn place(&self) -> (usize, usize) {
-        (self.address as usize, if self.wide { 8 } else { 4 })
+        (self.address as usize, if self.mask.is_some() { 4 } else { 8 })
     }
 
-    /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// Whether the wait is met with `value` at its address.
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
-        } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
-        };
+        let value = self.mask.map_or(value, |mask| u64::from(value as u32 & mask));
+        let reference = self.reference;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -2763,13 +2819,13 @@ impl ValueWait {
     }
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
     let _zone = larp_tracy::zone_fine!("list: wait for a memory value");
     let wait = ValueWait {
         address,
         comparison,
         reference,
-        wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2777,7 +2833,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             address = format_args!("{address:#x}"),
             comparison,
             reference,
-            wide,
+            ?mask,
             met = wait.met(),
             "command lists: a list waits for a memory value"
         );
@@ -2786,7 +2842,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
                 wait.met()
             )
         });
@@ -2794,11 +2850,24 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     // The list is cut here, and the wait stands before what follows.
     cut(this, wait);
 }
-extern "win64" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+extern "win64" fn wait_value(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    _flags: u32,
+) {
+    wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
-extern "win64" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+extern "win64" fn wait_value64(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    _flags: u32,
+) {
+    wait_for(this, address, comparison, reference, None);
 }
 
 /// The enhanced barriers `(group count, groups)`: the title's barrier
@@ -3047,3 +3116,6 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+
+#[cfg(all(test, windows))]
+mod wait_tests;

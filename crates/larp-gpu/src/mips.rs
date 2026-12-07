@@ -1410,14 +1410,22 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        // Whole reads already use the full layout. Borrow it instead of
+        // cloning its mip metadata once per array/cube slice.
+        let relocated_layout;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+            (&relocated_layout, 0)
+        };
         let these: Vec<&(u32, u32, u32, HostFootprint, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1669,7 +1677,9 @@ struct Store {
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: u64,
+    looked: Option<u64>,
+    /// The kept-side ceiling at that look (zero without a budget).
+    limit: u64,
 }
 
 impl Store {
@@ -1748,26 +1758,30 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. Looked at once a frame, at the first call of it: a frame
-    /// keeps tens of textures and sends tens of submissions.
+    /// is kept. The card is queried once a frame. The ceiling is enforced
+    /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == frame {
+        if self.looked == Some(frame) {
+            self.trim_to_limit(frame);
             return;
         }
-        self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
-            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
-            return;
-        };
+        self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        let Some(f) = crate::cardmem::figures() else {
+            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
+            self.limit = 0;
+            self.trim_to_limit(frame);
+            return;
+        };
+        self.limit = kept_limit(f.target(), kept_cap());
+        self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -1787,6 +1801,14 @@ impl Store {
         }
     }
 
+    fn trim_to_limit(&mut self, frame: u64) {
+        while self.limit == 0 || self.kept_bytes > self.limit {
+            if self.drop_oldest(frame).is_none() {
+                break;
+            }
+        }
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
@@ -1802,6 +1824,53 @@ impl Store {
     }
 }
 
+/// An explicit launch limit takes precedence over the target-based ceiling.
+fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
+        }
+        cap
+    })
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::{kept_limit, parse_kept_cap};
+
+    #[test]
+    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
+        assert_eq!(kept_limit(0, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
+        assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
+        assert_eq!(parse_kept_cap(None), None);
+        assert_eq!(parse_kept_cap(Some("")), None);
+        assert_eq!(parse_kept_cap(Some("lots")), None);
+        assert_eq!(parse_kept_cap(Some("-1")), None);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        // Never overflows.
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+}
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -1878,6 +1947,8 @@ pub struct Loaded {
     /// chunks are read before its place), and their size.
     pub memory: usize,
     pub size: u64,
+    /// Maximum prefix the title's CPU row reader can address for this width.
+    pub row_prefix_len: usize,
 }
 
 /// A loaded handle's own part of its record.
@@ -1890,6 +1961,9 @@ struct Loading {
     /// The layer's resource objects at the handle that live
     /// (`crate::resource` `at_handle`).
     objects: u32,
+    /// Original bytes, including tile padding that no GPU readback can supply.
+    /// Discarded when a resource object can start changing the texture.
+    row_prefix: Option<Arc<[u8]>>,
     /// Its upload while the drain has not sent it ([`sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
@@ -1931,6 +2005,14 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
     let texture = l.texture;
+    let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
+        &[]
+    } else {
+        // SAFETY: the title's storage read filled this range before placement.
+        unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) }
+    };
+    let prefix_len = l.row_prefix_len.min(bytes.len());
+    let row_prefix = (prefix_len != 0).then(|| Arc::from(&bytes[..prefix_len]));
     let range = Range {
         kind: Kind::Whole,
         texinfo: l.texture,
@@ -1954,15 +2036,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if l.memory != 0 && l.size != 0 => {
-            // SAFETY: the texture's bytes, which the title's own constructor
-            // gave the card as its memory: committed and readable, written
-            // by the storage read before the place.
-            let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
@@ -2128,6 +2206,15 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     // so it lives meanwhile).
     match hosted.texture(crate::texevents::Maker::Slot) {
         Some(texture) => {
+            // The reference acquired above pins the record. Invalidate before
+            // publishing the object, even if it starts in a read-only layout.
+            with_mips(|m| {
+                if let Ok(r) = record(m, handle)
+                    && let Some(l) = r.loaded.as_mut()
+                {
+                    l.row_prefix = None;
+                }
+            });
             add(OBJECTS_MADE, 1);
             #[cfg(windows)]
             let rest = hosted.rest().0 as u32;
@@ -2340,6 +2427,17 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     // SAFETY: the read-back buffer's bytes hold each footprint.
     let bytes = unsafe { tight(bytes.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
     Some(plan.image(bytes))
+}
+
+/// Share the original row prefix if it covers the request (or the entire
+/// placement, for a short texture). A resource object permanently invalidates
+/// this snapshot even after its last Release. Readers keep their own reference.
+pub fn placed_row_prefix(handle: u64, len: usize) -> Option<Arc<[u8]>> {
+    with_mips(|m| {
+        let r = record(m, handle).ok()?;
+        let bytes = r.loaded.as_ref()?.row_prefix.as_ref()?;
+        (bytes.len() >= len.min(r.range.size as usize)).then(|| bytes.clone())
+    })
 }
 
 /// The first `len` bytes of loaded handle `handle`'s memory as the title

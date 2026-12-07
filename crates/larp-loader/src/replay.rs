@@ -37,9 +37,13 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 #[cfg(windows)]
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::detour::{DetourError, detour};
 
@@ -525,7 +529,11 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
     #[cfg(windows)]
     {
         let mut old = 0u32;
-        unsafe { VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) };
+        // SAFETY: the allocation above.
+        unsafe {
+            VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), stubs as *const _, bytes);
+        }
     }
     #[cfg(target_os = "linux")]
     unsafe {

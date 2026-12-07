@@ -22,6 +22,7 @@
 //!    on, pass every thread start and end on to the attached images.
 
 mod after;
+pub mod callhook;
 mod console_insn;
 #[cfg(windows)]
 mod crash;
@@ -30,6 +31,7 @@ mod hooks;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod prepare;
+pub mod ps5_rumble;
 mod relocate;
 mod replay;
 pub mod resolve;
@@ -42,6 +44,7 @@ mod thunks;
 mod tls;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod tls_watch;
+pub mod vehicle_notch;
 #[cfg(windows)]
 mod windows;
 
@@ -51,7 +54,7 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
-pub use hooks::watchdog_heartbeat;
+pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 #[cfg(target_os = "linux")]
 pub use linux::teb::title_tls_index;
 #[cfg(target_os = "linux")]

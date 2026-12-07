@@ -216,6 +216,9 @@ fn alloc_ray_query(ctx: &mut LowerCtx<'_>) -> SpvId {
     ctx.b.add_local_var(ptr_ty)
 }
 
+// SPIR-V RayFlagsSkipAABBsKHRMask (0x200); all BLASes are triangle-only so RT cores can skip AABB checks.
+const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
 fn emit_ray_init(ctx: &mut LowerCtx<'_>, rq_var: SpvId, ray: &SiteRay, flags: u32, mask: u32) {
     let vec3_ty = ctx.b.ty_vec(ScalarTy::F32, 3);
     let orig_v3 = ctx
@@ -224,7 +227,7 @@ fn emit_ray_init(ctx: &mut LowerCtx<'_>, rq_var: SpvId, ray: &SiteRay, flags: u3
     let dir_v3 = ctx
         .b
         .emit_res(ctx.cur, op::COMPOSITE_CONSTRUCT, vec3_ty, &ray.direction);
-    let flags_c = ctx.b.const_u32(flags);
+    let flags_c = ctx.b.const_u32(flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
     let mask_c = ctx.b.const_u32(mask);
     ctx.b.emit(
         ctx.cur,

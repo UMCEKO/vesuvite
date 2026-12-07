@@ -354,8 +354,14 @@ impl VkDevice {
             unsafe { vk_inst.get_physical_device_features2(pdevice, &mut q_features) };
             q_features.features
         };
+        // Shader emitter bounds-clamps buffer/descriptor access; keep HW robust access opt-in to avoid cold compile and runtime overhead.
+        let robust_access = std::env::var("LARP_VK_ROBUST_ACCESS").as_deref() == Ok("1");
         let mut e_core = vk::PhysicalDeviceFeatures::default();
-        e_core.robust_buffer_access = q_core.robust_buffer_access;
+        e_core.robust_buffer_access = if robust_access {
+            q_core.robust_buffer_access
+        } else {
+            vk::FALSE
+        };
         e_core.full_draw_index_uint32 = q_core.full_draw_index_uint32;
         e_core.image_cube_array = q_core.image_cube_array;
         e_core.independent_blend = q_core.independent_blend;
@@ -483,8 +489,16 @@ impl VkDevice {
 
         let mut e_robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         e_robust2.null_descriptor = q_robust2.null_descriptor;
-        e_robust2.robust_buffer_access2 = q_robust2.robust_buffer_access2;
-        e_robust2.robust_image_access2 = q_robust2.robust_image_access2;
+        e_robust2.robust_buffer_access2 = if robust_access {
+            q_robust2.robust_buffer_access2
+        } else {
+            vk::FALSE
+        };
+        e_robust2.robust_image_access2 = if robust_access {
+            q_robust2.robust_image_access2
+        } else {
+            vk::FALSE
+        };
 
         let mut e_depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
         e_depth_clip.depth_clip_enable = q_depth_clip.depth_clip_enable;
@@ -557,6 +571,9 @@ impl VkDevice {
         let image_int64_enabled =
             has_image_int64 && e_img_i64.shader_image_int64_atomics == vk::TRUE;
         let robustness2_null_desc = has_robustness2 && e_robust2.null_descriptor == vk::TRUE;
+        let robust_buf_enabled = e_core.robust_buffer_access == vk::TRUE;
+        let robust_buf2_enabled = has_robustness2 && e_robust2.robust_buffer_access2 == vk::TRUE;
+        let robust_img2_enabled = has_robustness2 && e_robust2.robust_image_access2 == vk::TRUE;
         let depth_clip_enabled = has_depth_clip && e_depth_clip.depth_clip_enable == vk::TRUE;
         let maintenance5_enabled = has_maintenance5 && e_maint5.maintenance5 == vk::TRUE;
         let want_maint8 = std::env::var("LARP_VK_MAINT8")
@@ -821,6 +838,15 @@ impl VkDevice {
             device_fault_enabled.then(|| ash::ext::device_fault::Device::new(vk_inst, &raw));
         let diag = BreadcrumbTracker::new(vk_inst, pdevice, &raw);
         let busy_tracker = GpuBusyTracker::new();
+
+        tracing::info!(
+            robust_access,
+            robust_buffer_access = robust_buf_enabled,
+            robust_buffer_access2 = robust_buf2_enabled,
+            robust_image_access2 = robust_img2_enabled,
+            null_descriptor = robustness2_null_desc,
+            "created Vulkan logical device"
+        );
 
         Ok(Arc::new(Self {
             instance,

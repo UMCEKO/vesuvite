@@ -16,6 +16,7 @@ larp-shader.workspace = true
 larp-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
@@ -24,7 +25,7 @@ tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 larp-shader = { workspace = true, features = ["host"] }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 larp-gpu.workspace = true

@@ -221,6 +221,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "iced-x86",
  "larp-core",
  "larp-game",
  "larp-gpu",
@@ -244,6 +245,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "thiserror",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -323,6 +325,7 @@ dependencies = [
  "libc",
  "opus-pure",
  "tracing",
+ "windows",
  "windows-sys",
  "zlib-rs",
 ]

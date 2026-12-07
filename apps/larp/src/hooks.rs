@@ -39,23 +39,212 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Whether the title is in its mode without an audio output, as the last
+/// [`audio_output_mode`] saw it.
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
+/// gives up on an audio output, and when it has one again after that.
+unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the thunk passes its saved registers.
+    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
+    if on && !was {
+        tracing::warn!(
+            "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
+        );
+    } else if !on && was {
+        tracing::info!("audio: the title has an output again");
+    }
+}
+
+/// Points the early return of the title's audio mix, taken when it has no
+/// output stream, at the function's own exit that gives the stream
+/// manager's lock back, and says when the title runs without an output
+/// (`larp_game::hooks::AudioMixUnlock`), if it is a build we have them
+/// for. Without the first, once the title's setup of the playback device
+/// has failed the audio thread waits for the lock forever and the title
+/// breaks when an effect command buffer is full. Call before the title
+/// runs.
+pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+        tracing::warn!(
+            "hook: none for this build (audio mix lock): without a playback device the title's audio stalls and it breaks"
+        );
+        return;
+    };
+    let f = &p.no_output;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `hook_entry` checks the prologue,
+    // which is whole instructions without a relative operand.
+    if let Err(e) = unsafe { larp_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
+        tracing::warn!("hook: audio output mode not watched: {e}");
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; a read of its code.
+    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
+    if tail != p.tail_bytes {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
+            p.tail,
+            p.tail_bytes
+        );
+        return;
+    }
+    let Some(new) = p.patched() else {
+        tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
+        return;
+    };
+    // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
+    // one of the same length to another exit of the same function.
+    match unsafe { larp_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
+        Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    let surface_64k = |sw: u32, sh: u32| -> u64 {
-        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
+    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+}
+
+pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
+    let surface_64k = |(width, height): (u32, u32)| -> u64 {
+        u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
     total.next_multiple_of(2 << 20) as u32
+}
+
+const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// The settings collection's copy (`0x1D70750`), which every settings store
+/// goes through (the init's apply, the runtime updates, the backups): its
+/// last store of the video block and the `vzeroupper` after it (11 bytes).
+/// The video settings start at collection `+0x450`, so the legacy UI flag is
+/// at `+0x638` (settings `+0x1E8`, byte), the legacy UI size at
+/// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
+/// (`+0x204/+0x208`).
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const SETTINGS_COPY_LEN: usize = 11;
+/// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
+/// the mapped code.
+const SETTINGS_CAVE: u32 = 0x055f_f285;
+const SETTINGS_CAVE_LEN: usize = 59;
+
+/// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
+/// then the three settings as Series S has them, with `output` as the output,
+/// and the jump back after the patched site.
+fn settings_cave_bytes(base: usize, output: (u32, u32), legacy: (u32, u32), stage: Option<usize>) -> anyhow::Result<Vec<u8>> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    if let Some(stage) = stage {
+        // The same aligned pair is read by the redirected UI-size references.
+        // Keeping one source of truth permits a later frame-boundary update.
+        cave.extend_from_slice(&[0x48, 0x8b, 0x05]); // mov rax, [rip + disp32]
+        let next = base + SETTINGS_CAVE as usize + cave.len() + 4;
+        let displacement = i32::try_from(stage as i64 - next as i64)?;
+        cave.extend_from_slice(&displacement.to_le_bytes());
+    } else {
+        cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
+        cave.extend_from_slice(&pair(legacy.0, legacy.1));
+    }
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
+    cave.extend_from_slice(&pair(output.0, output.1));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    cave.push(0xe9); // jmp back
+    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    anyhow::ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
+    Ok(cave)
+}
+
+/// `jmp cave` and NOPs over the copy's last store.
+fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
+    let mut site = [0x90; SETTINGS_COPY_LEN];
+    site[0] = 0xe9;
+    let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
+    site[1..5].copy_from_slice(&i32::try_from(to)?.to_le_bytes());
+    Ok(site)
+}
+
+/// Replace the allocator's `mov ecx, immediate` with a read of a mutable
+/// size. The call stub preserves flags and has the same net stack effect.
+fn ui_pool_load_stub(address: usize) -> Vec<u8> {
+    let mut code = vec![0x48, 0xb9]; // mov rcx, address
+    code.extend_from_slice(&(address as u64).to_le_bytes());
+    code.extend_from_slice(&[0x8b, 0x09, 0xc3]); // mov ecx, [rcx]; ret
+    code
+}
+
+/// Darner's native output profile (GPL-3.0-or-later). Verify the mode, scale
+/// and pool together before changing the mapped image or starting title threads.
+pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native ultrawide output");
+    let mode = base + 0x0615_c100;
+    let scale = base + 0x028f_1e7e;
+    let (pool, stock_pool) = if series_s {
+        (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
+    } else {
+        (base + 0x0247_ad4a, [0xb9, 0, 0, 0, 4])
+    };
+    // SAFETY: the caller holds the mapped retail image, identified above.
+    unsafe {
+        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
+        anyhow::ensure!(blake3::hash(&stock_mode).to_hex().as_str() ==
+            "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf", "unexpected SDR mode");
+        let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+        anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
+        anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
+        let copy = base + SETTINGS_COPY as usize;
+        let cave = base + SETTINGS_CAVE as usize;
+        let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
+        anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
+        let code = settings_cave_bytes(base, output, legacy, crate::hud_virtual::stage_address())?;
+        let jump = settings_copy_bytes()?;
+        anyhow::ensure!((cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN], "unexpected settings padding");
+        let mut new_mode = stock_mode;
+        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        let mut new_pool = stock_pool;
+        new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
+        larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
+        larp_loader::patch(copy, &stock_copy, &jump)?;
+        larp_loader::patch(mode, &stock_mode, &new_mode)?;
+        larp_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        if let Some(address) = crate::hud_virtual::pool_address() {
+            // A live resize may temporarily need the previous layout's pool.
+            // The title's assert assumes the pool is within 2 MiB of the
+            // exact current allocation, which is not true if it has grown.
+            let check = base + 0x0247_af2b;
+            let stock_check = [0x76, 0x01];
+            let oversized_ok = [0xeb, 0x01];
+            anyhow::ensure!((check as *const [u8; 2]).read_unaligned() == stock_check, "unexpected UI pool size check");
+            // SAFETY: the aligned writable word belongs to our HUD storage;
+            // the stub is installed before title threads start.
+            (address as *mut std::sync::atomic::AtomicU32)
+                .write(std::sync::atomic::AtomicU32::new(ui_pool_bytes_for_layout(legacy, output)));
+            larp_loader::call_stub(pool, &stock_pool, &ui_pool_load_stub(address))?;
+            larp_loader::patch(check, &stock_check, &oversized_ok)?;
+        } else {
+            larp_loader::patch(pool, &stock_pool, &new_pool)?;
+        }
+    }
+    Ok(())
 }
 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
@@ -102,7 +291,18 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::ui_pool_bytes_for;
+    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn settings_copy_reads_the_shared_hud_size() {
+        let base = 0x1_4000_0000usize;
+        let stage = base + 0x0800_0000;
+        let cave = settings_cave_bytes(base, (3440, 1440), (5160, 2160), Some(stage)).unwrap();
+        let load = cave.windows(3).position(|bytes| bytes == [0x48, 0x8b, 0x05]).unwrap();
+        let displacement = i32::from_le_bytes(cave[load + 3..load + 7].try_into().unwrap());
+        let next = base + SETTINGS_CAVE as usize + load + 7;
+        assert_eq!(next.checked_add_signed(displacement as isize), Some(stage));
+    }
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
@@ -111,6 +311,10 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
 }
 
@@ -875,6 +1079,7 @@ extern "win64" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
+    crate::hud_virtual::frame_begins();
     original(token)
 }
 
@@ -1392,12 +1597,27 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
+/// Maps the title's native upscaler mode pick using its capability byte and whether
+/// a PC upscaler (DLSS/FSR) is answering in this run.
+fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
+    if pc_upscaler_answers {
+        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    } else if picked == 7 {
+        6
+    } else {
+        picked
+    }
+}
+
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
 /// not a Series S, FidelityFX (7) under the same condition on the caps as
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// When no PC upscaler answers (or the settings chose the title's own),
+/// a native Series S FidelityFX pick (7) falls back to the title's own
+/// TAA2 (6) so the console's un-translatable FSR4 shaders are not invoked.
 extern "win64" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1405,7 +1625,7 @@ extern "win64" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1484,12 +1704,37 @@ static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// The frame reset's callback that sets the sizes, as it was.
 static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 
+/// The virtual HUD needs the frame boundary even when no external upscaler
+/// is available. Reuse an upscaler-installed hook if one already exists.
+pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if POST_FRAME_TOKEN.load(Ordering::Acquire) == 0 {
+        tracing::warn!("HUD frame reset unavailable: render frame hook was not installed");
+        return false;
+    }
+    if RESET_SIZES.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let f = &mode.reset_sizes;
+    // SAFETY: this verified build's function is patched before title threads start.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
+        Ok(()) => {
+            larp_hle::dlss::reset_hooked(base + mode.reset_request);
+            true
+        }
+        Err(e) => {
+            tracing::warn!("HUD frame reset hook at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
+}
+
 /// In place of `frame_reset_cb_output_render_size()`: what the settings ask
 /// of the upscaler is taken (`larp_gpu::dlss` `resetting`), then the function
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "win64" fn reset_sizes() {
     larp_hle::dlss::resetting();
+    crate::hud_virtual::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "win64" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
@@ -1518,6 +1763,33 @@ extern "win64" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32,
         height.write(h);
     }
     h
+}
+
+/// Detours only `frame_upscaler_pick_mode` in the image at `base` so that
+/// Series S falls back from FidelityFX (7) to the title's own TAA2 (6)
+/// when no PC upscaler is active (`LARP_UPSCALER=off` or none ready).
+pub fn upscaler_mode_pick_only(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    if PICK_MODE.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => {
+            tracing::debug!(
+                "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
+                f.rva
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
+            false
+        }
+    }
 }
 
 /// Detours the title's upscaler pick in the image at `base` so that the
@@ -1910,6 +2182,92 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
+/// The title's camera selector as it was, the accessor of the object that
+/// holds the view mode, and the mode's offset in it
+/// (`larp_game::hooks::FirstPerson`).
+static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// At the entry of the title's camera selector, on its camera thread: the
+/// view mode is held at first person or given back
+/// (`larp_hle::firstperson`).
+extern "win64" fn first_person_selecting() {
+    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
+    // as the title calls it.
+    let state = unsafe { std::mem::transmute::<usize, extern "win64" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
+    if state != 0 {
+        // SAFETY: the live object whose view mode the title's own test reads.
+        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+    }
+}
+
+/// In place of the camera selector, whose arguments are not known: the
+/// flags and every register a caller may pass something in are kept over
+/// [`first_person_selecting`] (called with its shadow space, the stack on
+/// 16 bytes), then the selector as it was runs with them.
+#[unsafe(naked)]
+extern "C" fn first_person_select() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {selecting}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        selecting = sym first_person_selecting,
+        original = sym FIRST_PERSON_SELECT,
+    )
+}
+
+/// Detours the title's camera selector in the image at `base`, if it is a
+/// build we have it for: the `first_person` option (the settings file, the
+/// menu's row, F7) then switches the title's first-person view. Call
+/// before the title runs.
+pub fn first_person(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
+        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        return;
+    };
+    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    let f = &p.select;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the hook keeps the selector's registers and stack.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
+    } {
+        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -2291,6 +2649,31 @@ pub fn speech(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_upscaler_mode;
+
+    #[test]
+    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
+        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
+        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
+        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
+        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
+
+        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
+        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
+        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
+        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
+        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
+
+        // Unrelated modes remain unchanged in both directions.
+        for mode in [0, 1, 5, 8] {
+            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
+            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
     }
 }

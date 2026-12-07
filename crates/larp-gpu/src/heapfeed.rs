@@ -198,12 +198,12 @@ pub struct Region {
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
-struct Queued {
-    buffer: HostBuffer,
-    offset: u64,
-    arena: Option<usize>,
-    at: u64,
-    len: u64,
+pub(crate) struct Queued {
+    pub(crate) buffer: HostBuffer,
+    pub(crate) offset: u64,
+    pub(crate) arena: Option<usize>,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
 }
 
 /// The card buffer and what it is of.
@@ -277,6 +277,16 @@ pub(crate) fn check_on() -> bool {
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match FEED.try_lock() {
+        Ok(mut feed) => feed.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
+    }
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
@@ -1612,6 +1622,28 @@ fn lie_line(frames: f64) {
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
+}
+
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, CardBuffer)> {
+    let (queued, buffer) = {
+        let mut feed = feed();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        for q in &queued {
+            feed.staging.taken(q.arena, number);
+        }
+        let heap = feed.heap.as_ref()?;
+        (queued, heap.shadow.buffer.clone())
+    };
+    if queued.is_empty() {
+        return None;
+    }
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
