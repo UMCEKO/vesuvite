@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -10,6 +11,7 @@ use larp_gpu_abi::{
 };
 
 use super::device::VkDevice;
+use super::handles::HandleTable;
 use super::memory::{AllocToken, MemoryManager, align_up, vk_err};
 
 const DIM_BUFFER: u32 = 1;
@@ -232,14 +234,88 @@ struct BufferViewKey {
     range: u64,
 }
 
+struct ViewCache<K, V> {
+    alive: RwLock<bool>,
+    map: Mutex<HashMap<K, V>>,
+}
+
+impl<K: Eq + std::hash::Hash, V: Copy> ViewCache<K, V> {
+    fn new() -> Self {
+        Self {
+            alive: RwLock::new(true),
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[inline]
+    fn get_cached(&self, key: &K) -> Option<V> {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    fn get_or_create(
+        &self,
+        key: K,
+        kind: &'static str,
+        create: impl FnOnce() -> BackendResult<V>,
+        destroy: impl FnOnce(V),
+    ) -> BackendResult<V> {
+        // Hold per-resource alive read lock outside table and map locks so destruction waits.
+        let alive = self.alive.read().unwrap_or_else(|e| e.into_inner());
+        if !*alive {
+            return Err(BackendError::InvalidHandle(kind));
+        }
+        if let Some(view) = self.get_cached(&key) {
+            return Ok(view);
+        }
+        let created = create()?;
+        let duplicate = {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            match map.entry(key) {
+                Entry::Occupied(occ) => Some(*occ.get()),
+                Entry::Vacant(vac) => {
+                    vac.insert(created);
+                    None
+                }
+            }
+        };
+        if let Some(existing) = duplicate {
+            destroy(created);
+            return Ok(existing);
+        }
+        Ok(created)
+    }
+
+    fn destroy_all(&self, mut destroy: impl FnMut(V)) {
+        let mut alive = self.alive.write().unwrap_or_else(|e| e.into_inner());
+        *alive = false;
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, view) in map.drain() {
+            destroy(view);
+        }
+    }
+}
+
 struct BufferRecord {
     entry: VkBufferEntry,
-    views: Mutex<HashMap<BufferViewKey, vk::BufferView>>,
+    views: ViewCache<BufferViewKey, vk::BufferView>,
+}
+
+impl BufferRecord {
+    fn new(entry: VkBufferEntry) -> Self {
+        Self {
+            entry,
+            views: ViewCache::new(),
+        }
+    }
 }
 
 struct ImageRecord {
     entry: VkImageEntry,
-    views: Mutex<HashMap<ImageViewKey, vk::ImageView>>,
+    views: ViewCache<ImageViewKey, vk::ImageView>,
     swapchain_uninit: AtomicBool,
 }
 
@@ -248,63 +324,19 @@ impl ImageRecord {
         Self {
             swapchain_uninit: AtomicBool::new(entry.swapchain_owned),
             entry,
-            views: Mutex::new(HashMap::new()),
+            views: ViewCache::new(),
         }
     }
 }
 
-struct Slot<T> {
-    generation: u32,
-    value: Option<T>,
+#[inline]
+fn buffer_parts(id: BufferId) -> (u32, u32) {
+    (id.index(), id.generation())
 }
 
-struct Table<T> {
-    slots: Vec<Slot<T>>,
-    free: Vec<u32>,
-}
-
-impl<T> Table<T> {
-    fn new() -> Self {
-        Self {
-            slots: Vec::new(),
-            free: Vec::new(),
-        }
-    }
-
-    fn insert(&mut self, value: T) -> (u32, u32) {
-        if let Some(index) = self.free.pop() {
-            let slot = &mut self.slots[index as usize];
-            slot.value = Some(value);
-            (index, slot.generation)
-        } else {
-            let index = self.slots.len() as u32;
-            self.slots.push(Slot {
-                generation: 1,
-                value: Some(value),
-            });
-            (index, 1)
-        }
-    }
-
-    fn get(&self, index: u32, generation: u32) -> Option<&T> {
-        let slot = self.slots.get(index as usize)?;
-        if slot.generation == generation {
-            slot.value.as_ref()
-        } else {
-            None
-        }
-    }
-
-    fn remove(&mut self, index: u32, generation: u32) -> Option<T> {
-        let slot = self.slots.get_mut(index as usize)?;
-        if slot.generation != generation {
-            return None;
-        }
-        let value = slot.value.take()?;
-        slot.generation = slot.generation.wrapping_add(1).max(1);
-        self.free.push(index);
-        Some(value)
-    }
+#[inline]
+fn image_parts(id: ImageId) -> (u32, u32) {
+    (id.index(), id.generation())
 }
 
 struct PooledRtBuffer {
@@ -359,8 +391,8 @@ impl RtBufferPool {
 pub struct ResourceStore {
     device: Arc<VkDevice>,
     memory: Arc<MemoryManager>,
-    buffers: RwLock<Table<BufferRecord>>,
-    images: RwLock<Table<ImageRecord>>,
+    buffers: HandleTable<Arc<BufferRecord>>,
+    images: HandleTable<Arc<ImageRecord>>,
     bda_index: RwLock<BTreeMap<u64, (vk::Buffer, u64)>>,
     dummy_zero: Option<(vk::Buffer, AllocToken, u64)>,
     has_pending_inits: AtomicBool,
@@ -375,8 +407,8 @@ impl ResourceStore {
         Self {
             device,
             memory,
-            buffers: RwLock::new(Table::new()),
-            images: RwLock::new(Table::new()),
+            buffers: HandleTable::new(),
+            images: HandleTable::new(),
             bda_index: RwLock::new(BTreeMap::new()),
             dummy_zero,
             has_pending_inits: AtomicBool::new(false),
@@ -404,33 +436,23 @@ impl ResourceStore {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *g)
         };
-        let images = if img_ids.is_empty() {
-            Vec::new()
-        } else {
-            let guard = self.images.read().unwrap();
-            img_ids
-                .into_iter()
-                .filter_map(|id| guard.get(id.index(), id.generation()).map(|r| r.entry))
-                .collect()
-        };
-        let buffers = if buf_ids.is_empty() {
-            Vec::new()
-        } else {
-            let guard = self.buffers.read().unwrap();
-            buf_ids
-                .into_iter()
-                .filter_map(|id| guard.get(id.index(), id.generation()).map(|r| r.entry))
-                .collect()
-        };
+        let images = img_ids
+            .into_iter()
+            .filter_map(|id| self.images.with(id, image_parts, |r| r.entry))
+            .collect();
+        let buffers = buf_ids
+            .into_iter()
+            .filter_map(|id| self.buffers.with(id, buffer_parts, |r| r.entry))
+            .collect();
         (images, buffers)
     }
 
     pub fn take_swapchain_first_use(&self, id: ImageId) -> bool {
         self.images
-            .read()
-            .unwrap()
-            .get(id.index(), id.generation())
-            .is_some_and(|r| r.swapchain_uninit.swap(false, Ordering::AcqRel))
+            .with(id, image_parts, |r| {
+                r.swapchain_uninit.swap(false, Ordering::AcqRel)
+            })
+            .unwrap_or(false)
     }
 
     pub fn resolve_buffer_va(&self, va: u64) -> Option<(vk::Buffer, u64, u64)> {
@@ -515,11 +537,10 @@ impl ResourceStore {
                 pool,
                 sparse: false,
             };
-            let (idx, generation) = self.buffers.write().unwrap().insert(BufferRecord {
-                entry,
-                views: Mutex::new(HashMap::new()),
-            });
-            return Ok(BufferId::from_parts(idx, generation));
+            let id = self
+                .buffers
+                .insert(BufferId::from_parts, Arc::new(BufferRecord::new(entry)));
+            return Ok(id);
         }
         let usage = self.buffer_usage(accel_struct);
         let create_info = vk::BufferCreateInfo::default()
@@ -570,11 +591,9 @@ impl ResourceStore {
             pool,
             sparse: false,
         };
-        let (idx, generation) = self.buffers.write().unwrap().insert(BufferRecord {
-            entry,
-            views: Mutex::new(HashMap::new()),
-        });
-        let id = BufferId::from_parts(idx, generation);
+        let id = self
+            .buffers
+            .insert(BufferId::from_parts, Arc::new(BufferRecord::new(entry)));
         if zero_init
             && kind == MemoryKind::Card
             && size > 0
@@ -641,11 +660,9 @@ impl ResourceStore {
             pool: heap_entry.pool,
             sparse: false,
         };
-        let (idx, generation) = self.buffers.write().unwrap().insert(BufferRecord {
-            entry,
-            views: Mutex::new(HashMap::new()),
-        });
-        Ok(BufferId::from_parts(idx, generation))
+        Ok(self
+            .buffers
+            .insert(BufferId::from_parts, Arc::new(BufferRecord::new(entry))))
     }
 
     pub fn create_reserved_buffer(
@@ -691,20 +708,37 @@ impl ResourceStore {
             pool: MemoryPool::RayTracing,
             sparse: true,
         };
-        let (idx, generation) = self.buffers.write().unwrap().insert(BufferRecord {
-            entry,
-            views: Mutex::new(HashMap::new()),
+        Ok(self
+            .buffers
+            .insert(BufferId::from_parts, Arc::new(BufferRecord::new(entry))))
+    }
+
+    fn destroy_buffer_views(&self, record: &BufferRecord) {
+        record.views.destroy_all(|view| unsafe {
+            self.device.raw.destroy_buffer_view(view, None);
         });
-        Ok(BufferId::from_parts(idx, generation))
+    }
+
+    fn destroy_image_views(&self, record: &ImageRecord) {
+        record.views.destroy_all(|view| unsafe {
+            self.device.raw.destroy_image_view(view, None);
+        });
+    }
+
+    fn destroy_image_record(&self, record: &ImageRecord) {
+        self.destroy_image_views(record);
+        if !record.entry.swapchain_owned {
+            unsafe {
+                self.device.raw.destroy_image(record.entry.image, None);
+            }
+            if let Some(token) = record.entry.alloc {
+                self.memory.free(token);
+            }
+        }
     }
 
     pub fn destroy_buffer(&self, id: BufferId) {
-        let Some(record) = self
-            .buffers
-            .write()
-            .unwrap()
-            .remove(id.index(), id.generation())
-        else {
+        let Some(record) = self.buffers.remove(id, buffer_parts) else {
             return;
         };
         if record.entry.gpu_va != 0 {
@@ -716,13 +750,7 @@ impl ResourceStore {
                 bda.remove(&record.entry.gpu_va);
             }
         }
-        if let Ok(mut views) = record.views.lock() {
-            for (_, view) in views.drain() {
-                unsafe {
-                    self.device.raw.destroy_buffer_view(view, None);
-                }
-            }
-        }
+        self.destroy_buffer_views(&record);
         if !record.entry.sparse
             && record.entry.pool == MemoryPool::RayTracing
             && self.device.caps.raytracing_tier > 0
@@ -755,11 +783,7 @@ impl ResourceStore {
     }
 
     pub fn get_buffer(&self, id: BufferId) -> Option<VkBufferEntry> {
-        self.buffers
-            .read()
-            .unwrap()
-            .get(id.index(), id.generation())
-            .map(|r| r.entry)
+        self.buffers.with(id, buffer_parts, |r| r.entry)
     }
 
     pub fn buffer_gpu_address(&self, id: BufferId) -> u64 {
@@ -823,8 +847,9 @@ impl ResourceStore {
             swapchain_owned: false,
             can_clear,
         };
-        let (idx, generation) = self.images.write().unwrap().insert(ImageRecord::new(entry));
-        let id = ImageId::from_parts(idx, generation);
+        let id = self
+            .images
+            .insert(ImageId::from_parts, Arc::new(ImageRecord::new(entry)));
         self.pending_init_images
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -890,8 +915,9 @@ impl ResourceStore {
             swapchain_owned: false,
             can_clear,
         };
-        let (idx, generation) = self.images.write().unwrap().insert(ImageRecord::new(entry));
-        Ok(ImageId::from_parts(idx, generation))
+        Ok(self
+            .images
+            .insert(ImageId::from_parts, Arc::new(ImageRecord::new(entry))))
     }
 
     pub fn alloc_streamed_image(
@@ -941,8 +967,9 @@ impl ResourceStore {
             swapchain_owned: false,
             can_clear,
         };
-        let (idx, generation) = self.images.write().unwrap().insert(ImageRecord::new(entry));
-        let id = ImageId::from_parts(idx, generation);
+        let id = self
+            .images
+            .insert(ImageId::from_parts, Arc::new(ImageRecord::new(entry)));
         self.pending_init_images
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -971,60 +998,26 @@ impl ResourceStore {
             swapchain_owned: true,
             can_clear: false,
         };
-        let (idx, generation) = self.images.write().unwrap().insert(ImageRecord::new(entry));
-        ImageId::from_parts(idx, generation)
+        self.images
+            .insert(ImageId::from_parts, Arc::new(ImageRecord::new(entry)))
     }
 
     pub fn unregister_swapchain_image(&self, id: ImageId) {
-        let Some(record) = self
-            .images
-            .write()
-            .unwrap()
-            .remove(id.index(), id.generation())
-        else {
+        let Some(record) = self.images.remove(id, image_parts) else {
             return;
         };
-        if let Ok(mut views) = record.views.lock() {
-            for (_, view) in views.drain() {
-                unsafe {
-                    self.device.raw.destroy_image_view(view, None);
-                }
-            }
-        }
+        self.destroy_image_views(&record);
     }
 
     pub fn destroy_image(&self, id: ImageId) {
-        let Some(record) = self
-            .images
-            .write()
-            .unwrap()
-            .remove(id.index(), id.generation())
-        else {
+        let Some(record) = self.images.remove(id, image_parts) else {
             return;
         };
-        if let Ok(mut views) = record.views.lock() {
-            for (_, view) in views.drain() {
-                unsafe {
-                    self.device.raw.destroy_image_view(view, None);
-                }
-            }
-        }
-        if !record.entry.swapchain_owned {
-            unsafe {
-                self.device.raw.destroy_image(record.entry.image, None);
-            }
-            if let Some(token) = record.entry.alloc {
-                self.memory.free(token);
-            }
-        }
+        self.destroy_image_record(&record);
     }
 
     pub fn get_image(&self, id: ImageId) -> Option<VkImageEntry> {
-        self.images
-            .read()
-            .unwrap()
-            .get(id.index(), id.generation())
-            .map(|r| r.entry)
+        self.images.with(id, image_parts, |r| r.entry)
     }
 
     pub fn image_desc(&self, id: ImageId) -> ResourceDesc {
@@ -1093,38 +1086,55 @@ impl ResourceStore {
             ],
             usage,
         };
-        let guard = self.images.read().unwrap();
-        let record = guard
-            .get(id.index(), id.generation())
-            .ok_or(BackendError::InvalidHandle("image"))?;
-        let mut views = record.views.lock().unwrap();
-        if let Some(&view) = views.get(&key) {
-            return Ok(view);
+        enum ViewLookup {
+            Hit(vk::ImageView),
+            Miss(Arc<ImageRecord>),
         }
-        let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
-        let mut info = vk::ImageViewCreateInfo::default()
-            .image(record.entry.image)
-            .view_type(view_type)
-            .format(format)
-            .components(swizzle)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: base_mip,
-                level_count: mip_count,
-                base_array_layer: base_layer,
-                layer_count,
-            });
-        if !usage.is_empty() {
-            info = info.push_next(&mut usage_info);
-        }
-        let view = unsafe {
-            self.device
-                .raw
-                .create_image_view(&info, None)
-                .map_err(|e| vk_err(e, "vkCreateImageView"))?
+        let record = match self
+            .images
+            .with(id, image_parts, |record| {
+                if let Some(view) = record.views.get_cached(&key) {
+                    ViewLookup::Hit(view)
+                } else {
+                    ViewLookup::Miss(Arc::clone(record))
+                }
+            })
+            .ok_or(BackendError::InvalidHandle("image"))?
+        {
+            ViewLookup::Hit(view) => return Ok(view),
+            ViewLookup::Miss(record) => record,
         };
-        views.insert(key, view);
-        Ok(view)
+        record.views.get_or_create(
+            key,
+            "image",
+            || {
+                let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+                let mut info = vk::ImageViewCreateInfo::default()
+                    .image(record.entry.image)
+                    .view_type(view_type)
+                    .format(format)
+                    .components(swizzle)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: base_mip,
+                        level_count: mip_count,
+                        base_array_layer: base_layer,
+                        layer_count,
+                    });
+                if !usage.is_empty() {
+                    info = info.push_next(&mut usage_info);
+                }
+                unsafe {
+                    self.device
+                        .raw
+                        .create_image_view(&info, None)
+                        .map_err(|e| vk_err(e, "vkCreateImageView"))
+                }
+            },
+            |view| unsafe {
+                self.device.raw.destroy_image_view(view, None);
+            },
+        )
     }
 
     pub fn get_or_create_buffer_view(
@@ -1139,39 +1149,58 @@ impl ResourceStore {
         } else {
             format
         };
-        let guard = self.buffers.read().unwrap();
-        let record = guard
-            .get(id.index(), id.generation())
-            .ok_or(BackendError::InvalidHandle("buffer"))?;
-        let (aligned_offset, aligned_range) = resolve_texel_buffer_view_range(
-            offset,
-            range,
-            record.entry.vk_size,
-            self.device.min_texel_buffer_offset_alignment,
-            vk_format_texel_block_size(format),
-        );
-        let key = BufferViewKey {
-            format: format.as_raw(),
-            offset: aligned_offset,
-            range: aligned_range,
-        };
-        let mut views = record.views.lock().unwrap();
-        if let Some(&view) = views.get(&key) {
-            return Ok(view);
+        let min_align = self.device.min_texel_buffer_offset_alignment;
+        let block_size = vk_format_texel_block_size(format);
+        enum BufferViewLookup {
+            Hit(vk::BufferView),
+            Miss(Arc<BufferRecord>, BufferViewKey),
         }
-        let info = vk::BufferViewCreateInfo::default()
-            .buffer(record.entry.buffer)
-            .format(format)
-            .offset(aligned_offset)
-            .range(aligned_range);
-        let view = unsafe {
-            self.device
-                .raw
-                .create_buffer_view(&info, None)
-                .map_err(|e| vk_err(e, "vkCreateBufferView"))?
+        let (record, key) = match self
+            .buffers
+            .with(id, buffer_parts, |record| {
+                let (aligned_offset, aligned_range) = resolve_texel_buffer_view_range(
+                    offset,
+                    range,
+                    record.entry.vk_size,
+                    min_align,
+                    block_size,
+                );
+                let key = BufferViewKey {
+                    format: format.as_raw(),
+                    offset: aligned_offset,
+                    range: aligned_range,
+                };
+                if let Some(view) = record.views.get_cached(&key) {
+                    BufferViewLookup::Hit(view)
+                } else {
+                    BufferViewLookup::Miss(Arc::clone(record), key)
+                }
+            })
+            .ok_or(BackendError::InvalidHandle("buffer"))?
+        {
+            BufferViewLookup::Hit(view) => return Ok(view),
+            BufferViewLookup::Miss(record, key) => (record, key),
         };
-        views.insert(key, view);
-        Ok(view)
+        record.views.get_or_create(
+            key,
+            "buffer",
+            || {
+                let info = vk::BufferViewCreateInfo::default()
+                    .buffer(record.entry.buffer)
+                    .format(format)
+                    .offset(key.offset)
+                    .range(key.range);
+                unsafe {
+                    self.device
+                        .raw
+                        .create_buffer_view(&info, None)
+                        .map_err(|e| vk_err(e, "vkCreateBufferView"))
+                }
+            },
+            |view| unsafe {
+                self.device.raw.destroy_buffer_view(view, None);
+            },
+        )
     }
 
     pub fn resource_allocation_info(&self, desc: &ResourceDesc) -> (u64, u64) {
@@ -1477,44 +1506,16 @@ impl Drop for ResourceStore {
             }
             self.memory.free(token);
         }
-        if let Ok(mut images) = self.images.write() {
-            for slot in &mut images.slots {
-                if let Some(record) = slot.value.take() {
-                    if let Ok(mut views) = record.views.lock() {
-                        for (_, view) in views.drain() {
-                            unsafe {
-                                self.device.raw.destroy_image_view(view, None);
-                            }
-                        }
-                    }
-                    if !record.entry.swapchain_owned {
-                        unsafe {
-                            self.device.raw.destroy_image(record.entry.image, None);
-                        }
-                        if let Some(token) = record.entry.alloc {
-                            self.memory.free(token);
-                        }
-                    }
-                }
-            }
+        for record in self.images.drain_all() {
+            self.destroy_image_record(&record);
         }
-        if let Ok(mut buffers) = self.buffers.write() {
-            for slot in &mut buffers.slots {
-                if let Some(record) = slot.value.take() {
-                    if let Ok(mut views) = record.views.lock() {
-                        for (_, view) in views.drain() {
-                            unsafe {
-                                self.device.raw.destroy_buffer_view(view, None);
-                            }
-                        }
-                    }
-                    unsafe {
-                        self.device.raw.destroy_buffer(record.entry.buffer, None);
-                    }
-                    if let Some(token) = record.entry.alloc {
-                        self.memory.free(token);
-                    }
-                }
+        for record in self.buffers.drain_all() {
+            self.destroy_buffer_views(&record);
+            unsafe {
+                self.device.raw.destroy_buffer(record.entry.buffer, None);
+            }
+            if let Some(token) = record.entry.alloc {
+                self.memory.free(token);
             }
         }
     }
@@ -1850,5 +1851,122 @@ mod tests {
         );
         assert_eq!(resolve_texel_buffer_view_range(4, 12, 256, 16, 12), (0, 24));
         assert_eq!(resolve_texel_buffer_view_range(16, 64, 256, 16, 4), (16, 64));
+    }
+
+    #[test]
+    fn view_cache_deduplicates_concurrent_creation_outside_lock() {
+        use std::sync::{Barrier, Condvar};
+        use std::thread;
+
+        let cache = Arc::new(ViewCache::<u32, u64>::new());
+        let barrier = Arc::new(Barrier::new(2));
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+
+        let spawn_creator = |val: u64| {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            let destroyed = Arc::clone(&destroyed);
+            thread::spawn(move || {
+                cache
+                    .get_or_create(
+                        42,
+                        "image",
+                        || {
+                            barrier.wait();
+                            Ok(val)
+                        },
+                        |dup| destroyed.lock().unwrap().push(dup),
+                    )
+                    .expect("view creation should succeed")
+            })
+        };
+
+        let t1 = spawn_creator(100);
+        let t2 = spawn_creator(101);
+        let v1 = t1.join().unwrap();
+        let v2 = t2.join().unwrap();
+        assert_eq!(v1, v2);
+        assert!(v1 == 100 || v1 == 101);
+        {
+            let d = destroyed.lock().unwrap();
+            assert_eq!(d.len(), 1);
+            assert_ne!(d[0], v1);
+        }
+        cache.destroy_all(|v| destroyed.lock().unwrap().push(v));
+        let mut all = destroyed.lock().unwrap().clone();
+        all.sort_unstable();
+        assert_eq!(all, vec![100, 101]);
+
+        let gate = Arc::new((Mutex::new((false, false, false)), Condvar::new()));
+        let destroy_done = Arc::new(AtomicBool::new(false));
+        let cache2 = Arc::new(ViewCache::<u32, u64>::new());
+        let destroyed2 = Arc::new(Mutex::new(Vec::new()));
+
+        let t_create = {
+            let cache2 = Arc::clone(&cache2);
+            let gate = Arc::clone(&gate);
+            let destroyed2 = Arc::clone(&destroyed2);
+            thread::spawn(move || {
+                cache2.get_or_create(
+                    7,
+                    "image",
+                    || {
+                        let mut st = gate.0.lock().unwrap();
+                        st.0 = true;
+                        gate.1.notify_all();
+                        while !st.2 {
+                            st = gate.1.wait(st).unwrap();
+                        }
+                        Ok(55)
+                    },
+                    |dup| destroyed2.lock().unwrap().push(dup),
+                )
+            })
+        };
+
+        {
+            let mut st = gate.0.lock().unwrap();
+            while !st.0 {
+                st = gate.1.wait(st).unwrap();
+            }
+        }
+
+        let t_destroy = {
+            let cache2 = Arc::clone(&cache2);
+            let gate = Arc::clone(&gate);
+            let destroyed2 = Arc::clone(&destroyed2);
+            let destroy_done = Arc::clone(&destroy_done);
+            thread::spawn(move || {
+                {
+                    let mut st = gate.0.lock().unwrap();
+                    st.1 = true;
+                    gate.1.notify_all();
+                }
+                cache2.destroy_all(|v| destroyed2.lock().unwrap().push(v));
+                destroy_done.store(true, Ordering::Release);
+            })
+        };
+
+        {
+            let mut st = gate.0.lock().unwrap();
+            while !st.1 {
+                st = gate.1.wait(st).unwrap();
+            }
+            assert!(!destroy_done.load(Ordering::Acquire));
+            st.2 = true;
+            gate.1.notify_all();
+        }
+
+        assert_eq!(t_create.join().unwrap().unwrap(), 55);
+        t_destroy.join().unwrap();
+        assert!(destroy_done.load(Ordering::Acquire));
+        assert_eq!(*destroyed2.lock().unwrap(), vec![55]);
+        let post = cache2.get_or_create(
+            8,
+            "image",
+            || panic!("must not invoke create after destroy_all"),
+            |_| {},
+        );
+        assert!(matches!(post, Err(BackendError::InvalidHandle("image"))));
     }
 }

@@ -44,6 +44,8 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -156,6 +158,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    #[cfg(target_os = "linux")]
+    read_in: AtomicU64,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -216,6 +220,10 @@ struct Card {
     sent: Mutex<Vec<(usize, usize, u64)>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    #[cfg(target_os = "linux")]
+    dirty_queued: AtomicBool,
+    #[cfg(target_os = "linux")]
+    self_weak: std::sync::OnceLock<std::sync::Weak<Shadow>>,
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
@@ -276,6 +284,29 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+static CARD_DIRTY_QUEUE: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+#[cfg(target_os = "linux")]
+static CARD_DIRTY_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static READ_RACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(target_os = "linux")]
+fn record_read_race(read_in: u64, finished: u64, bytes: usize) -> bool {
+    if bytes > 0 && read_in > finished {
+        READ_RACE[0].fetch_add(1, Ordering::Relaxed);
+        READ_RACE[1].fetch_add(bytes as u64, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn has_card_dirty() -> bool {
+    CARD_DIRTY_PENDING.load(Ordering::Acquire)
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -473,6 +504,7 @@ fn window_mapped_for(size: u64) -> Option<(HostBuffer, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+#[cfg(windows)]
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
@@ -498,6 +530,43 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         }
         true
     });
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !CARD_DIRTY_PENDING.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let pending = {
+        let mut q = CARD_DIRTY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        CARD_DIRTY_PENDING.store(false, Ordering::Release);
+        std::mem::take(&mut *q)
+    };
+    let mut out = Vec::with_capacity(pending.len());
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    for weak in pending {
+        let Some(shadow) = weak.upgrade() else {
+            continue;
+        };
+        let Some(c) = shadow.card.as_ref() else {
+            continue;
+        };
+        let ranges = {
+            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            c.dirty_queued.store(false, Ordering::Release);
+            let ranges = std::mem::take(&mut *dirty);
+            if !ranges.is_empty() {
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.retain(|s| s.2 > fetched);
+                sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
+            }
+            ranges
+        };
+        if !ranges.is_empty() {
+            out.push((shadow, joined(ranges)));
+        }
+    }
     out
 }
 
@@ -2068,7 +2137,22 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            #[cfg(target_os = "linux")]
+            read_in: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn note_read_in(&self, flight: u64) {
+        self.read_in.fetch_max(flight, Ordering::Release);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn race_stats() -> (u64, u64) {
+        (
+            READ_RACE[0].swap(0, Ordering::Relaxed),
+            READ_RACE[1].swap(0, Ordering::Relaxed),
+        )
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -3233,6 +3317,10 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        #[cfg(target_os = "linux")]
+        if from < to && self.card.is_none() && !self.owned {
+            record_read_race(self.read_in.load(Ordering::Acquire), crate::host::finished(), to - from);
+        }
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
         to - from
@@ -3261,6 +3349,7 @@ impl Shadow {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
@@ -3272,6 +3361,7 @@ impl Shadow {
                 None => vec![(lo, hi)],
             };
             for (a, b) in plain {
+                #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
             }
@@ -3316,10 +3406,22 @@ impl Shadow {
         if from >= to {
             return;
         }
-        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        match dirty.last_mut() {
-            Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
-            _ => dirty.push((from, to)),
+        {
+            let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            match dirty.last_mut() {
+                Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+                _ => dirty.push((from, to)),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !card.dirty_queued.swap(true, Ordering::AcqRel) {
+            if let Some(weak) = card.self_weak.get() {
+                let mut q = CARD_DIRTY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                q.push(weak.clone());
+                CARD_DIRTY_PENDING.store(true, Ordering::Release);
+            } else {
+                card.dirty_queued.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -4702,6 +4804,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        #[cfg(target_os = "linux")]
+        if let Some(card) = &copy.card {
+            let _ = card.self_weak.set(Arc::downgrade(&copy));
+        }
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -4774,7 +4880,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 crate::host::retire(old);
             }
             if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+                let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(target_os = "linux")]
+                carded.retain(|w| w.strong_count() > 0);
+                carded.push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);
@@ -4870,6 +4979,10 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 size,
+                #[cfg(target_os = "linux")]
+                dirty_queued: AtomicBool::new(false),
+                #[cfg(target_os = "linux")]
+                self_weak: std::sync::OnceLock::new(),
             };
             (on_card, Some(card))
         }
@@ -5424,5 +5537,68 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_overlap_tests {
+    use super::{CARD_BYTES, Card, Shadow, card_dirty, has_card_dirty, record_read_race};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[test]
+    fn read_race_counts_only_in_flight_nonzero_copies() {
+        let _ = Shadow::race_stats();
+        assert!(!record_read_race(0, 0, 256));
+        assert!(!record_read_race(4, 4, 256));
+        assert!(!record_read_race(3, 5, 256));
+        assert!(!record_read_race(6, 5, 0));
+        assert!(record_read_race(6, 5, 128));
+        assert!(record_read_race(9, 5, 64));
+        assert_eq!(Shadow::race_stats(), (2, 192));
+        assert_eq!(Shadow::race_stats(), (0, 0));
+    }
+
+    #[test]
+    fn dirty_card_queue_returns_only_dirty_shadows() {
+        let make_carded = |id: u32, start: u64| {
+            let mut s = Shadow::new(
+                larp_gpu_abi::BufferId::from_parts(id, 1),
+                std::ptr::null_mut(),
+                0,
+                start,
+                0x20000,
+            );
+            CARD_BYTES[0].fetch_add(0x20000, Ordering::Relaxed);
+            s.card = Some(Card {
+                staging: larp_gpu_abi::BufferId::from_parts(id + 100, 1),
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                size: 0x20000,
+                dirty_queued: AtomicBool::new(false),
+                self_weak: OnceLock::new(),
+            });
+            let arc = Arc::new(s);
+            let _ = arc.card.as_ref().unwrap().self_weak.set(Arc::downgrade(&arc));
+            arc
+        };
+        let _ = card_dirty(1);
+        let clean = make_carded(1, 0x1000_0000);
+        let dirty = make_carded(2, 0x2000_0000);
+        assert!(!has_card_dirty());
+        assert!(card_dirty(2).is_empty());
+
+        dirty.card_changed(0x100, 0x300);
+        dirty.card_changed(0x300, 0x500);
+        assert!(has_card_dirty());
+        let taken = card_dirty(3);
+        assert_eq!(taken.len(), 1);
+        assert!(Arc::ptr_eq(&taken[0].0, &dirty));
+        assert_eq!(taken[0].1, vec![(0x100, 0x500)]);
+        assert!(!Arc::ptr_eq(&taken[0].0, &clean));
+        assert!(!has_card_dirty());
+        assert!(card_dirty(4).is_empty());
+        assert!(!dirty.card.as_ref().unwrap().dirty_queued.load(Ordering::Acquire));
     }
 }

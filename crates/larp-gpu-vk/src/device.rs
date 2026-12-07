@@ -88,6 +88,7 @@ pub struct VkDevice {
     pub max_storage_buffer_range: u64,
     pub max_accel_descriptors: u32,
     pub max_sampler_descriptors: u32,
+    pub max_update_after_bind_descriptors_in_all_pools: u32,
     pub fences: HandleTable<vk::Semaphore>,
     pub diag: BreadcrumbTracker,
     pub busy_tracker: GpuBusyTracker,
@@ -576,9 +577,8 @@ impl VkDevice {
         let robust_img2_enabled = has_robustness2 && e_robust2.robust_image_access2 == vk::TRUE;
         let depth_clip_enabled = has_depth_clip && e_depth_clip.depth_clip_enable == vk::TRUE;
         let maintenance5_enabled = has_maintenance5 && e_maint5.maintenance5 == vk::TRUE;
-        let want_maint8 = std::env::var("LARP_VK_MAINT8")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let maint8_env = std::env::var("LARP_VK_MAINT8").ok();
+        let want_maint8 = parse_maint8_env(maint8_env.as_deref());
         let maintenance8_enabled = want_maint8 && has_maintenance8 && q_maint8.maintenance8 != 0;
         let mut e_maint8 = PhysicalDeviceMaintenance8FeaturesKHR {
             maintenance8: vk::TRUE,
@@ -745,6 +745,8 @@ impl VkDevice {
         } else {
             MAX_VIEW_SLOTS_UNCAPPED
         };
+        let max_update_after_bind_descriptors_in_all_pools =
+            desc_idx_props.max_update_after_bind_descriptors_in_all_pools;
         // SAMPLED_IMAGE + UNIFORM_TEXEL_BUFFER and STORAGE_IMAGE + STORAGE_TEXEL_BUFFER share limits.
         let sampled_half = desc_idx_props
             .max_per_stage_descriptor_update_after_bind_sampled_images
@@ -845,6 +847,9 @@ impl VkDevice {
             robust_buffer_access2 = robust_buf2_enabled,
             robust_image_access2 = robust_img2_enabled,
             null_descriptor = robustness2_null_desc,
+            maintenance8 = maintenance8_enabled,
+            host_query_reset = host_query_reset_enabled,
+            max_uab_descriptors = max_update_after_bind_descriptors_in_all_pools,
             "created Vulkan logical device"
         );
 
@@ -894,10 +899,19 @@ impl VkDevice {
             max_storage_buffer_range,
             max_accel_descriptors,
             max_sampler_descriptors: sampler_budget,
+            max_update_after_bind_descriptors_in_all_pools,
             fences: HandleTable::new(),
             diag,
             busy_tracker,
         }))
+    }
+
+    pub fn host_query_reset(&self) -> bool {
+        self.has_host_query_reset
+    }
+
+    pub fn max_update_after_bind_descriptors(&self) -> u32 {
+        self.max_update_after_bind_descriptors_in_all_pools
     }
 
     pub fn queue(&self, kind: QueueKind) -> &QueueSlot {
@@ -948,11 +962,15 @@ impl VkDevice {
         self.fences.get(fence, |h| (h.index(), h.generation()))
     }
 
+    pub fn fence_value_raw(&self, fence: FenceHandle) -> Option<u64> {
+        let sem = self.fence_semaphore(fence)?;
+        unsafe { self.raw.get_semaphore_counter_value(sem) }.ok()
+    }
+
     pub fn fence_completed_value(&self, fence: FenceHandle) -> u64 {
-        let Some(sem) = self.fence_semaphore(fence) else {
+        let Some(val) = self.fence_value_raw(fence) else {
             return 0;
         };
-        let val = unsafe { self.raw.get_semaphore_counter_value(sem) }.unwrap_or(0);
         self.busy_tracker.on_fence_observed(fence, val);
         val
     }
@@ -1429,6 +1447,16 @@ fn has_ext(exts: &[vk::ExtensionProperties], name: &CStr) -> bool {
         .any(|e| e.extension_name_as_c_str().ok() == Some(name))
 }
 
+fn parse_maint8_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        let t = v.trim();
+        t == "1"
+            || t.eq_ignore_ascii_case("true")
+            || t.eq_ignore_ascii_case("on")
+            || t.eq_ignore_ascii_case("yes")
+    })
+}
+
 fn vk_err(op: &str, err: vk::Result) -> BackendError {
     match err {
         vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
@@ -1439,5 +1467,28 @@ fn vk_err(op: &str, err: vk::Result) -> BackendError {
             code: err.as_raw() as i64,
             message: format!("{op}: {err:?}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_maint8_env;
+
+    #[test]
+    fn maint8_env_defaults_off_and_honors_opt_in() {
+        assert!(!parse_maint8_env(None));
+        assert!(!parse_maint8_env(Some("")));
+        assert!(!parse_maint8_env(Some("0")));
+        assert!(!parse_maint8_env(Some(" 0 ")));
+        assert!(!parse_maint8_env(Some("false")));
+        assert!(!parse_maint8_env(Some("FALSE")));
+        assert!(!parse_maint8_env(Some("off")));
+        assert!(!parse_maint8_env(Some("OFF")));
+        assert!(parse_maint8_env(Some("1")));
+        assert!(parse_maint8_env(Some(" 1 ")));
+        assert!(parse_maint8_env(Some("true")));
+        assert!(parse_maint8_env(Some("TRUE")));
+        assert!(parse_maint8_env(Some("on")));
+        assert!(parse_maint8_env(Some("yes")));
     }
 }

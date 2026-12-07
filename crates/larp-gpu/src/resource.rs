@@ -1358,6 +1358,7 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only when the
     /// title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    made_ready: std::sync::atomic::AtomicBool,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1694,6 +1695,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && !r.host.made_ready.load(std::sync::atomic::Ordering::Acquire)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -1789,6 +1791,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             crate::texevents::object_made(this, &host);
         }
         *made = Some((host, twin));
+        r.host.made_ready.store(true, std::sync::atomic::Ordering::Release);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2363,6 +2366,25 @@ pub(crate) fn host_side(this: This) -> Option<Made> {
     hosted(this, true)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn host_exists(this: This) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return false;
+    }
+    if r.host.made_ready.load(Acquire) {
+        return true;
+    }
+    if r.host.refused.load(Relaxed) {
+        return false;
+    }
+    hosted(this, true).is_some()
+}
+
 /// Whether the host wrote texture `this` by a copy or resolve
 /// ([`Hosted::host_written`]). `this` is a live resource.
 pub(crate) fn host_wrote(this: This) -> bool {
@@ -2794,6 +2816,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            made_ready: std::sync::atomic::AtomicBool::new(false),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2846,6 +2869,7 @@ impl Drop for Resource {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        *self.host.made_ready.get_mut() = false;
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -3138,6 +3162,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
+    resource.host.made_ready.store(true, std::sync::atomic::Ordering::Release);
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)

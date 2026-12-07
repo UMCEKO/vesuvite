@@ -66,6 +66,7 @@ struct CmdListSlot {
     primitive_restart_enabled: Option<bool>,
     bound_set0_gfx: vk::DescriptorSet,
     bound_set0_compute: vk::DescriptorSet,
+    frame_set: Option<u8>,
     gfx_push: PushConstantsGraphics,
     compute_push: PushConstantsCompute,
     gfx_push_dirty: bool,
@@ -88,6 +89,8 @@ struct CmdListSlot {
     dispatch_budget: Option<BufferId>,
     dispatch_budget_zeroed: bool,
     retired_buffers: Vec<BufferId>,
+    written_queries: Vec<(QueryPoolHandle, u32)>,
+    resolved_queries: Vec<(QueryPoolHandle, u32, u32, u64)>,
     last_submit: Option<(FenceHandle, u64)>,
     scratch_mem_barriers: Vec<vk::MemoryBarrier2<'static>>,
     scratch_img_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -138,6 +141,8 @@ impl CmdListSlot {
         self.scissor_dirty = false;
         self.dyn_defaults_dirty = false;
         self.dispatch_budget_zeroed = false;
+        self.written_queries.clear();
+        self.resolved_queries.clear();
         self.cmd_scope = None;
         self.rp_scope = None;
     }
@@ -152,19 +157,27 @@ impl CmdListSlot {
     }
 }
 
+struct RecycledCmdPool {
+    pool: vk::CommandPool,
+    buf: vk::CommandBuffer,
+    dispatch_scratch: Option<(BufferId, u64)>,
+    dispatch_budget: Option<BufferId>,
+}
+
+unsafe impl Send for RecycledCmdPool {}
+
 struct DeferredCmdRetire {
     fence: FenceHandle,
     value: u64,
     queue: QueueKind,
-    pool: vk::CommandPool,
-    buf: vk::CommandBuffer,
+    bundle: RecycledCmdPool,
     buffers: Vec<BufferId>,
 }
 
 unsafe impl Send for DeferredCmdRetire {}
 
 struct CmdPoolCache {
-    free: [Vec<(vk::CommandPool, vk::CommandBuffer)>; 3],
+    free: [Vec<RecycledCmdPool>; 3],
     deferred: VecDeque<DeferredCmdRetire>,
 }
 
@@ -173,6 +186,8 @@ unsafe impl Send for CmdPoolCache {}
 struct InitCmdState {
     fence: FenceHandle,
     next_seq: u64,
+    fallback_fences: [FenceHandle; 3],
+    fallback_seqs: [u64; 3],
     last_init_seq: u64,
     queue_synced: [u64; 3],
     in_flight: VecDeque<(u64, vk::CommandPool, vk::CommandBuffer)>,
@@ -271,6 +286,19 @@ impl CmdManager {
         prof: Arc<GpuProfiler>,
     ) -> BackendResult<Self> {
         let init_fence = device.create_fence(0)?;
+        let mut fallback_fences = [FenceHandle::from_parts(0, 0); 3];
+        for (i, slot) in fallback_fences.iter_mut().enumerate() {
+            match device.create_fence(0) {
+                Ok(f) => *slot = f,
+                Err(err) => {
+                    for prev in &fallback_fences[..i] {
+                        device.destroy_fence(*prev);
+                    }
+                    device.destroy_fence(init_fence);
+                    return Err(err);
+                }
+            }
+        }
         let limits = unsafe {
             device
                 .instance
@@ -295,6 +323,8 @@ impl CmdManager {
             init_state: Mutex::new(InitCmdState {
                 fence: init_fence,
                 next_seq: 1,
+                fallback_fences,
+                fallback_seqs: [1; 3],
                 last_init_seq: 0,
                 queue_synced: [0; 3],
                 in_flight: VecDeque::new(),
@@ -321,61 +351,121 @@ impl CmdManager {
         self.lists.get(cmd, cmd_parts)
     }
 
+    fn pin_set0(&self, slot: &mut CmdListSlot) -> vk::DescriptorSet {
+        if let Some(idx) = slot.frame_set {
+            self.descriptors.set_for_index(idx)
+        } else {
+            let (idx, set0) = self.descriptors.pin_current_set();
+            slot.frame_set = Some(idx);
+            set0
+        }
+    }
+
     fn is_submit_in_flight(&self, submit: Option<(FenceHandle, u64)>) -> bool {
         let Some((fence, value)) = submit else {
             return false;
         };
-        if self.device.diag.is_device_lost() || self.device.fence_semaphore(fence).is_none() {
+        if self.device.diag.is_device_lost() {
             return false;
         }
-        self.device.fence_completed_value(fence) < value
+        self.device
+            .fence_value_raw(fence)
+            .is_some_and(|cur| cur < value)
+    }
+
+    fn destroy_pool_bundle(&self, bundle: RecycledCmdPool) {
+        if let Some((buf_id, _)) = bundle.dispatch_scratch {
+            self.resources.destroy_buffer(buf_id);
+        }
+        if let Some(buf_id) = bundle.dispatch_budget {
+            self.resources.destroy_buffer(buf_id);
+        }
+        unsafe {
+            self.device.raw.destroy_command_pool(bundle.pool, None);
+        }
     }
 
     fn reap_deferred_retires(&self) {
-        let ready = {
+        let mut pending = {
             let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.deferred.is_empty() {
                 return;
             }
-            let mut done = Vec::new();
-            let mut i = 0;
-            while i < cache.deferred.len() {
-                let item = &cache.deferred[i];
-                if !self.is_submit_in_flight(Some((item.fence, item.value))) {
-                    if let Some(removed) = cache.deferred.remove(i) {
-                        done.push(removed);
-                    }
+            std::mem::take(&mut cache.deferred)
+        };
+        let lost = self.device.diag.is_device_lost();
+        let mut fence_vals: Vec<(FenceHandle, Option<u64>)> = Vec::new();
+        let mut ready = Vec::new();
+        let mut keep = VecDeque::new();
+        while let Some(item) = pending.pop_front() {
+            let in_flight = if lost {
+                false
+            } else {
+                let cur = if let Some(&(_, v)) = fence_vals.iter().find(|(f, _)| *f == item.fence) {
+                    v
                 } else {
-                    i += 1;
+                    let v = self.device.fence_value_raw(item.fence);
+                    fence_vals.push((item.fence, v));
+                    v
+                };
+                cur.is_some_and(|v| v < item.value)
+            };
+            if in_flight {
+                keep.push_back(item);
+            } else {
+                ready.push(item);
+            }
+        }
+        if !keep.is_empty() {
+            let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.deferred.is_empty() {
+                cache.deferred = keep;
+            } else {
+                while let Some(item) = keep.pop_back() {
+                    cache.deferred.push_front(item);
                 }
             }
-            done
-        };
-        for item in ready {
-            for buf_id in item.buffers {
+        }
+        if ready.is_empty() {
+            return;
+        }
+        for item in &mut ready {
+            for buf_id in item.buffers.drain(..) {
                 self.resources.destroy_buffer(buf_id);
             }
-            self.recycle_or_destroy_pool(item.queue, item.pool, item.buf);
+        }
+        let mut overflow = Vec::new();
+        {
+            let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for item in ready {
+                let bucket = &mut cache.free[queue_index(item.queue)];
+                if bucket.len() < MAX_RECYCLED_CMD_POOLS {
+                    bucket.push(item.bundle);
+                } else {
+                    overflow.push(item.bundle);
+                }
+            }
+        }
+        for bundle in overflow {
+            self.destroy_pool_bundle(bundle);
         }
     }
 
-    fn acquire_cmd_pool(
-        &self,
-        queue: QueueKind,
-    ) -> BackendResult<(vk::CommandPool, vk::CommandBuffer)> {
-        self.reap_deferred_retires();
+    fn acquire_cmd_pool(&self, queue: QueueKind) -> BackendResult<RecycledCmdPool> {
         let cached = {
             let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.free[queue_index(queue)].pop()
         };
-        if let Some((pool, buf)) = cached {
-            unsafe {
+        if let Some(bundle) = cached {
+            if let Err(e) = unsafe {
                 self.device
                     .raw
-                    .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
-                    .map_err(|e| vk_err("reset_command_pool", e))?;
+                    .reset_command_pool(bundle.pool, vk::CommandPoolResetFlags::empty())
+            } {
+                self.destroy_pool_bundle(bundle);
+                return Err(vk_err("reset_command_pool", e));
             }
-            return Ok((pool, buf));
+            return Ok(bundle);
         }
         let family = self.device.queue(queue).family;
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -394,40 +484,51 @@ impl CmdManager {
                 return Err(vk_err("allocate_command_buffers", e));
             }
         };
-        Ok((pool, buf))
+        Ok(RecycledCmdPool {
+            pool,
+            buf,
+            dispatch_scratch: None,
+            dispatch_budget: None,
+        })
     }
 
-    fn recycle_or_destroy_pool(
-        &self,
-        queue: QueueKind,
-        pool: vk::CommandPool,
-        buf: vk::CommandBuffer,
-    ) {
-        let should_destroy = {
+    fn recycle_or_destroy_pool(&self, queue: QueueKind, bundle: RecycledCmdPool) {
+        let overflow = {
             let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
             let bucket = &mut cache.free[queue_index(queue)];
             if bucket.len() < MAX_RECYCLED_CMD_POOLS {
-                bucket.push((pool, buf));
-                false
+                bucket.push(bundle);
+                None
             } else {
-                true
+                Some(bundle)
             }
         };
-        if should_destroy {
-            unsafe {
-                self.device.raw.destroy_command_pool(pool, None);
-            }
+        if let Some(old) = overflow {
+            self.destroy_pool_bundle(old);
         }
     }
 
-    fn mark_lists_submitted(&self, lists: &[CmdListHandle], signals: &[(FenceHandle, u64)]) {
-        let Some(sig) = signals.last().copied() else {
-            return;
-        };
+    fn mark_lists_submitted(
+        &self,
+        lists: &[CmdListHandle],
+        signals: &[(FenceHandle, u64)],
+        fallback_sig: Option<(FenceHandle, u64)>,
+    ) {
+        let sig = signals.last().copied().or(fallback_sig);
         for &h in lists {
             if let Some(slot_arc) = self.get_slot(h) {
                 let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-                slot.last_submit = Some(sig);
+                if let Some(s) = sig {
+                    slot.last_submit = Some(s);
+                }
+                if let Some(idx) = slot.frame_set.take() {
+                    self.descriptors.release_pinned_set(idx, sig);
+                }
+                if !slot.written_queries.is_empty() || !slot.resolved_queries.is_empty() {
+                    let written = std::mem::take(&mut slot.written_queries);
+                    let resolved = std::mem::take(&mut slot.resolved_queries);
+                    self.timing.mark_queries_submitted(&written, &resolved, sig);
+                }
             }
         }
     }
@@ -437,19 +538,19 @@ impl CmdManager {
         queue: QueueKind,
         initially_open: bool,
     ) -> BackendResult<CmdListHandle> {
-        let (pool, buf) = self.acquire_cmd_pool(queue)?;
+        let bundle = self.acquire_cmd_pool(queue)?;
         if initially_open {
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            if let Err(e) = unsafe { self.device.raw.begin_command_buffer(buf, &begin) } {
-                self.recycle_or_destroy_pool(queue, pool, buf);
+            if let Err(e) = unsafe { self.device.raw.begin_command_buffer(bundle.buf, &begin) } {
+                self.recycle_or_destroy_pool(queue, bundle);
                 return Err(vk_err("begin_command_buffer", e));
             }
         }
         let mut slot = CmdListSlot {
             queue,
-            pool,
-            buf,
+            pool: bundle.pool,
+            buf: bundle.buf,
             is_open: initially_open,
             rendering_active: false,
             active_render_extent: vk::Extent2D::default(),
@@ -464,6 +565,7 @@ impl CmdManager {
             primitive_restart_enabled: None,
             bound_set0_gfx: vk::DescriptorSet::null(),
             bound_set0_compute: vk::DescriptorSet::null(),
+            frame_set: None,
             gfx_push: PushConstantsGraphics::default(),
             compute_push: PushConstantsCompute::default(),
             gfx_push_dirty: true,
@@ -481,11 +583,13 @@ impl CmdManager {
             scissors: Vec::new(),
             vp_dirty: false,
             scissor_dirty: false,
-            dispatch_scratch: None,
+            dispatch_scratch: bundle.dispatch_scratch,
             dispatch_scratch_cursor: 0,
-            dispatch_budget: None,
+            dispatch_budget: bundle.dispatch_budget,
             dispatch_budget_zeroed: false,
             retired_buffers: Vec::new(),
+            written_queries: Vec::new(),
+            resolved_queries: Vec::new(),
             last_submit: None,
             scratch_mem_barriers: Vec::new(),
             scratch_img_barriers: Vec::new(),
@@ -620,17 +724,32 @@ impl CmdManager {
             .get_slot(cmd)
             .ok_or(BackendError::InvalidHandle("cmd_list"))?;
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = slot.frame_set.take() {
+            self.descriptors.release_pinned_set(idx, None);
+        }
+        if !slot.written_queries.is_empty() {
+            let written = std::mem::take(&mut slot.written_queries);
+            self.timing.cancel_written(&written);
+        }
+        if !slot.resolved_queries.is_empty() {
+            let resolved = std::mem::take(&mut slot.resolved_queries);
+            self.timing.cancel_resolved(&resolved);
+        }
         if self.is_submit_in_flight(slot.last_submit) {
-            let (new_pool, new_buf) = self.acquire_cmd_pool(slot.queue)?;
-            let mut buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
-            if let Some((buf_id, _)) = slot.dispatch_scratch.take() {
-                buffers.push(buf_id);
-            }
-            if let Some(buf_id) = slot.dispatch_budget.take() {
-                buffers.push(buf_id);
-            }
-            let old_pool = std::mem::replace(&mut slot.pool, new_pool);
-            let old_buf = std::mem::replace(&mut slot.buf, new_buf);
+            let new_bundle = self.acquire_cmd_pool(slot.queue)?;
+            let buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
+            let old_bundle = RecycledCmdPool {
+                pool: std::mem::replace(&mut slot.pool, new_bundle.pool),
+                buf: std::mem::replace(&mut slot.buf, new_bundle.buf),
+                dispatch_scratch: std::mem::replace(
+                    &mut slot.dispatch_scratch,
+                    new_bundle.dispatch_scratch,
+                ),
+                dispatch_budget: std::mem::replace(
+                    &mut slot.dispatch_budget,
+                    new_bundle.dispatch_budget,
+                ),
+            };
             if let Some((fence, value)) = slot.last_submit.take() {
                 self.pool_cache
                     .lock()
@@ -640,10 +759,14 @@ impl CmdManager {
                         fence,
                         value,
                         queue: slot.queue,
-                        pool: old_pool,
-                        buf: old_buf,
+                        bundle: old_bundle,
                         buffers,
                     });
+            } else {
+                for buf_id in buffers {
+                    self.resources.destroy_buffer(buf_id);
+                }
+                self.recycle_or_destroy_pool(slot.queue, old_bundle);
             }
             slot.dispatch_scratch_cursor = 0;
         } else {
@@ -712,16 +835,27 @@ impl CmdManager {
     pub fn destroy_cmd_list(&self, cmd: CmdListHandle) {
         if let Some(slot_arc) = self.lists.remove(cmd, cmd_parts) {
             let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = slot.frame_set.take() {
+                self.descriptors.release_pinned_set(idx, None);
+            }
+            if !slot.written_queries.is_empty() {
+                let written = std::mem::take(&mut slot.written_queries);
+                self.timing.cancel_written(&written);
+            }
+            if !slot.resolved_queries.is_empty() {
+                let resolved = std::mem::take(&mut slot.resolved_queries);
+                self.timing.cancel_resolved(&resolved);
+            }
             slot.cmd_scope = None;
             slot.rp_scope = None;
+            let bundle = RecycledCmdPool {
+                pool: slot.pool,
+                buf: slot.buf,
+                dispatch_scratch: slot.dispatch_scratch.take(),
+                dispatch_budget: slot.dispatch_budget.take(),
+            };
             if self.is_submit_in_flight(slot.last_submit) {
-                let mut buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
-                if let Some((buf_id, _)) = slot.dispatch_scratch.take() {
-                    buffers.push(buf_id);
-                }
-                if let Some(buf_id) = slot.dispatch_budget.take() {
-                    buffers.push(buf_id);
-                }
+                let buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
                 if let Some((fence, value)) = slot.last_submit.take() {
                     self.pool_cache
                         .lock()
@@ -731,31 +865,40 @@ impl CmdManager {
                             fence,
                             value,
                             queue: slot.queue,
-                            pool: slot.pool,
-                            buf: slot.buf,
+                            bundle,
                             buffers,
                         });
+                } else {
+                    for buf_id in buffers {
+                        self.resources.destroy_buffer(buf_id);
+                    }
+                    self.recycle_or_destroy_pool(slot.queue, bundle);
                 }
             } else {
                 for old_buf in slot.retired_buffers.drain(..) {
                     self.resources.destroy_buffer(old_buf);
                 }
-                if let Some((buf_id, _)) = slot.dispatch_scratch.take() {
-                    self.resources.destroy_buffer(buf_id);
-                }
-                if let Some(buf_id) = slot.dispatch_budget.take() {
-                    self.resources.destroy_buffer(buf_id);
-                }
-                self.recycle_or_destroy_pool(slot.queue, slot.pool, slot.buf);
+                self.recycle_or_destroy_pool(slot.queue, bundle);
             }
         }
-        self.reap_deferred_retires();
     }
 
     pub fn raw_cmd_buf(&self, cmd: CmdListHandle) -> Option<vk::CommandBuffer> {
         let slot_arc = self.get_slot(cmd)?;
         let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         Some(slot.buf)
+    }
+
+    pub fn dispatch_scratch_buffers(
+        &self,
+        cmd: CmdListHandle,
+    ) -> Option<(Option<BufferId>, Option<BufferId>)> {
+        let slot_arc = self.get_slot(cmd)?;
+        let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        Some((
+            slot.dispatch_scratch.map(|(id, _)| id),
+            slot.dispatch_budget,
+        ))
     }
 
     pub fn end_rendering_and_invalidate(&self, cmd: CmdListHandle) {
@@ -773,10 +916,23 @@ impl CmdManager {
         waits: &[(FenceHandle, u64)],
         signals: &[(FenceHandle, u64)],
     ) -> BackendResult<()> {
+        self.queue_submit_synced(queue, lists, waits, signals, &[], None)
+    }
+
+    pub fn queue_submit_synced(
+        &self,
+        queue: QueueKind,
+        lists: &[CmdListHandle],
+        waits: &[(FenceHandle, u64)],
+        signals: &[(FenceHandle, u64)],
+        bin_waits: &[(vk::Semaphore, vk::PipelineStageFlags2)],
+        extra_signal: Option<(FenceHandle, u64)>,
+    ) -> BackendResult<()> {
         self.reap_deferred_retires();
         const INLINE_LISTS: usize = 16;
         let mut raw_stack = [vk::CommandBuffer::null(); INLINE_LISTS];
         let mut raw_heap = Vec::new();
+        let mut pinned_mask = 0u32;
         if lists.len() > INLINE_LISTS {
             raw_heap.reserve(lists.len());
             for &h in lists {
@@ -784,6 +940,9 @@ impl CmdManager {
                     .get_slot(h)
                     .ok_or(BackendError::InvalidHandle("cmd_list"))?;
                 let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(idx) = slot.frame_set {
+                    pinned_mask |= 1u32 << (idx & 31);
+                }
                 raw_heap.push(slot.buf);
             }
         } else {
@@ -792,8 +951,16 @@ impl CmdManager {
                     .get_slot(h)
                     .ok_or(BackendError::InvalidHandle("cmd_list"))?;
                 let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(idx) = slot.frame_set {
+                    pinned_mask |= 1u32 << (idx & 31);
+                }
                 raw_stack[i] = slot.buf;
             }
+        }
+        while pinned_mask != 0 {
+            let idx = pinned_mask.trailing_zeros() as u8;
+            pinned_mask &= pinned_mask - 1;
+            self.descriptors.sync_pinned_set_before_submit(&self.device, idx)?;
         }
         let raw_bufs: &[vk::CommandBuffer] = if lists.len() > INLINE_LISTS {
             raw_heap.as_slice()
@@ -801,16 +968,57 @@ impl CmdManager {
             &raw_stack[..lists.len()]
         };
         if raw_bufs.is_empty() {
+            let mut eff_sig_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
+            let mut eff_sig_heap = Vec::new();
+            let eff_signals: &[(FenceHandle, u64)] = if let Some(extra) = extra_signal {
+                if signals.len() < INLINE_LISTS {
+                    eff_sig_stack[..signals.len()].copy_from_slice(signals);
+                    eff_sig_stack[signals.len()] = extra;
+                    &eff_sig_stack[..=signals.len()]
+                } else {
+                    eff_sig_heap.reserve(signals.len() + 1);
+                    eff_sig_heap.extend_from_slice(signals);
+                    eff_sig_heap.push(extra);
+                    eff_sig_heap.as_slice()
+                }
+            } else {
+                signals
+            };
             self.device.diag.record_submit();
             return self
                 .device
-                .queue_submit_raw(queue, raw_bufs, waits, signals, &[], &[]);
+                .queue_submit_raw(queue, raw_bufs, waits, eff_signals, bin_waits, &[]);
         }
+        let mut fallback_sig = extra_signal;
         let res = {
             let mut state = self.init_state.lock().unwrap_or_else(|e| e.into_inner());
             let q_idx = queue_index(queue);
+            let used_internal = signals.is_empty() && extra_signal.is_none();
+            let auto_sig = if used_internal {
+                let s = (state.fallback_fences[q_idx], state.fallback_seqs[q_idx]);
+                fallback_sig = Some(s);
+                Some(s)
+            } else {
+                extra_signal
+            };
+            let mut eff_sig_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
+            let mut eff_sig_heap = Vec::new();
+            let eff_signals: &[(FenceHandle, u64)] = if let Some(extra) = auto_sig {
+                if signals.len() < INLINE_LISTS {
+                    eff_sig_stack[..signals.len()].copy_from_slice(signals);
+                    eff_sig_stack[signals.len()] = extra;
+                    &eff_sig_stack[..=signals.len()]
+                } else {
+                    eff_sig_heap.reserve(signals.len() + 1);
+                    eff_sig_heap.extend_from_slice(signals);
+                    eff_sig_heap.push(extra);
+                    eff_sig_heap.as_slice()
+                }
+            } else {
+                signals
+            };
             let (pending_imgs, pending_bufs) = self.resources.drain_pending_inits();
-            if pending_imgs.is_empty() && pending_bufs.is_empty() {
+            let r = if pending_imgs.is_empty() && pending_bufs.is_empty() {
                 if state.last_init_seq > state.queue_synced[q_idx] {
                     let wait_seq = state.last_init_seq;
                     let mut wait_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
@@ -828,7 +1036,7 @@ impl CmdManager {
                     self.device.diag.record_submit();
                     let r = self
                         .device
-                        .queue_submit_raw(queue, raw_bufs, all_waits, signals, &[], &[]);
+                        .queue_submit_raw(queue, raw_bufs, all_waits, eff_signals, bin_waits, &[]);
                     if r.is_ok() {
                         state.queue_synced[q_idx] = wait_seq;
                     }
@@ -836,7 +1044,7 @@ impl CmdManager {
                 } else {
                     self.device.diag.record_submit();
                     self.device
-                        .queue_submit_raw(queue, raw_bufs, waits, signals, &[], &[])
+                        .queue_submit_raw(queue, raw_bufs, waits, eff_signals, bin_waits, &[])
                 }
             } else {
                 let completed = self.device.fence_completed_value(state.fence);
@@ -907,13 +1115,13 @@ impl CmdManager {
                     };
                     let mut sig_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
                     let mut sig_heap = Vec::new();
-                    let all_signals: &[(FenceHandle, u64)] = if signals.len() < INLINE_LISTS {
-                        sig_stack[..signals.len()].copy_from_slice(signals);
-                        sig_stack[signals.len()] = (state.fence, seq);
-                        &sig_stack[..=signals.len()]
+                    let all_signals: &[(FenceHandle, u64)] = if eff_signals.len() < INLINE_LISTS {
+                        sig_stack[..eff_signals.len()].copy_from_slice(eff_signals);
+                        sig_stack[eff_signals.len()] = (state.fence, seq);
+                        &sig_stack[..=eff_signals.len()]
                     } else {
-                        sig_heap.reserve(signals.len() + 1);
-                        sig_heap.extend_from_slice(signals);
+                        sig_heap.reserve(eff_signals.len() + 1);
+                        sig_heap.extend_from_slice(eff_signals);
                         sig_heap.push((state.fence, seq));
                         sig_heap.as_slice()
                     };
@@ -923,7 +1131,7 @@ impl CmdManager {
                         submit_bufs,
                         waits,
                         all_signals,
-                        &[],
+                        bin_waits,
                         &[],
                     );
                     if r.is_ok() {
@@ -968,16 +1176,20 @@ impl CmdManager {
                     self.device.diag.record_submit();
                     let r = self
                         .device
-                        .queue_submit_raw(queue, raw_bufs, all_waits, signals, &[], &[]);
+                        .queue_submit_raw(queue, raw_bufs, all_waits, eff_signals, bin_waits, &[]);
                     if r.is_ok() {
                         state.queue_synced[q_idx] = seq;
                     }
                     r
                 }
+            };
+            if r.is_ok() && used_internal {
+                state.fallback_seqs[q_idx] = state.fallback_seqs[q_idx].saturating_add(1);
             }
+            r
         };
         if res.is_ok() {
-            self.mark_lists_submitted(lists, signals);
+            self.mark_lists_submitted(lists, signals, fallback_sig);
         }
         res
     }
@@ -2414,7 +2626,7 @@ impl CmdManager {
         let raw = &self.device.raw;
         match info.bind_point {
             vk::PipelineBindPoint::GRAPHICS => {
-                let set0 = self.descriptors.set0_descriptor_set();
+                let set0 = self.pin_set0(slot);
                 let same = slot.bound_gfx_handle == Some(pipeline)
                     && slot.bound_gfx.is_some_and(|b| b.pipeline == info.pipeline)
                     && slot.bound_set0_gfx == set0;
@@ -2496,7 +2708,7 @@ impl CmdManager {
                 }
             }
             vk::PipelineBindPoint::COMPUTE => {
-                let set0 = self.descriptors.set0_descriptor_set();
+                let set0 = self.pin_set0(slot);
                 let same = slot.bound_compute_handle == Some(pipeline)
                     && slot
                         .bound_compute
@@ -2561,7 +2773,7 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let set0 = self.descriptors.set0_descriptor_set();
+        let set0 = self.pin_set0(&mut slot);
         if let Some(info) = slot.bound_gfx {
             if slot.bound_set0_gfx != set0 {
                 unsafe {
@@ -3235,7 +3447,7 @@ impl CmdManager {
             max_count,
         );
         if let Some(info) = slot.bound_compute {
-            let set0 = self.descriptors.set0_descriptor_set();
+            let set0 = self.pin_set0(slot);
             unsafe {
                 raw.cmd_bind_pipeline(slot.buf, vk::PipelineBindPoint::COMPUTE, info.pipeline);
                 raw.cmd_bind_descriptor_sets(
@@ -4418,13 +4630,14 @@ impl CmdManager {
         kind: QueryKind,
         index: u32,
     ) {
-        let Some((vk_pool, _, needs_reset)) = self.timing.mark_and_needs_reset(pool, index) else {
-            return;
-        };
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((vk_pool, _, needs_reset)) = self.timing.mark_and_needs_reset(pool, index) else {
+            return;
+        };
+        slot.written_queries.push((pool, index));
         if needs_reset {
             self.end_rendering_slot(&mut slot);
             unsafe {
@@ -4491,9 +4704,6 @@ impl CmdManager {
     }
 
     pub fn cmd_write_timestamp(&self, cmd: CmdListHandle, pool: QueryPoolHandle, index: u32) {
-        let Some((vk_pool, _, needs_reset)) = self.timing.mark_and_needs_reset(pool, index) else {
-            return;
-        };
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
@@ -4501,6 +4711,10 @@ impl CmdManager {
         if slot.queue == QueueKind::Copy {
             return;
         }
+        let Some((vk_pool, _, needs_reset)) = self.timing.mark_and_needs_reset(pool, index) else {
+            return;
+        };
+        slot.written_queries.push((pool, index));
         if needs_reset {
             self.end_rendering_slot(&mut slot);
             unsafe {
@@ -4533,9 +4747,6 @@ impl CmdManager {
         if count == 0 {
             return;
         }
-        let Some((vk_pool, _)) = self.timing.get_pool(pool) else {
-            return;
-        };
         let Some(dst_entry) = self.resources.get_buffer(dst) else {
             return;
         };
@@ -4543,6 +4754,9 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((vk_pool, seq)) = self.timing.record_resolve(pool, start, count) else {
+            return;
+        };
         self.end_rendering_slot(&mut slot);
         self.device
             .emit_breadcrumb(slot.buf, false, &format!("cmd_end({:?})", slot.queue));
@@ -4557,6 +4771,9 @@ impl CmdManager {
                 8,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             );
+        }
+        if self.device.host_query_reset() {
+            slot.resolved_queries.push((pool, start, count, seq));
         }
     }
 
@@ -5092,6 +5309,17 @@ impl Drop for CmdManager {
         let all = self.lists.drain_all();
         for slot_arc in all {
             let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = slot.frame_set.take() {
+                self.descriptors.release_pinned_set(idx, None);
+            }
+            if !slot.written_queries.is_empty() {
+                let written = std::mem::take(&mut slot.written_queries);
+                self.timing.cancel_written(&written);
+            }
+            if !slot.resolved_queries.is_empty() {
+                let resolved = std::mem::take(&mut slot.resolved_queries);
+                self.timing.cancel_resolved(&resolved);
+            }
             for old_buf in slot.retired_buffers.drain(..) {
                 self.resources.destroy_buffer(old_buf);
             }
@@ -5105,22 +5333,26 @@ impl Drop for CmdManager {
                 self.device.raw.destroy_command_pool(slot.pool, None);
             }
         }
-        if let Ok(mut cache) = self.pool_cache.lock() {
-            for item in cache.deferred.drain(..) {
-                for buf_id in item.buffers {
-                    self.resources.destroy_buffer(buf_id);
+        let (deferred, free_bundles) = {
+            if let Ok(mut cache) = self.pool_cache.lock() {
+                let d: Vec<DeferredCmdRetire> = cache.deferred.drain(..).collect();
+                let mut f = Vec::new();
+                for bucket in &mut cache.free {
+                    f.extend(bucket.drain(..));
                 }
-                unsafe {
-                    self.device.raw.destroy_command_pool(item.pool, None);
-                }
+                (d, f)
+            } else {
+                (Vec::new(), Vec::new())
             }
-            for bucket in &mut cache.free {
-                for (pool, _) in bucket.drain(..) {
-                    unsafe {
-                        self.device.raw.destroy_command_pool(pool, None);
-                    }
-                }
+        };
+        for item in deferred {
+            for buf_id in item.buffers {
+                self.resources.destroy_buffer(buf_id);
             }
+            self.destroy_pool_bundle(item.bundle);
+        }
+        for bundle in free_bundles {
+            self.destroy_pool_bundle(bundle);
         }
         if let Ok(mut state) = self.init_state.lock() {
             for (_, pool, _) in state.in_flight.drain(..) {
@@ -5134,6 +5366,9 @@ impl Drop for CmdManager {
                 }
             }
             self.device.destroy_fence(state.fence);
+            for f in state.fallback_fences {
+                self.device.destroy_fence(f);
+            }
         }
     }
 }

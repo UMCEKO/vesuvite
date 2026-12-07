@@ -43,6 +43,7 @@ struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
+    #[cfg(windows)]
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
@@ -58,6 +59,7 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
+    #[cfg(windows)]
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -464,9 +466,133 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             ));
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        writes_linux(first, last)
+    }
+    #[cfg(windows)]
+    {
+        let mut j = journal_write();
+        let j = &mut *j;
+        // Re-check after acquiring the write lock.
+        if ahead_covers(&j.ahead, first, last) {
+            return Some((
+                j.ahead_asked,
+                j.written
+                    .range(first..last)
+                    .map(|(&p, &w)| (p, w))
+                    .collect(),
+            ));
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let (mut count, failed) = {
+            use windows_sys::Win32::System::Memory::GetWriteWatch;
+            const WRITE_WATCH_FLAG_RESET: u32 = 1;
+            let mut count = (last - first) * PAGE / KERNEL_PAGE;
+            j.found.resize(count.max(j.found.len()), 0);
+            let mut granularity = 0;
+            let view = known_view(&guards(), first);
+            if view {
+                crate::vmcalls::spared();
+            }
+            let failed = view
+                || crate::vmcalls::timed(
+                    || unsafe {
+                        GetWriteWatch(
+                            WRITE_WATCH_FLAG_RESET,
+                            (first * PAGE) as *const _,
+                            (last - first) * PAGE,
+                            j.found.as_mut_ptr().cast(),
+                            &mut count,
+                            &mut granularity,
+                        )
+                    },
+                    |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+                ) != 0;
+            #[cfg(feature = "diagnostics")]
+            if !view {
+                calls::note(1, first, last, failed);
+                calls::covered(first, last, start, end);
+            }
+            (count, failed)
+        };
+        let guarded = if failed {
+            count = 0;
+            #[cfg(feature = "diagnostics")]
+            let guarding = std::time::Instant::now();
+            let written = guard(first * PAGE, last * PAGE);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
+            written?
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::Watches, 1);
+            add(C::WatchUs, started.elapsed().as_micros() as u64);
+            slow(started.elapsed().as_micros() as u64);
+        }
+        j.asked += 1;
+        let now = j.asked;
+        let Journal { found, written, .. } = j;
+        let mut last_page = usize::MAX;
+        for &at in &found[..count] {
+            let page = at / PAGE;
+            if page != last_page {
+                last_page = page;
+                written.insert(page, now);
+            }
+        }
+        for page in guarded {
+            written.insert(page, now);
+        }
+        Some((
+            now,
+            written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+static PENDING_JOURNAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn writes_linux(first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let guarding = std::time::Instant::now();
+    // Run guard() and its mprotect syscalls without holding the JOURNAL write lock.
+    guard(first * PAGE, last * PAGE)?;
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
+    if !PENDING_JOURNAL.load(Ordering::Acquire) {
+        let j = journal_read();
+        if j.asked > 0 && !PENDING_JOURNAL.load(Ordering::Acquire) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Watches, 1);
+                add(C::WatchUs, started.elapsed().as_micros() as u64);
+                slow(started.elapsed().as_micros() as u64);
+            }
+            return Some((
+                j.asked,
+                j.written
+                    .range(first..last)
+                    .map(|(&p, &w)| (p, w))
+                    .collect(),
+            ));
+        }
+    }
     let mut j = journal_write();
     let j = &mut *j;
-    // Re-check after acquiring the write lock.
     if ahead_covers(&j.ahead, first, last) {
         return Some((
             j.ahead_asked,
@@ -476,50 +602,11 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
                 .collect(),
         ));
     }
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    #[cfg(windows)]
-    let (mut count, failed) = {
-        use windows_sys::Win32::System::Memory::GetWriteWatch;
-        const WRITE_WATCH_FLAG_RESET: u32 = 1;
-        let mut count = (last - first) * PAGE / KERNEL_PAGE;
-        j.found.resize(count.max(j.found.len()), 0);
-        let mut granularity = 0;
-        let view = known_view(&guards(), first);
-        if view {
-            crate::vmcalls::spared();
-        }
-        let failed = view
-            || crate::vmcalls::timed(
-                || unsafe {
-                    GetWriteWatch(
-                        WRITE_WATCH_FLAG_RESET,
-                        (first * PAGE) as *const _,
-                        (last - first) * PAGE,
-                        j.found.as_mut_ptr().cast(),
-                        &mut count,
-                        &mut granularity,
-                    )
-                },
-                |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-            ) != 0;
-        #[cfg(feature = "diagnostics")]
-        if !view {
-            calls::note(1, first, last, failed);
-            calls::covered(first, last, start, end);
-        }
-        (count, failed)
-    };
-    #[cfg(target_os = "linux")]
-    let (mut count, failed) = (0usize, true);
-    let guarded = if failed {
-        count = 0;
-        #[cfg(feature = "diagnostics")]
-        let guarding = std::time::Instant::now();
-        let written = guard(first * PAGE, last * PAGE);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
-        written?
+    // Drain dirty pages recorded under GUARDS while keeping canonical JOURNAL -> GUARDS lock order.
+    let pending = if PENDING_JOURNAL.load(Ordering::Acquire) {
+        let mut g = guards();
+        PENDING_JOURNAL.store(false, Ordering::Release);
+        std::mem::take(&mut g.pending_journal)
     } else {
         Vec::new()
     };
@@ -532,21 +619,12 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let Journal { found, written, .. } = j;
-    let mut last_page = usize::MAX;
-    for &at in &found[..count] {
-        let page = at / PAGE;
-        if page != last_page {
-            last_page = page;
-            written.insert(page, now);
-        }
-    }
-    for page in guarded {
-        written.insert(page, now);
+    for page in pending {
+        j.written.insert(page, now);
     }
     Some((
         now,
-        written
+        j.written
             .range(first..last)
             .map(|(&p, &w)| (p, w))
             .collect(),
@@ -582,6 +660,8 @@ struct Guards {
     guarded_at: BTreeMap<usize, std::time::Instant>,
     /// Hot blocks → until when they rest unguarded ([`hot`]).
     hot: BTreeMap<usize, std::time::Instant>,
+    #[cfg(target_os = "linux")]
+    pending_journal: Vec<usize>,
 }
 
 /// How long a block the title writes again soon after it was guarded is
@@ -600,16 +680,29 @@ struct Guards {
 fn hot() -> Option<std::time::Duration> {
     static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *HOT.get_or_init(|| {
-        let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
-        let ms = match given {
-            Some(ms) => ms,
-            None if crate::host::on_wine() => 20.0,
-            None => 0.0,
-        };
-        let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
+        let given = std::env::var("LARP_GUARD_HOT").ok();
+        let keep = parse_hot_duration(given.as_deref());
         tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
         keep
     })
+}
+
+fn hot_default_ms() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        20.0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if crate::host::on_wine() { 20.0 } else { 0.0 }
+    }
+}
+
+fn parse_hot_duration(given: Option<&str>) -> Option<std::time::Duration> {
+    let ms = given
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or_else(hot_default_ms);
+    (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0))
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -621,6 +714,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     views: BTreeSet::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
+    #[cfg(target_os = "linux")]
+    pending_journal: Vec::new(),
 });
 
 // The other addresses of a guarded block's bytes. The title shows some
@@ -840,7 +935,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     if !in_views {
         g.views.extend(first..last);
     }
-    Some(guard_view_locked(&mut g, first, last))
+    let written = guard_view_locked(&mut g, first, last);
+    #[cfg(target_os = "linux")]
+    if !written.is_empty() {
+        if g.pending_journal.is_empty() {
+            g.pending_journal = written;
+        } else {
+            g.pending_journal.extend(written);
+        }
+        PENDING_JOURNAL.store(true, Ordering::Release);
+        return Some(Vec::new());
+    }
+    Some(written)
 }
 
 /// [`guard`] for memory known to be a view, with `GUARDS` already held.
@@ -1143,10 +1249,11 @@ fn uncommitted_end(block: usize) -> usize {
 
 #[cfg(target_os = "linux")]
 fn uncommitted_end(block: usize) -> usize {
-    match linux_region_info(block * BLOCK) {
-        Some((end, false, false)) => end / BLOCK,
-        None => block + 1,
-        Some(_) => block,
+    match linux_region(block * BLOCK) {
+        Some(LinuxRegion::Mapped { end, read: false, write: false }) => end / BLOCK,
+        Some(LinuxRegion::Unmapped { next_start: Some(next) }) => next / BLOCK,
+        Some(LinuxRegion::Unmapped { next_start: None }) => block.saturating_add(1),
+        Some(LinuxRegion::Mapped { .. }) | None => block,
     }
 }
 
@@ -1666,6 +1773,7 @@ fn install_gap() {
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        let _ = proc_maps_fd();
         add_vectored_exception_handler(1, on_gap);
     });
 }
@@ -1978,6 +2086,7 @@ fn install() {
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        let _ = proc_maps_fd();
         add_vectored_exception_handler(1, on_write);
         HANDLER_INSTALLED.store(true, Ordering::Release);
     });
@@ -2071,7 +2180,10 @@ fn accessible(at: usize, write: bool) -> bool {
 
 #[cfg(target_os = "linux")]
 fn accessible(at: usize, write: bool) -> bool {
-    linux_region_info(at).is_some_and(|(_, r, w)| if write { w } else { r })
+    matches!(
+        linux_region(at),
+        Some(LinuxRegion::Mapped { read, write: w, .. }) if if write { w } else { read }
+    )
 }
 
 /// Whether `at` is committed read-write memory now.
@@ -2089,28 +2201,283 @@ fn writable(at: usize) -> bool {
 
 #[cfg(target_os = "linux")]
 fn writable(at: usize) -> bool {
-    linux_region_info(at).is_some_and(|(_, _, w)| w)
+    matches!(linux_region(at), Some(LinuxRegion::Mapped { write: true, .. }))
 }
 
 #[cfg(target_os = "linux")]
-fn linux_region_info(at: usize) -> Option<(usize, bool, bool)> {
-    let text = std::fs::read_to_string("/proc/self/maps").ok()?;
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let range = parts.next()?;
-        let perms = parts.next()?;
-        let (lo, hi) = range.split_once('-')?;
-        let start = usize::from_str_radix(lo, 16).ok()?;
-        let end = usize::from_str_radix(hi, 16).ok()?;
-        if start <= at && at < end {
-            let b = perms.as_bytes();
-            return Some((end, b.first() == Some(&b'r'), b.get(1) == Some(&b'w')));
-        }
-        if start > at {
-            break;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxRegion {
+    Mapped { end: usize, read: bool, write: bool },
+    Unmapped { next_start: Option<usize> },
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[allow(dead_code)]
+struct ProcmapQuery {
+    size: u64,
+    query_flags: u64,
+    query_addr: u64,
+    vma_start: u64,
+    vma_end: u64,
+    vma_flags: u64,
+    vma_page_size: u64,
+    vma_offset: u64,
+    inode: u64,
+    dev_major: u32,
+    dev_minor: u32,
+    vma_name_size: u32,
+    build_id_size: u32,
+    vma_name_addr: u64,
+    build_id_addr: u64,
+}
+
+#[cfg(target_os = "linux")]
+const PROCMAP_QUERY: libc::c_ulong = 0xC068_6611;
+#[cfg(target_os = "linux")]
+const _: () = assert!(std::mem::size_of::<ProcmapQuery>() == 104);
+#[cfg(target_os = "linux")]
+const PROCMAP_QUERY_VMA_READABLE: u64 = 0x01;
+#[cfg(target_os = "linux")]
+const PROCMAP_QUERY_VMA_WRITABLE: u64 = 0x02;
+#[cfg(target_os = "linux")]
+const PROCMAP_QUERY_COVERING_OR_NEXT_VMA: u64 = 0x10;
+
+#[cfg(target_os = "linux")]
+struct ErrnoGuard(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl ErrnoGuard {
+    fn save() -> Self {
+        Self(unsafe { *libc::__errno_location() })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ErrnoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            *libc::__errno_location() = self.0;
         }
     }
-    None
+}
+
+#[cfg(target_os = "linux")]
+fn proc_maps_fd() -> libc::c_int {
+    static MAPS_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    let fd = MAPS_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        return fd;
+    }
+    let opened = loop {
+        let r = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if r >= 0 {
+            break r;
+        }
+        if unsafe { *libc::__errno_location() } != libc::EINTR {
+            return -1;
+        }
+    };
+    match MAPS_FD.compare_exchange(-1, opened, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => opened,
+        Err(existing) => {
+            unsafe {
+                libc::close(opened);
+            }
+            existing
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_region(at: usize) -> Option<LinuxRegion> {
+    static PROCMAP_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let _errno = ErrnoGuard::save();
+    let state = PROCMAP_STATE.load(Ordering::Relaxed);
+    if state != 2 {
+        let fd = proc_maps_fd();
+        if fd >= 0 {
+            let mut q = ProcmapQuery {
+                size: std::mem::size_of::<ProcmapQuery>() as u64,
+                query_flags: PROCMAP_QUERY_COVERING_OR_NEXT_VMA,
+                query_addr: at as u64,
+                vma_start: 0,
+                vma_end: 0,
+                vma_flags: 0,
+                vma_page_size: 0,
+                vma_offset: 0,
+                inode: 0,
+                dev_major: 0,
+                dev_minor: 0,
+                vma_name_size: 0,
+                build_id_size: 0,
+                vma_name_addr: 0,
+                build_id_addr: 0,
+            };
+            let rc = loop {
+                let r = unsafe {
+                    libc::syscall(
+                        libc::SYS_ioctl,
+                        fd as libc::c_long,
+                        PROCMAP_QUERY,
+                        &mut q as *mut ProcmapQuery,
+                    )
+                };
+                if r == 0 || unsafe { *libc::__errno_location() } != libc::EINTR {
+                    break r;
+                }
+            };
+            if rc == 0 {
+                if state == 0 {
+                    PROCMAP_STATE.store(1, Ordering::Relaxed);
+                }
+                let start = q.vma_start as usize;
+                let end = q.vma_end as usize;
+                if (start..end).contains(&at) {
+                    return Some(LinuxRegion::Mapped {
+                        end,
+                        read: (q.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0,
+                        write: (q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0,
+                    });
+                }
+                return Some(LinuxRegion::Unmapped { next_start: Some(start) });
+            }
+            let err = unsafe { *libc::__errno_location() };
+            if err == libc::ENOENT {
+                if state == 0 {
+                    PROCMAP_STATE.store(1, Ordering::Relaxed);
+                }
+                return Some(LinuxRegion::Unmapped { next_start: None });
+            }
+            if matches!(err, libc::ENOTTY | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP) {
+                PROCMAP_STATE.store(2, Ordering::Relaxed);
+            }
+        }
+    }
+    linux_region_stream(at)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0usize;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return None,
+        };
+        val = val.checked_mul(16)?.checked_add(digit)?;
+    }
+    Some(val)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_maps_line(line: &[u8]) -> Option<(usize, usize, bool, bool)> {
+    let dash = line.iter().position(|&b| b == b'-')?;
+    let start = parse_hex_usize(&line[..dash])?;
+    let rest = &line[dash + 1..];
+    let space = rest.iter().position(|&b| b == b' ')?;
+    let end = parse_hex_usize(&rest[..space])?;
+    let perms = &rest[space + 1..];
+    if perms.len() < 2 {
+        return None;
+    }
+    Some((start, end, perms[0] == b'r', perms[1] == b'w'))
+}
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn linux_region_stream(at: usize) -> Option<LinuxRegion> {
+    // Fallback for Linux < 6.11 without PROCMAP_QUERY: stack-only async-signal-safe scan.
+    let fd = loop {
+        let r = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if r >= 0 {
+            break r;
+        }
+        if unsafe { *libc::__errno_location() } != libc::EINTR {
+            return None;
+        }
+    };
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _fd_guard = FdGuard(fd);
+    let mut chunk = [0u8; 4096];
+    let mut line = [0u8; 64];
+    let mut line_len = 0usize;
+    let mut skip_to_eol = false;
+    loop {
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 {
+            if unsafe { *libc::__errno_location() } == libc::EINTR {
+                continue;
+            }
+            return None;
+        }
+        if n == 0 {
+            if !skip_to_eol
+                && line_len > 0
+                && let Some((start, end, read, write)) = parse_maps_line(&line[..line_len])
+            {
+                if (start..end).contains(&at) {
+                    return Some(LinuxRegion::Mapped { end, read, write });
+                }
+                if start > at {
+                    return Some(LinuxRegion::Unmapped { next_start: Some(start) });
+                }
+            }
+            return Some(LinuxRegion::Unmapped { next_start: None });
+        }
+        let bytes = &chunk[..n as usize];
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if skip_to_eol {
+                if let Some(nl) = bytes[pos..].iter().position(|&b| b == b'\n') {
+                    pos += nl + 1;
+                    skip_to_eol = false;
+                    line_len = 0;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            let rest = &bytes[pos..];
+            let nl = rest.iter().position(|&b| b == b'\n');
+            let seg_len = nl.unwrap_or(rest.len());
+            let take = seg_len.min(line.len() - line_len);
+            line[line_len..line_len + take].copy_from_slice(&rest[..take]);
+            line_len += take;
+            let line_done = nl.is_some() || line_len == line.len();
+            if let Some(nl_off) = nl {
+                pos += nl_off + 1;
+            } else {
+                pos = bytes.len();
+            }
+            if line_done {
+                if let Some((start, end, read, write)) = parse_maps_line(&line[..line_len]) {
+                    if (start..end).contains(&at) {
+                        return Some(LinuxRegion::Mapped { end, read, write });
+                    }
+                    if start > at {
+                        return Some(LinuxRegion::Unmapped { next_start: Some(start) });
+                    }
+                }
+                line_len = 0;
+                if nl.is_none() {
+                    skip_to_eol = true;
+                }
+            }
+        }
+    }
 }
 
 /// Diagnostics: every call of the kernel's write watch by the page range it
@@ -2231,7 +2598,192 @@ mod tests {
             views: BTreeSet::new(),
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            pending_journal: Vec::new(),
         }
+    }
+
+    #[test]
+    fn parse_hot_duration_respects_explicit_values_and_zero_opt_out() {
+        assert_eq!(parse_hot_duration(Some("0")), None);
+        assert_eq!(parse_hot_duration(Some(" 0.0 ")), None);
+        assert_eq!(parse_hot_duration(Some("-5")), None);
+        assert_eq!(parse_hot_duration(Some("NaN")), None);
+        assert_eq!(parse_hot_duration(Some("inf")), None);
+        assert_eq!(parse_hot_duration(Some("20")), Some(std::time::Duration::from_millis(20)));
+        assert_eq!(
+            parse_hot_duration(Some(" 35.5 ")),
+            Some(std::time::Duration::from_secs_f64(0.0355))
+        );
+        assert_eq!(parse_hot_duration(Some("25000")), Some(std::time::Duration::from_secs(10)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hot_default_is_20ms_when_unset_or_invalid() {
+        assert_eq!(parse_hot_duration(None), Some(std::time::Duration::from_millis(20)));
+        assert_eq!(parse_hot_duration(Some("")), Some(std::time::Duration::from_millis(20)));
+        assert_eq!(parse_hot_duration(Some("invalid")), Some(std::time::Duration::from_millis(20)));
+        assert_eq!(parse_hot_duration(Some("0")), None);
+        assert_eq!(parse_hot_duration(Some("50")), Some(std::time::Duration::from_millis(50)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_maps_line_handles_permissions_and_bounds() {
+        assert_eq!(
+            parse_maps_line(b"7f87d1acf000-7f87d1adf000 ---p 00000000 00:00 0"),
+            Some((0x7f87_d1ac_f000, 0x7f87_d1ad_f000, false, false))
+        );
+        assert_eq!(
+            parse_maps_line(b"7f87d1acf000-7f87d1adf000 r--p 00000000 00:00 0"),
+            Some((0x7f87_d1ac_f000, 0x7f87_d1ad_f000, true, false))
+        );
+        assert_eq!(
+            parse_maps_line(b"7f87d1acf000-7f87d1adf000 rw-s 00000000 00:00 0"),
+            Some((0x7f87_d1ac_f000, 0x7f87_d1ad_f000, true, true))
+        );
+        assert_eq!(
+            parse_maps_line(b"ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]"),
+            Some((0xffff_ffff_ff60_0000, 0xffff_ffff_ff60_1000, false, false))
+        );
+        assert_eq!(parse_maps_line(b""), None);
+        assert_eq!(parse_maps_line(b"not-a-hex-range rw-p"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_region_and_accessibility_classify_mmap_protections() {
+        struct MmapRegion {
+            ptr: *mut std::ffi::c_void,
+            len: usize,
+        }
+        impl Drop for MmapRegion {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+        let len = 3 * BLOCK;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let _region = MmapRegion { ptr, len };
+        let aligned = ((ptr as usize) + BLOCK - 1) & !(BLOCK - 1);
+        let block = aligned / BLOCK;
+
+        assert!(!accessible(aligned, false));
+        assert!(!accessible(aligned, true));
+        assert!(!writable(aligned));
+        assert!(uncommitted_end(block) >= block + 2);
+        assert!(matches!(
+            linux_region_stream(aligned),
+            Some(LinuxRegion::Mapped { read: false, write: false, .. })
+        ));
+
+        assert_eq!(unsafe { libc::mprotect(aligned as *mut std::ffi::c_void, BLOCK, libc::PROT_READ) }, 0);
+        assert!(accessible(aligned, false));
+        assert!(accessible(aligned + 123, false));
+        assert!(!accessible(aligned, true));
+        assert!(!writable(aligned));
+        assert_eq!(uncommitted_end(block), block);
+        assert!(uncommitted_end(block + 1) >= block + 2);
+        assert!(matches!(
+            linux_region_stream(aligned),
+            Some(LinuxRegion::Mapped { read: true, write: false, .. })
+        ));
+
+        assert_eq!(
+            unsafe { libc::mprotect(aligned as *mut std::ffi::c_void, BLOCK, libc::PROT_READ | libc::PROT_WRITE) },
+            0
+        );
+        assert!(accessible(aligned, false));
+        assert!(accessible(aligned, true));
+        assert!(writable(aligned));
+        assert!(writable(aligned + 4095));
+        assert_eq!(uncommitted_end(block), block);
+        assert!(matches!(
+            linux_region_stream(aligned),
+            Some(LinuxRegion::Mapped { read: true, write: true, .. })
+        ));
+
+        assert_eq!(unsafe { libc::munmap(aligned as *mut std::ffi::c_void, BLOCK) }, 0);
+        assert!(!accessible(aligned, false));
+        assert!(!accessible(aligned, true));
+        assert!(!writable(aligned));
+        assert_eq!(uncommitted_end(block), block + 1);
+        assert!(matches!(
+            linux_region_stream(aligned),
+            Some(LinuxRegion::Unmapped { next_start: Some(next) }) if next == aligned + BLOCK
+        ));
+
+        unsafe {
+            *libc::__errno_location() = libc::EAGAIN;
+        }
+        assert!(!accessible(aligned, false));
+        assert!(!writable(aligned));
+        assert_eq!(uncommitted_end(block), block + 1);
+        assert_eq!(unsafe { *libc::__errno_location() }, libc::EAGAIN);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_writes_guards_range_and_drains_pending_journal() {
+        struct MmapRegion {
+            ptr: *mut std::ffi::c_void,
+            len: usize,
+        }
+        impl Drop for MmapRegion {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+        struct WatchCleanup(usize);
+        impl Drop for WatchCleanup {
+            fn drop(&mut self) {
+                title_memory_remapped(self.0, BLOCK);
+            }
+        }
+        let len = 2 * BLOCK;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let _region = MmapRegion { ptr, len };
+        let aligned = ((ptr as usize) + BLOCK - 1) & !(BLOCK - 1);
+        let block = aligned / BLOCK;
+        let _cleanup = WatchCleanup(aligned);
+        unsafe {
+            *(aligned as *mut u8) = 0x42;
+        }
+
+        let (ask1, w1) = writes(aligned, aligned + BLOCK).expect("linux writes should succeed");
+        assert!(ask1 >= 1);
+        assert_eq!(w1, vec![(block, ask1)]);
+        assert!(accessible(aligned, false));
+        assert!(!writable(aligned));
+
+        let (ask2, w2) = writes(aligned, aligned + BLOCK).expect("linux writes should succeed");
+        assert!(ask2 >= ask1);
+        assert_eq!(w2, vec![(block, ask1)]);
     }
 
     #[test]

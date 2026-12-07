@@ -1028,14 +1028,49 @@ const UAV_BARRIER: Barrier = Barrier {
 };
 
 #[cfg(target_os = "linux")]
-fn collect_barrier_linux(b: &Barrier, transitions: &mut Vec<(usize, u32, u32, u32)>) -> bool {
+struct SmallBuf<T: Copy + Default, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    heap: Vec<T>,
+}
+
+#[cfg(target_os = "linux")]
+impl<T: Copy + Default, const N: usize> SmallBuf<T, N> {
+    fn new() -> Self {
+        Self { inline: [T::default(); N], len: 0, heap: Vec::new() }
+    }
+
+    fn push(&mut self, value: T) {
+        if !self.heap.is_empty() {
+            self.heap.push(value);
+        } else if self.len < N {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            self.heap.reserve(N + 1);
+            self.heap.extend_from_slice(&self.inline[..self.len]);
+            self.heap.push(value);
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        if self.heap.is_empty() { &self.inline[..self.len] } else { self.heap.as_slice() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.heap.is_empty()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_barrier_linux(b: &Barrier, transitions: &mut SmallBuf<(usize, u32, u32, u32), 8>) -> bool {
     match b.kind {
         0 => {
             const BEGIN_ONLY: u32 = 1;
             if b.flags & BEGIN_ONLY != 0 {
                 return false;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::host_exists(b.first) {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 transitions.push((b.first as usize, subresource, before, b.last as u32));
             }
@@ -1079,12 +1114,12 @@ extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u
         #[cfg(target_os = "linux")]
         {
             let mut need_uav = false;
-            let mut transitions = Vec::new();
+            let mut transitions: SmallBuf<(usize, u32, u32, u32), 8> = SmallBuf::new();
             for b in barriers {
                 need_uav |= collect_barrier_linux(b, &mut transitions);
             }
             if !transitions.is_empty() {
-                crate::barriers::title_transitions(list, &transitions);
+                crate::barriers::title_transitions(list, transitions.as_slice());
             }
             if barriers.iter().any(|b| {
                 b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()

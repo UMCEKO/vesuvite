@@ -21,6 +21,7 @@ pub use linux::{
 pub(crate) use linux::*;
 
 #[cfg(windows)]
+#[path = "host"]
 mod win {
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -15757,7 +15758,6 @@ mod lazy_touch_and_submit_tests {
 }
 
 #[cfg(test)]
-#[path = "host/wait_test_support.rs"]
 pub(crate) mod wait_test_support;
 
 #[cfg(test)]
@@ -16095,7 +16095,7 @@ mod linux {
     }
 
     pub(crate) fn finished() -> u64 {
-        FINISHED.load(Ordering::Relaxed)
+        FINISHED.load(Ordering::Acquire)
     }
 
     pub(crate) fn now_ms() -> u64 {
@@ -16263,12 +16263,84 @@ mod linux {
 
     const MAX_IN_FLIGHT: usize = 64;
     const PRESENT_SLOTS: usize = 3;
+    const CARD_UPLOAD_RING_BYTES: u64 = 8 << 20;
+    const CARD_UPLOAD_RING_MAX_BYTES: u64 = 32 << 20;
     static PRESENT_RING_FENCES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     static PRESENT_RING_IDX: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct SyncConfig {
+        frame_latency: u32,
+        no_late_signal: bool,
+        sync_backs: bool,
+        sync_mapped: bool,
+    }
+
+    fn resolve_sync_config(
+        frame_latency_env: Option<&str>,
+        sync_mode_env: Option<&str>,
+        slot_count: u32,
+        capture_world: bool,
+        sync_submit: bool,
+    ) -> SyncConfig {
+        let mut no_late_signal = false;
+        let mut sync_backs = false;
+        let mut sync_mapped = false;
+        let mut legacy_latency = None;
+        if let Some(raw) = sync_mode_env {
+            for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if tok.eq_ignore_ascii_case("nolatesig") {
+                    no_late_signal = true;
+                    sync_backs = true;
+                    sync_mapped = true;
+                } else if tok.eq_ignore_ascii_case("both") {
+                    sync_backs = true;
+                    sync_mapped = true;
+                } else if tok.eq_ignore_ascii_case("backs") {
+                    sync_backs = true;
+                } else if tok.eq_ignore_ascii_case("mapped") {
+                    sync_mapped = true;
+                } else if tok.eq_ignore_ascii_case("present0") {
+                    legacy_latency = Some(0);
+                } else if tok.eq_ignore_ascii_case("present1") {
+                    legacy_latency = Some(1);
+                } else if tok.eq_ignore_ascii_case("ring") {
+                    legacy_latency = Some(2);
+                }
+            }
+        }
+        let requested = frame_latency_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(|v| v.min(2))
+            .or(legacy_latency)
+            .unwrap_or(0);
+        let frame_latency = if capture_world || sync_submit {
+            0
+        } else {
+            requested.min(slot_count.saturating_sub(1))
+        };
+        SyncConfig { frame_latency, no_late_signal, sync_backs, sync_mapped }
+    }
+
+    fn retire_present_lag(slot_count: u32) -> u64 {
+        u64::from(slot_count).max(2)
+    }
 
     fn sync_submit_on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("LARP_SYNC_SUBMIT").is_ok_and(|v| v == "1"))
+    }
+
+    fn capture_world_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
+    }
+
+    fn frame_latency_env() -> Option<&'static str> {
+        static VAL: OnceLock<Option<String>> = OnceLock::new();
+        VAL.get_or_init(|| std::env::var("LARP_FRAME_LATENCY").ok()).as_deref()
     }
 
     fn sync_mode() -> &'static str {
@@ -16294,12 +16366,15 @@ mod linux {
     pub(crate) fn set_line_landing(_landing: bool) {}
 
     pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
-        if !late() || sync_mode() == "nolatesig" {
+        if !late() {
             return false;
         }
         let Some(h) = host() else {
             return false;
         };
+        if h.sync_config.no_late_signal {
+            return false;
+        }
         let mut q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(last) = q.entries.back_mut() {
             last.signals.push((fence, value));
@@ -16471,6 +16546,7 @@ mod linux {
         cmd: CmdListHandle,
         fence_val: u64,
         held_planes: Vec<Arc<crate::resource::HostTexture>>,
+        held_overlay: Vec<OwnedBuffer>,
     }
 
     #[derive(Default)]
@@ -16479,10 +16555,102 @@ mod linux {
         next: usize,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct RingReserve {
+        offset: u64,
+        new_head: u64,
+        consumed: u64,
+    }
+
+    struct UploadRingState {
+        cap: u64,
+        head: u64,
+        tail: u64,
+        used: u64,
+        in_flight: VecDeque<(u64, u64)>,
+    }
+
+    impl UploadRingState {
+        fn new(cap: u64) -> Self {
+            Self { cap, head: 0, tail: 0, used: 0, in_flight: VecDeque::new() }
+        }
+
+        fn reclaim(&mut self, completed_fence: u64) {
+            while let Some(&(len, fence)) = self.in_flight.front() {
+                if fence <= completed_fence {
+                    self.in_flight.pop_front();
+                    self.used = self.used.saturating_sub(len);
+                    self.tail = if self.cap > 0 { (self.tail + len) % self.cap } else { 0 };
+                } else {
+                    break;
+                }
+            }
+            if self.in_flight.is_empty() {
+                self.head = 0;
+                self.tail = 0;
+                self.used = 0;
+            }
+        }
+
+        fn reserve(&mut self, completed_fence: u64, size: u64) -> Option<RingReserve> {
+            self.reclaim(completed_fence);
+            if size == 0 || self.cap == 0 {
+                return None;
+            }
+            let aligned = size.checked_next_multiple_of(256)?;
+            if aligned > self.cap {
+                return None;
+            }
+            if self.head.checked_add(aligned)? <= self.cap {
+                if self.used.checked_add(aligned)? <= self.cap {
+                    let offset = self.head;
+                    let new_head = (self.head + aligned) % self.cap;
+                    return Some(RingReserve { offset, new_head, consumed: aligned });
+                }
+                return None;
+            }
+            let pad = self.cap - self.head;
+            let consumed = pad.checked_add(aligned)?;
+            if self.used.checked_add(consumed)? <= self.cap {
+                let new_head = aligned % self.cap;
+                return Some(RingReserve { offset: 0, new_head, consumed });
+            }
+            None
+        }
+
+        fn commit(&mut self, reserve: RingReserve, fence_val: u64) {
+            self.head = reserve.new_head;
+            self.used = self.used.saturating_add(reserve.consumed);
+            self.in_flight.push_back((reserve.consumed, fence_val));
+        }
+    }
+
+    struct CardUploadRing {
+        buffer: OwnedBuffer,
+        ptr: *mut u8,
+        state: UploadRingState,
+    }
+
+    // SAFETY: persistently mapped upload ring pointer is synchronized by the ring mutex and GPU fence tracking.
+    unsafe impl Send for CardUploadRing {}
+
+    #[derive(Default)]
+    struct SideSendBatch {
+        cmd: Option<CmdListHandle>,
+        held: Vec<Box<dyn std::any::Any + Send>>,
+        card_seq: Option<u64>,
+        card_ring_reserve: Option<RingReserve>,
+        card_sync_stats: (u64, u64),
+        copy_send_stats: (u64, u64),
+        small_send_stats: (u64, u64),
+        object_hosts: Vec<Arc<crate::resource::HostTexture>>,
+    }
+
     #[derive(Default)]
     struct InFlightSubmit {
         fence_val: u64,
         submission: u64,
+        side_cmd: Option<CmdListHandle>,
         behind_cmd: Option<CmdListHandle>,
         detached: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
         _held: Vec<Box<dyn std::any::Any + Send>>,
@@ -16490,6 +16658,7 @@ mod linux {
         _copies_held: Vec<FastMap<usize, Arc<crate::shadow::Shadow>>>,
         _step_shadows: Vec<Arc<crate::shadow::Shadow>>,
         _textures_held: Vec<FastMap<usize, Arc<crate::resource::HostTexture>>>,
+        _twins_held: Vec<FastMap<usize, Arc<crate::resource::Twin>>>,
         _open_objects: Vec<FastMap<usize, Arc<crate::bufobj::Object>>>,
         _wrote: Vec<FastMap<usize, Arc<crate::resource::HostTexture>>>,
         _readbacks: Vec<Vec<crate::copyback::readbacks::Writes>>,
@@ -16569,6 +16738,8 @@ mod linux {
     pub(crate) struct Host {
         backend: &'static dyn HostBackend,
         caps: DeviceCapabilities,
+        retire_present_lag: u64,
+        sync_config: SyncConfig,
         fence: FenceHandle,
         fence_value: AtomicU64,
         present_seq: AtomicU64,
@@ -16580,7 +16751,7 @@ mod linux {
         retired_accel_structs: Mutex<VecDeque<(u64, u64, AccelStructHandle)>>,
         retired_cmd_lists: Mutex<VecDeque<(u64, CmdListHandle)>>,
         retired_objects: Mutex<VecDeque<(u64, Retired)>>,
-        last_queue: Mutex<Option<QueueKind>>,
+        last_queue: Mutex<(Option<QueueKind>, bool)>,
         submit_lock: Mutex<()>,
         execute_lock: Mutex<()>,
         in_flight: Mutex<InFlightQueue>,
@@ -16589,6 +16760,7 @@ mod linux {
         reaped_fence: AtomicU64,
         card_send_seq: AtomicU64,
         card_send_submitted: AtomicU64,
+        card_ring: Mutex<Option<CardUploadRing>>,
         present_pool: Mutex<PresentPool>,
     }
 
@@ -16596,6 +16768,15 @@ mod linux {
         fn create() -> Option<Self> {
             let backend = crate::backend::backend()?;
             let caps = backend.capabilities();
+            let descriptor_slots = backend.descriptor_frame_count();
+            let sync_config = resolve_sync_config(
+                frame_latency_env(),
+                Some(sync_mode()),
+                descriptor_slots,
+                capture_world_on(),
+                sync_submit_on(),
+            );
+            let retire_present_lag = retire_present_lag(descriptor_slots);
             let fence = match backend.create_fence(0) {
                 Ok(f) => f,
                 Err(e) => {
@@ -16603,11 +16784,22 @@ mod linux {
                     return None;
                 }
             };
+            tracing::info!(
+                descriptor_slots,
+                frame_latency = sync_config.frame_latency,
+                retire_present_lag,
+                no_late_signal = sync_config.no_late_signal,
+                sync_backs = sync_config.sync_backs,
+                sync_mapped = sync_config.sync_mapped,
+                "host: Linux frame pacing configured"
+            );
             larp_shader::emit::set_host_max_wave(caps.max_wave_size.max(32));
             crate::pipeline::prepare_host();
             Some(Host {
                 backend,
                 caps,
+                retire_present_lag,
+                sync_config,
                 fence,
                 fence_value: AtomicU64::new(0),
                 present_seq: AtomicU64::new(0),
@@ -16619,7 +16811,7 @@ mod linux {
                 retired_accel_structs: Mutex::new(VecDeque::new()),
                 retired_cmd_lists: Mutex::new(VecDeque::new()),
                 retired_objects: Mutex::new(VecDeque::new()),
-                last_queue: Mutex::new(None),
+                last_queue: Mutex::new((None, false)),
                 submit_lock: Mutex::new(()),
                 execute_lock: Mutex::new(()),
                 in_flight: Mutex::new(InFlightQueue::default()),
@@ -16628,6 +16820,7 @@ mod linux {
                 reaped_fence: AtomicU64::new(0),
                 card_send_seq: AtomicU64::new(0),
                 card_send_submitted: AtomicU64::new(0),
+                card_ring: Mutex::new(None),
                 present_pool: Mutex::new(PresentPool::default()),
             })
         }
@@ -16677,35 +16870,35 @@ mod linux {
         pub(crate) fn retire_buffer(&self, id: BufferId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(self.retire_present_lag);
             self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
         pub(crate) fn retire_image(&self, id: ImageId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(self.retire_present_lag);
             self.retired_images.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
         pub(crate) fn retire_accel_struct(&self, handle: AccelStructHandle) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(self.retire_present_lag);
             self.retired_accel_structs.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, handle));
         }
 
         pub(crate) fn retire_heap(&self, id: HeapId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(self.retire_present_lag);
             self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
         pub(crate) fn retire_pipeline(&self, id: PipelineId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(self.retire_present_lag);
             self.retired_pipelines.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
@@ -16927,6 +17120,9 @@ mod linux {
         }
 
         fn finish_entry_work(&self, entry: &mut InFlightSubmit) {
+            if let Some(s) = entry.side_cmd.take() {
+                self.backend.destroy_cmd_list(s);
+            }
             if let Some(b) = entry.behind_cmd.take() {
                 self.backend.destroy_cmd_list(b);
             }
@@ -17107,16 +17303,15 @@ mod linux {
             let next = cur + 1;
             let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
             let wait_pair = [(self.fence, cur)];
-            let waits: &[(FenceHandle, u64)] = match *last_q {
-                Some(prev) if prev != queue && cur > 0 => &wait_pair,
-                _ => &[],
-            };
+            let (prev_q, was_sparse) = *last_q;
+            let need_wait = cur > 0 && (was_sparse || prev_q.is_some_and(|prev| prev != queue));
+            let waits: &[(FenceHandle, u64)] = if need_wait { &wait_pair } else { &[] };
             let st = Instant::now();
             let submit_res = self.backend.queue_submit(queue, lists, waits, &[(self.fence, next)]);
             PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
             submit_res?;
             self.fence_value.store(next, Ordering::Release);
-            *last_q = Some(queue);
+            *last_q = (Some(queue), false);
             Ok(next)
         }
 
@@ -17128,7 +17323,7 @@ mod linux {
             let wait = (cur > 0).then_some((self.fence, cur));
             self.backend.queue_bind_sparse(queue, ops, wait, Some((self.fence, next)))?;
             self.fence_value.store(next, Ordering::Release);
-            *last_q = Some(queue);
+            *last_q = (Some(queue), true);
             Ok(next)
         }
 
@@ -17287,76 +17482,6 @@ mod linux {
                 COPY_STAT_COPY_SEND_CNT.fetch_add(cnt, Ordering::Relaxed);
                 COPY_STAT_COPY_SEND_BYTES.fetch_add(bytes, Ordering::Relaxed);
             }
-        }
-
-        fn object_send(&self, _number: u64) {
-            use larp_gpu_abi::{BarrierAccess, BarrierLayout, BarrierSync, TextureBarrier, TextureCopyLocation};
-            let uploads = crate::texevents::take_objects();
-            if uploads.is_empty() {
-                return;
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            let mut to_copy = Vec::new();
-            let mut to_srv = Vec::new();
-            let mut hosts = Vec::new();
-            for u in &uploads {
-                if !seen.insert(Arc::as_ptr(&u.host) as usize) {
-                    continue;
-                }
-                hosts.push(u.host.clone());
-                for (sub, layout) in u.host.layouts() {
-                    let (sync, access, discard) = if layout == crate::barriers::LAYOUT_UNDEFINED {
-                        (BarrierSync::NONE.0, BarrierAccess::NO_ACCESS.0, true)
-                    } else {
-                        (BarrierSync::ALL.0, BarrierAccess::COMMON.0, false)
-                    };
-                    to_copy.push(TextureBarrier {
-                        sync: [sync, BarrierSync::COPY.0],
-                        access: [access, BarrierAccess::COPY_DEST.0],
-                        layout: [layout, BarrierLayout::COPY_DEST.0],
-                        image: u.host.image,
-                        sub,
-                        discard,
-                    });
-                    to_srv.push(TextureBarrier {
-                        sync: [BarrierSync::COPY.0, BarrierSync::ALL_SHADING.0],
-                        access: [BarrierAccess::COPY_DEST.0, BarrierAccess::SHADER_RESOURCE.0],
-                        layout: [BarrierLayout::COPY_DEST.0, BarrierLayout::SHADER_RESOURCE.0],
-                        image: u.host.image,
-                        sub,
-                        discard: false,
-                    });
-                }
-            }
-            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
-                tracing::warn!("host: object_send failed to create command list");
-                return;
-            };
-            self.backend.cmd_barrier(cmd, &[], &to_copy, &[]);
-            for u in &uploads {
-                for &(subresource, footprint) in &u.copies {
-                    let dst = TextureCopyLocation::SubresourceIndex { image: u.host.image, subresource };
-                    let src = TextureCopyLocation::PlacedFootprint { buffer: u.buffer.id(), footprint };
-                    self.backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
-                    COPY_BYTES.fetch_add(footprint_bytes(&footprint), Ordering::Relaxed);
-                }
-            }
-            self.backend.cmd_barrier(cmd, &[], &to_srv, &[]);
-            if self.submit_cmd_async(cmd) {
-                for h in &hosts {
-                    h.stated(crate::barriers::WHOLE, BarrierLayout::SHADER_RESOURCE.0);
-                }
-            }
-        }
-
-        fn pieces_send(&self, number: u64) {
-            let copies = crate::pieces::take();
-            if copies.is_empty() {
-                return;
-            }
-            crate::sparse::send(self);
-            self.copy_send(number, &copies);
-            crate::pieces::sent(&copies);
         }
 
         fn mips_send(&self, number: u64) {
@@ -17625,16 +17750,12 @@ mod linux {
             }
         }
 
-        fn small_send(&self, number: u64) {
-            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
+        fn take_small_sends(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
             let mut owned = if crate::shadow::owned_sends_waiting() {
                 crate::shadow::owned_sends(number)
             } else {
                 Vec::new()
             };
-            if owned.is_empty() {
-                return;
-            }
             if owned.len() > 1 {
                 let mut keep = vec![false; owned.len()];
                 let mut max_len: FastMap<BufferId, u64> = FastMap::default();
@@ -17660,10 +17781,192 @@ mod linux {
                     }
                 }
             }
-            if owned.is_empty() || (owned.len() == 1 && owned[0].len == 0) {
-                return;
+            if owned.len() == 1 && owned[0].len == 0 {
+                owned.clear();
             }
-            let copies: Vec<CopyUp> = owned
+            owned
+        }
+
+        fn card_sync_unmapped(
+            &self,
+            seq: u64,
+            entries: &[(&Arc<crate::shadow::Shadow>, BufferId, Option<*mut u8>, &[(usize, usize)])],
+        ) {
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                tracing::warn!("host: card_sync_before unmapped fallback failed to create command list");
+                return;
+            };
+            let before = GlobalBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+            };
+            let trailing = GlobalBarrier {
+                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+            };
+            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+            let mut sync_cnt = 0u64;
+            let mut sync_bytes = 0u64;
+            for &(shadow, staging, _, ranges) in entries {
+                for &(a, b) in ranges {
+                    if b > a {
+                        let len = (b - a) as u64;
+                        self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, staging, a as u64, len);
+                        COPY_BYTES.fetch_add(len, Ordering::Relaxed);
+                        crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
+                        sync_cnt += 1;
+                        sync_bytes = sync_bytes.saturating_add(len);
+                    }
+                }
+                crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            }
+            self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
+            self.submit_and_wait_cmd(cmd);
+            self.card_send_submitted.fetch_max(seq, Ordering::Release);
+            if vk_stats_on() && sync_cnt > 0 {
+                COPY_STAT_CARD_SYNC_CNT.fetch_add(sync_cnt, Ordering::Relaxed);
+                COPY_STAT_CARD_SYNC_BYTES.fetch_add(sync_bytes, Ordering::Relaxed);
+            }
+        }
+
+        fn reserve_card_ring(&self, total: u64) -> Option<(BufferId, *mut u8, RingReserve)> {
+            if total == 0 || total > CARD_UPLOAD_RING_MAX_BYTES {
+                return None;
+            }
+            let completed = self.completed_fence_value();
+            let mut old_ring: Option<CardUploadRing> = None;
+            let mut guard = self.card_ring.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let cap = total.max(CARD_UPLOAD_RING_BYTES).next_power_of_two().min(CARD_UPLOAD_RING_MAX_BYTES);
+                if let Some((buf_id, ptr)) = self.upload_buffer(MemoryPool::Upload, cap) {
+                    *guard = Some(CardUploadRing {
+                        buffer: OwnedBuffer::new(buf_id),
+                        ptr,
+                        state: UploadRingState::new(cap),
+                    });
+                }
+            }
+            if let Some(ring) = guard.as_mut() {
+                if let Some(res) = ring.state.reserve(completed, total) {
+                    return Some((ring.buffer.id(), ring.ptr, res));
+                }
+                if ring.state.cap < CARD_UPLOAD_RING_MAX_BYTES {
+                    let next_cap = (ring.state.cap * 2)
+                        .max(total.next_power_of_two())
+                        .min(CARD_UPLOAD_RING_MAX_BYTES);
+                    if let Some((buf_id, ptr)) = self.upload_buffer(MemoryPool::Upload, next_cap) {
+                        let mut fresh = CardUploadRing {
+                            buffer: OwnedBuffer::new(buf_id),
+                            ptr,
+                            state: UploadRingState::new(next_cap),
+                        };
+                        let res = fresh.state.reserve(completed, total);
+                        old_ring = guard.replace(fresh);
+                        let picked = res.and_then(|r| {
+                            let cur = guard.as_ref()?;
+                            Some((cur.buffer.id(), cur.ptr, r))
+                        });
+                        drop(guard);
+                        drop(old_ring);
+                        return picked;
+                    }
+                }
+            }
+            drop(guard);
+            drop(old_ring);
+            None
+        }
+
+        fn record_side_sends(
+            &self,
+            object_uploads: Vec<crate::texevents::ObjectUpload>,
+            pieces_copies: Vec<CopyUp>,
+            small_owned: Vec<crate::shadow::OwnedSend>,
+            heap_sends: Option<(Vec<crate::heapfeed::Queued>, BufferId)>,
+        ) -> SideSendBatch {
+            use larp_gpu_abi::{
+                BarrierAccess, BarrierLayout, BarrierSync, GlobalBarrier, TextureBarrier, TextureCopyLocation,
+            };
+            let mut batch = SideSendBatch::default();
+
+            let card_dirty_batch = if crate::shadow::has_card_dirty() {
+                let seq = self.card_send_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let dirty = crate::shadow::card_dirty(seq);
+                if dirty.is_empty() {
+                    self.card_send_submitted.fetch_max(seq, Ordering::Release);
+                    None
+                } else {
+                    Some((seq, dirty))
+                }
+            } else {
+                None
+            };
+
+            enum CardUploadTarget {
+                Ring(BufferId, *mut u8, RingReserve),
+                Temp(OwnedBuffer, *mut u8),
+            }
+
+            let mut card_mapped_plan: Option<(
+                u64,
+                Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+                Vec<(usize, *mut u8)>,
+                CardUploadTarget,
+            )> = None;
+
+            if let Some((seq, dirty)) = card_dirty_batch {
+                let mut total = 0u64;
+                let mut entries = Vec::with_capacity(dirty.len());
+                let mut all_mapped = true;
+                for (shadow, ranges) in &dirty {
+                    let Some((&staging, _, _)) = shadow.card_sides() else {
+                        continue;
+                    };
+                    let mut shadow_bytes = 0u64;
+                    for &(a, b) in ranges {
+                        if b > a {
+                            shadow_bytes = shadow_bytes.saturating_add((b - a) as u64);
+                        }
+                    }
+                    if shadow_bytes > 0 {
+                        total = total.saturating_add(shadow_bytes);
+                        let src_ptr = self.backend.buffer_mapped_ptr(staging);
+                        if src_ptr.is_none() {
+                            all_mapped = false;
+                        }
+                        entries.push((shadow, staging, src_ptr, ranges.as_slice()));
+                    }
+                }
+                if total == 0 {
+                    self.card_send_submitted.fetch_max(seq, Ordering::Release);
+                } else if all_mapped {
+                    let target = self.reserve_card_ring(total).map(|(id, ptr, res)| CardUploadTarget::Ring(id, ptr, res)).or_else(|| {
+                        let (up_id, up_ptr) = self.upload_buffer(MemoryPool::Upload, total)?;
+                        Some(CardUploadTarget::Temp(OwnedBuffer::new(up_id), up_ptr))
+                    });
+                    if let Some(target) = target {
+                        let mut ptrs = Vec::with_capacity(dirty.len());
+                        for (idx, (shadow, ranges)) in dirty.iter().enumerate() {
+                            let Some((&staging, _, _)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            if ranges.iter().any(|&(a, b)| b > a)
+                                && let Some(src_ptr) = self.backend.buffer_mapped_ptr(staging)
+                            {
+                                ptrs.push((idx, src_ptr));
+                            }
+                        }
+                        card_mapped_plan = Some((seq, dirty, ptrs, target));
+                    } else {
+                        self.card_sync_unmapped(seq, &entries);
+                    }
+                } else {
+                    self.card_sync_unmapped(seq, &entries);
+                }
+            }
+
+            let small_copies: Vec<CopyUp> = small_owned
                 .iter()
                 .map(|send| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
@@ -17674,136 +17977,210 @@ mod linux {
                     len: send.len,
                 })
                 .collect();
-            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
-                tracing::warn!("host: small_send failed to create command list");
-                return;
-            };
-            let before = GlobalBarrier {
-                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
-                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
-            };
-            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
-            let (cnt, bytes) = self.record_copy_ups(cmd, &copies);
-            let after = GlobalBarrier {
-                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
-                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
-            };
-            self.backend.cmd_barrier(cmd, &[after], &[], &[]);
-            self.submit_cmd_async(cmd);
-            drop(copies);
-            drop(owned);
-            if vk_stats_on() && cnt > 0 {
-                COPY_STAT_SMALL_SEND_CNT.fetch_add(cnt, Ordering::Relaxed);
-                COPY_STAT_SMALL_SEND_BYTES.fetch_add(bytes, Ordering::Relaxed);
+
+            let heap_copies: Vec<CopyUp> = heap_sends
+                .as_ref()
+                .map(|(queued, buffer)| {
+                    queued
+                        .iter()
+                        .map(|q| CopyUp {
+                            class: CopyClass::Heap,
+                            to: *buffer,
+                            from: q.buffer.clone(),
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let has_objects = !object_uploads.is_empty();
+            let has_buf_copies = !pieces_copies.is_empty()
+                || !small_copies.is_empty()
+                || !heap_copies.is_empty()
+                || card_mapped_plan.is_some();
+            if !has_objects && !has_buf_copies {
+                return batch;
             }
+
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                tracing::warn!("host: record_side_sends failed to create command list");
+                return batch;
+            };
+
+            if has_objects {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut to_copy = Vec::new();
+                let mut to_srv = Vec::new();
+                for u in &object_uploads {
+                    if !seen.insert(Arc::as_ptr(&u.host) as usize) {
+                        continue;
+                    }
+                    batch.object_hosts.push(u.host.clone());
+                    for (sub, layout) in u.host.layouts() {
+                        let (sync, access, discard) = if layout == crate::barriers::LAYOUT_UNDEFINED {
+                            (BarrierSync::NONE.0, BarrierAccess::NO_ACCESS.0, true)
+                        } else {
+                            (BarrierSync::ALL.0, BarrierAccess::COMMON.0, false)
+                        };
+                        to_copy.push(TextureBarrier {
+                            sync: [sync, BarrierSync::COPY.0],
+                            access: [access, BarrierAccess::COPY_DEST.0],
+                            layout: [layout, BarrierLayout::COPY_DEST.0],
+                            image: u.host.image,
+                            sub,
+                            discard,
+                        });
+                        to_srv.push(TextureBarrier {
+                            sync: [BarrierSync::COPY.0, BarrierSync::ALL_SHADING.0],
+                            access: [BarrierAccess::COPY_DEST.0, BarrierAccess::SHADER_RESOURCE.0],
+                            layout: [BarrierLayout::COPY_DEST.0, BarrierLayout::SHADER_RESOURCE.0],
+                            image: u.host.image,
+                            sub,
+                            discard: false,
+                        });
+                    }
+                }
+                self.backend.cmd_barrier(cmd, &[], &to_copy, &[]);
+                for u in &object_uploads {
+                    for &(subresource, footprint) in &u.copies {
+                        let dst = TextureCopyLocation::SubresourceIndex { image: u.host.image, subresource };
+                        let src = TextureCopyLocation::PlacedFootprint { buffer: u.buffer.id(), footprint };
+                        self.backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+                        COPY_BYTES.fetch_add(footprint_bytes(&footprint), Ordering::Relaxed);
+                    }
+                }
+                self.backend.cmd_barrier(cmd, &[], &to_srv, &[]);
+                batch.held.push(Box::new(object_uploads));
+            }
+
+            if has_buf_copies {
+                let before = GlobalBarrier {
+                    sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                    access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+                };
+                self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+
+                if !pieces_copies.is_empty() {
+                    let (cnt, bytes) = self.record_copy_ups(cmd, &pieces_copies);
+                    crate::pieces::sent(&pieces_copies);
+                    batch.copy_send_stats.0 += cnt;
+                    batch.copy_send_stats.1 = batch.copy_send_stats.1.saturating_add(bytes);
+                    batch.held.push(Box::new(pieces_copies));
+                }
+
+                if !small_copies.is_empty() {
+                    let (cnt, bytes) = self.record_copy_ups(cmd, &small_copies);
+                    batch.small_send_stats = (cnt, bytes);
+                    drop(small_copies);
+                    batch.held.push(Box::new(small_owned));
+                }
+
+                if !heap_copies.is_empty() {
+                    let (cnt, bytes) = self.record_copy_ups(cmd, &heap_copies);
+                    batch.copy_send_stats.0 += cnt;
+                    batch.copy_send_stats.1 = batch.copy_send_stats.1.saturating_add(bytes);
+                    drop(heap_copies);
+                    if let Some((queued, _)) = heap_sends {
+                        let owned_bufs: Vec<OwnedBuffer> =
+                            queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer).collect();
+                        if !owned_bufs.is_empty() {
+                            batch.held.push(Box::new(owned_bufs));
+                        }
+                    }
+                }
+
+                if let Some((seq, dirty, ptrs, target)) = card_mapped_plan {
+                    let (up_id, up_ptr, base_off, reserve_opt, temp_opt) = match target {
+                        CardUploadTarget::Ring(id, ptr, res) => (id, ptr, res.offset, Some(res), None),
+                        CardUploadTarget::Temp(buf, ptr) => (buf.id(), ptr, 0, None, Some(buf)),
+                    };
+                    let mut off = 0u64;
+                    let mut sync_cnt = 0u64;
+                    for (idx, src_ptr) in ptrs {
+                        let (shadow, ranges) = &dirty[idx];
+                        for &(a, b) in ranges {
+                            if b > a {
+                                let bytes = b - a;
+                                let len = bytes as u64;
+                                // SAFETY: staging covers [a, b) and upload slice is mapped for all dirty bytes.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src_ptr.add(a),
+                                        up_ptr.add((base_off + off) as usize),
+                                        bytes,
+                                    );
+                                }
+                                self.backend.cmd_copy_buffer_region(
+                                    cmd,
+                                    shadow.buffer,
+                                    a as u64,
+                                    up_id,
+                                    base_off + off,
+                                    len,
+                                );
+                                COPY_BYTES.fetch_add(len, Ordering::Relaxed);
+                                crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
+                                off += len;
+                                sync_cnt += 1;
+                            }
+                        }
+                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                    }
+                    batch.card_seq = Some(seq);
+                    batch.card_ring_reserve = reserve_opt;
+                    batch.card_sync_stats = (sync_cnt, off);
+                    if let Some(temp_buf) = temp_opt {
+                        batch.held.push(Box::new(temp_buf));
+                    }
+                    batch.held.push(Box::new(dirty));
+                }
+
+                let trailing = GlobalBarrier {
+                    sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                    access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+                };
+                self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
+            }
+
+            if let Err(e) = self.backend.close_cmd_list(cmd) {
+                tracing::warn!(error = %e, "host: record_side_sends close failed");
+                self.backend.destroy_cmd_list(cmd);
+                batch.card_ring_reserve = None;
+                batch.card_seq = None;
+                batch.object_hosts.clear();
+                return batch;
+            }
+            for h in batch.object_hosts.drain(..) {
+                h.stated(crate::barriers::WHOLE, BarrierLayout::SHADER_RESOURCE.0);
+            }
+            batch.cmd = Some(cmd);
+            batch
         }
 
-        fn card_sync_before(&self) {
-            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
-            let seq = self.card_send_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            let dirty = crate::shadow::card_dirty(seq);
-            if dirty.is_empty() {
-                self.card_send_submitted.fetch_max(seq, Ordering::Release);
-                return;
-            }
-            let mut total = 0u64;
-            let mut entries = Vec::with_capacity(dirty.len());
-            let mut all_mapped = true;
-            for (shadow, ranges) in &dirty {
-                let Some((&staging, _, _)) = shadow.card_sides() else {
-                    continue;
-                };
-                let mut shadow_bytes = 0u64;
-                for &(a, b) in ranges {
-                    if b > a {
-                        shadow_bytes = shadow_bytes.saturating_add((b - a) as u64);
-                    }
-                }
-                if shadow_bytes > 0 {
-                    total = total.saturating_add(shadow_bytes);
-                    let src_ptr = self.backend.buffer_mapped_ptr(staging);
-                    if src_ptr.is_none() {
-                        all_mapped = false;
-                    }
-                    entries.push((shadow, staging, src_ptr, ranges.as_slice()));
+        fn commit_side_send(&self, side: &mut SideSendBatch, fence_val: u64) {
+            if let Some(res) = side.card_ring_reserve.take() {
+                let mut guard = self.card_ring.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ring) = guard.as_mut() {
+                    ring.state.commit(res, fence_val);
                 }
             }
-            if total == 0 {
+            if let Some(seq) = side.card_seq.take() {
                 self.card_send_submitted.fetch_max(seq, Ordering::Release);
-                return;
             }
-            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
-                tracing::warn!("host: card_sync_before failed to create command list");
-                return;
-            };
-            let before = GlobalBarrier {
-                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
-                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
-            };
-            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
-            let trailing = GlobalBarrier {
-                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
-                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
-            };
-            if all_mapped
-                && let Some((up_id, up_ptr)) = self.upload_buffer(MemoryPool::Upload, total)
-            {
-                let upload = OwnedBuffer::new(up_id);
-                let mut off = 0u64;
-                let mut sync_cnt = 0u64;
-                for &(shadow, _, src_ptr, ranges) in &entries {
-                    let Some(src_ptr) = src_ptr else {
-                        continue;
-                    };
-                    for &(a, b) in ranges {
-                        if b > a {
-                            let bytes = b - a;
-                            let len = bytes as u64;
-                            // SAFETY: staging covers [a, b) and upload is mapped for `total` bytes.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(src_ptr.add(a), up_ptr.add(off as usize), bytes);
-                            }
-                            self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, upload.id(), off, len);
-                            COPY_BYTES.fetch_add(len, Ordering::Relaxed);
-                            crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
-                            off += len;
-                            sync_cnt += 1;
-                        }
-                    }
-                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            if vk_stats_on() {
+                if side.copy_send_stats.0 > 0 {
+                    COPY_STAT_COPY_SEND_CNT.fetch_add(side.copy_send_stats.0, Ordering::Relaxed);
+                    COPY_STAT_COPY_SEND_BYTES.fetch_add(side.copy_send_stats.1, Ordering::Relaxed);
                 }
-                self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
-                let submitted = self.submit_cmd_async(cmd);
-                drop(upload);
-                if submitted {
-                    self.card_send_submitted.fetch_max(seq, Ordering::Release);
-                    if vk_stats_on() && sync_cnt > 0 {
-                        COPY_STAT_CARD_SYNC_CNT.fetch_add(sync_cnt, Ordering::Relaxed);
-                        COPY_STAT_CARD_SYNC_BYTES.fetch_add(off, Ordering::Relaxed);
-                    }
+                if side.small_send_stats.0 > 0 {
+                    COPY_STAT_SMALL_SEND_CNT.fetch_add(side.small_send_stats.0, Ordering::Relaxed);
+                    COPY_STAT_SMALL_SEND_BYTES.fetch_add(side.small_send_stats.1, Ordering::Relaxed);
                 }
-            } else {
-                let mut sync_cnt = 0u64;
-                let mut sync_bytes = 0u64;
-                for &(shadow, staging, _, ranges) in &entries {
-                    for &(a, b) in ranges {
-                        if b > a {
-                            let len = (b - a) as u64;
-                            self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, staging, a as u64, len);
-                            COPY_BYTES.fetch_add(len, Ordering::Relaxed);
-                            crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
-                            sync_cnt += 1;
-                            sync_bytes = sync_bytes.saturating_add(len);
-                        }
-                    }
-                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                }
-                self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
-                self.submit_and_wait_cmd(cmd);
-                self.card_send_submitted.fetch_max(seq, Ordering::Release);
-                if vk_stats_on() && sync_cnt > 0 {
-                    COPY_STAT_CARD_SYNC_CNT.fetch_add(sync_cnt, Ordering::Relaxed);
-                    COPY_STAT_CARD_SYNC_BYTES.fetch_add(sync_bytes, Ordering::Relaxed);
+                if side.card_sync_stats.0 > 0 {
+                    COPY_STAT_CARD_SYNC_CNT.fetch_add(side.card_sync_stats.0, Ordering::Relaxed);
+                    COPY_STAT_CARD_SYNC_BYTES.fetch_add(side.card_sync_stats.1, Ordering::Relaxed);
                 }
             }
         }
@@ -17899,7 +18276,7 @@ mod linux {
                 (need_fence, need_reaping, true)
             };
             if active && wait_fence == 0 {
-                let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+                let mut spans: FastMap<usize, (Arc<crate::shadow::Shadow>, usize, usize)> = FastMap::default();
                 for l in lists {
                     let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
                     for step in &d.steps {
@@ -17911,19 +18288,20 @@ mod linux {
                             && sh.writes_pending()
                         {
                             let end = a.saturating_add(len);
-                            match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, sh)) {
-                                Some(s) => {
+                            let key = Arc::as_ptr(sh) as usize;
+                            spans
+                                .entry(key)
+                                .and_modify(|s| {
                                     s.1 = s.1.min(a);
                                     s.2 = s.2.max(end);
-                                }
-                                None => spans.push((sh.clone(), a, end)),
-                            }
+                                })
+                                .or_insert_with(|| (sh.clone(), a, end));
                         }
                     }
                 }
                 if !spans.is_empty() {
                     let mut runs_left = 512usize;
-                    let stale = spans.iter().any(|(sh, from, to)| sh.merge_under_writes(*from, to - from, &mut runs_left));
+                    let stale = spans.values().any(|(sh, from, to)| sh.merge_under_writes(*from, to - from, &mut runs_left));
                     if stale {
                         let q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                         wait_fence = q.entries.back().map(|e| e.fence_val).unwrap_or(0);
@@ -17991,13 +18369,13 @@ mod linux {
                 crate::descriptor::make_waiting();
                 crate::slotfree::send();
                 let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-                self.object_send(this_submission);
+                let object_uploads = crate::texevents::take_objects();
                 crate::shadow::preparing(this_submission);
                 for l in lists {
                     l.run_before_submit();
                 }
                 crate::shadow::take_snapshots();
-                self.pieces_send(this_submission);
+                let pieces_copies = crate::pieces::take();
                 self.texture_send(this_submission);
                 let mut seen_open: FastSet<usize> = FastSet::default();
                 for l in lists {
@@ -18012,14 +18390,14 @@ mod linux {
                         }
                     }
                 }
-                if crate::shadow::owned_sends_waiting() {
-                    self.small_send(this_submission);
-                }
-                if crate::heapfeed::queued() {
-                    crate::heapfeed::send(self, this_submission);
-                }
+                let small_owned = self.take_small_sends(this_submission);
+                let heap_sends = if crate::heapfeed::queued() {
+                    crate::heapfeed::take_for_send(this_submission)
+                } else {
+                    None
+                };
                 crate::sparse::send(self);
-                self.card_sync_before();
+                let mut side = self.record_side_sends(object_uploads, pieces_copies, small_owned, heap_sends);
                 for l in lists {
                     l.layouts_submitted();
                 }
@@ -18027,9 +18405,11 @@ mod linux {
                 let behind = crate::copyback::behind(self, lists, this_submission, &mut moved);
                 let mut flight = InFlightSubmit {
                     submission: this_submission,
+                    side_cmd: side.cmd.take(),
                     behind_cmd: behind,
                     ..InFlightSubmit::default()
                 };
+                flight._held.append(&mut side.held);
                 for l in lists {
                     l.take_for_flight(&mut flight);
                 }
@@ -18049,13 +18429,8 @@ mod linux {
                 let has_dump = crate::capture::dump_frame_active()
                     || crate::capture::is_dumping_now()
                     || (crate::capture::dump_frame().is_some() && lists.iter().any(|l| l.has_dump_or_probe()));
-                let sm = sync_mode();
-                let sync_readback = match sm {
-                    "backs" => has_backs,
-                    "mapped" => has_mapped,
-                    "both" | "nolatesig" => has_backs || has_mapped,
-                    _ => false,
-                };
+                let sync_readback = (self.sync_config.sync_backs && has_backs)
+                    || (self.sync_config.sync_mapped && has_mapped);
                 let force_sync = sync_submit_on() || sync_each || has_dump || sync_readback;
                 PROF_EXEC_PREP_NS.fetch_add(prep_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 if force_sync {
@@ -18075,24 +18450,46 @@ mod linux {
                 if sync_each {
                     let mut ok = true;
                     let mut last_fence = 0u64;
-                    for (orig_idx, l) in lists.iter().enumerate() {
-                        match self.submit(QueueKind::Graphics, &[l.list]) {
+                    if let Some(scmd) = flight.side_cmd.take() {
+                        match self.submit(QueueKind::Graphics, &[scmd]) {
                             Ok(v) => {
-                                l.note_submitted(v);
+                                self.commit_side_send(&mut side, v);
                                 last_fence = last_fence.max(v);
                                 let wt = Instant::now();
-                                let waited_ok = self.wait_fence_lists(v, &[*l]);
+                                let waited_ok = self.wait_fence_lists(v, &[]);
                                 PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
                                 if !waited_ok {
-                                    tracing::error!(fence = v, orig_idx, "host: per-list wait_fence failed");
+                                    tracing::error!(fence = v, "host: side_cmd wait_fence failed");
                                     ok = false;
-                                    break;
                                 }
                             }
                             Err(e) => {
-                                tracing::error!(error = %e, orig_idx, "host: per-list submit failed");
+                                tracing::error!(error = %e, "host: side_cmd submit failed");
                                 ok = false;
-                                break;
+                            }
+                        }
+                        self.backend.destroy_cmd_list(scmd);
+                    }
+                    if ok {
+                        for (orig_idx, l) in lists.iter().enumerate() {
+                            match self.submit(QueueKind::Graphics, &[l.list]) {
+                                Ok(v) => {
+                                    l.note_submitted(v);
+                                    last_fence = last_fence.max(v);
+                                    let wt = Instant::now();
+                                    let waited_ok = self.wait_fence_lists(v, &[*l]);
+                                    PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                    if !waited_ok {
+                                        tracing::error!(fence = v, orig_idx, "host: per-list wait_fence failed");
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::error!(error = %e, orig_idx, "host: per-list submit failed");
+                                    ok = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -18158,12 +18555,19 @@ mod linux {
                     }
                     None
                 } else {
-                    let mut handles: Vec<CmdListHandle> = lists.iter().map(|l| l.list).collect();
+                    let mut handles = Vec::with_capacity(
+                        lists.len() + usize::from(flight.side_cmd.is_some()) + usize::from(behind.is_some()),
+                    );
+                    if let Some(s) = flight.side_cmd {
+                        handles.push(s);
+                    }
+                    handles.extend(lists.iter().map(|l| l.list));
                     if let Some(b) = behind {
                         handles.push(b);
                     }
                     match self.submit(QueueKind::Graphics, &handles) {
                         Ok(v) => {
+                            self.commit_side_send(&mut side, v);
                             for l in lists {
                                 l.note_submitted(v);
                             }
@@ -18211,8 +18615,13 @@ mod linux {
                                     if had_trailing {
                                         poke_late_helper();
                                     }
-                                } else if let Some(b) = flight.behind_cmd.take() {
-                                    self.backend.destroy_cmd_list(b);
+                                } else {
+                                    if let Some(s) = flight.side_cmd.take() {
+                                        self.backend.destroy_cmd_list(s);
+                                    }
+                                    if let Some(b) = flight.behind_cmd.take() {
+                                        self.backend.destroy_cmd_list(b);
+                                    }
                                 }
                                 None
                             } else {
@@ -18221,6 +18630,9 @@ mod linux {
                         }
                         Err(e) => {
                             tracing::error!(error = %e, "host: submit failed");
+                            if let Some(s) = flight.side_cmd.take() {
+                                self.backend.destroy_cmd_list(s);
+                            }
                             if let Some(b) = flight.behind_cmd.take() {
                                 self.backend.destroy_cmd_list(b);
                             }
@@ -18389,7 +18801,12 @@ mod linux {
                     };
                     let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
                     let real_idx = pool.slots.len();
-                    pool.slots.push(PresentSlot { cmd: new_cmd, fence_val: 0, held_planes: Vec::new() });
+                    pool.slots.push(PresentSlot {
+                        cmd: new_cmd,
+                        fence_val: 0,
+                        held_planes: Vec::new(),
+                        held_overlay: Vec::new(),
+                    });
                     (real_idx, new_cmd, 0, true)
                 }
             };
@@ -18403,6 +18820,7 @@ mod linux {
                     let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(slot) = pool.slots.get_mut(slot_idx) {
                         slot.held_planes.clear();
+                        slot.held_overlay.clear();
                     }
                 }
                 if self.backend.open_cmd_list(cmd).is_err() {
@@ -18468,7 +18886,7 @@ mod linux {
             let mut back_layout = BarrierLayout::RENDER_TARGET.0;
             let mut back_sync = BarrierSync::RENDER_TARGET.0;
             let mut back_access = BarrierAccess::RENDER_TARGET.0;
-            if crate::overlay::shown() {
+            let overlay_bufs = if crate::overlay::shown() {
                 let to_copy = TextureBarrier {
                     sync: [back_sync, BarrierSync::COPY.0],
                     access: [back_access, BarrierAccess::COPY_DEST.0],
@@ -18478,11 +18896,14 @@ mod linux {
                     discard: false,
                 };
                 self.backend.cmd_barrier(cmd, &[], &[to_copy], &[]);
-                let _ = crate::overlay::record(cmd, back, back_fmt, back_w, back_h);
+                let bufs = crate::overlay::record(cmd, back, back_fmt, back_w, back_h);
                 back_layout = BarrierLayout::COPY_DEST.0;
                 back_sync = BarrierSync::COPY.0;
                 back_access = BarrierAccess::COPY_DEST.0;
-            }
+                bufs
+            } else {
+                None
+            };
             let want_capture = crate::capture::wanted(frame) || crate::capture::listed(frame);
             let final_layout = if want_capture { BarrierLayout::COMMON.0 } else { BarrierLayout::DISPLAYED.0 };
             let to_final = TextureBarrier {
@@ -18503,6 +18924,7 @@ mod linux {
                         slot.fence_val = v;
                         slot.held_planes.clear();
                         slot.held_planes.extend_from_slice(held_planes);
+                        slot.held_overlay = overlay_bufs.unwrap_or_default();
                     }
                     Some(v)
                 }
@@ -18516,17 +18938,14 @@ mod linux {
             if let Some(v) = submitted_val {
                 PRESENT_RING_FENCES[cur_ring].store(v, Ordering::Release);
             }
-            let sm = sync_mode();
-            let drain_target = if capture_this_frame || sm.is_empty() || sm == "present0" {
+            let drain_target = if capture_this_frame || self.sync_config.frame_latency == 0 {
                 submitted_val
-            } else if sm == "present1" {
+            } else if self.sync_config.frame_latency == 1 {
                 let prev = PRESENT_RING_FENCES[(cur_ring + 2) % 3].load(Ordering::Acquire);
                 (prev > 0).then_some(prev)
-            } else if sm == "ring" {
+            } else {
                 let prev2 = PRESENT_RING_FENCES[next_ring].load(Ordering::Acquire);
                 (prev2 > 0).then_some(prev2)
-            } else {
-                None
             };
             if let Some(v) = drain_target {
                 let wt = Instant::now();
@@ -18632,8 +19051,15 @@ mod linux {
                     let idle_c = PROF_WAIT_IDLE_CNT.swap(0, Ordering::Relaxed);
                     let haz_c = PROF_HAZARD_CNT.swap(0, Ordering::Relaxed);
                     let lsig_c = PROF_LATE_SIGNALS.swap(0, Ordering::Relaxed);
+                    let (dw, dr, dfw, dfs) = self.backend.descriptor_frame_stats();
+                    static PREV_DESC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+                    let desc_writes = dw.saturating_sub(PREV_DESC_STATS[0].swap(dw, Ordering::Relaxed));
+                    let desc_replayed = dr.saturating_sub(PREV_DESC_STATS[1].swap(dr, Ordering::Relaxed));
+                    let desc_flip_waits = dfw.saturating_sub(PREV_DESC_STATS[2].swap(dfw, Ordering::Relaxed));
+                    let desc_flip_skips = dfs.saturating_sub(PREV_DESC_STATS[3].swap(dfs, Ordering::Relaxed));
+                    let (race_copies, race_bytes) = crate::shadow::Shadow::race_stats();
                     tracing::info!(
-                        "fps_telemetry: frame={frame} fps={fps:.1} frame_ms={frame_ms:.2} rss_mb={rss_mb:.0} in_flight={in_flight} exec_calls={exec_calls:.1} prep_ms={prep_ms:.2} submit_ms={submit_ms:.2} sync_ms={sync_ms:.2} hazard_ms={hazard_ms:.2} late_met_ms={late_met_ms:.2} reset_ms={reset_ms:.2} idle_ms={idle_ms:.2} present_wait_ms={present_wait_ms:.2} reap_ms={reap_ms:.2} sync_cnts=[b={b},m={m},c={c},o={o},idle={idle_c},haz={haz_c},lsig={lsig_c}]"
+                        "fps_telemetry: frame={frame} fps={fps:.1} frame_ms={frame_ms:.2} rss_mb={rss_mb:.0} in_flight={in_flight} exec_calls={exec_calls:.1} prep_ms={prep_ms:.2} submit_ms={submit_ms:.2} sync_ms={sync_ms:.2} hazard_ms={hazard_ms:.2} late_met_ms={late_met_ms:.2} reset_ms={reset_ms:.2} idle_ms={idle_ms:.2} present_wait_ms={present_wait_ms:.2} reap_ms={reap_ms:.2} sync_cnts=[b={b},m={m},c={c},o={o},idle={idle_c},haz={haz_c},lsig={lsig_c}] desc_writes={desc_writes} desc_replayed={desc_replayed} desc_flip_waits={desc_flip_waits} desc_flip_skips={desc_flip_skips} race_copies={race_copies} race_bytes={race_bytes}"
                     );
                     if vk_stats_on() {
                         let mb_per_frame = |bytes: u64| (bytes as f64) / (1024.0 * 1024.0) / n;
@@ -18798,6 +19224,23 @@ mod linux {
         }
     }
 
+    fn intern_pipeline_name(name: &str) -> Arc<str> {
+        static INTERN: OnceLock<std::sync::RwLock<FastSet<Arc<str>>>> = OnceLock::new();
+        let set = INTERN.get_or_init(|| std::sync::RwLock::new(FastSet::default()));
+        if let Some(existing) = set.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+            return Arc::clone(existing);
+        }
+        let mut guard = set.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(name) {
+            return Arc::clone(existing);
+        }
+        let arc: Arc<str> = Arc::from(name);
+        if guard.len() < 16_384 {
+            guard.insert(Arc::clone(&arc));
+        }
+        arc
+    }
+
     #[derive(Default)]
     struct LinuxDeferred {
         held: Vec<Box<dyn std::any::Any + Send>>,
@@ -18807,6 +19250,7 @@ mod linux {
         first_uses: FastSet<usize>,
         refreshed: FastSet<(usize, usize, usize)>,
         textures_held: FastMap<usize, Arc<crate::resource::HostTexture>>,
+        twins_held: FastMap<usize, Arc<crate::resource::Twin>>,
         wrote: FastMap<usize, Arc<crate::resource::HostTexture>>,
         use_class: FastMap<usize, bool>,
         readbacks: Vec<crate::copyback::readbacks::Writes>,
@@ -18817,7 +19261,8 @@ mod linux {
         work: Vec<Box<dyn Fn() + Send + 'static>>,
         steps: Vec<LinuxStep>,
         entries: Vec<(Arc<crate::resource::HostTexture>, [u32; 6], u32)>,
-        pipelines: Vec<String>,
+        pipelines: Vec<Arc<str>>,
+        pipeline_seen: FastSet<Arc<str>>,
         dump_targets: Vec<(ImageId, u32, u32, DxgiFormat, String)>,
         probe_targets: Vec<(ImageId, u32, u32, DxgiFormat, String)>,
         probe_buffers: Vec<(String, u64, u32, Option<(BufferId, u64)>, Vec<u8>)>,
@@ -18834,6 +19279,7 @@ mod linux {
             self.first_uses.reuse();
             self.refreshed.reuse();
             self.textures_held.reuse();
+            self.twins_held.reuse();
             self.wrote.reuse();
             self.use_class.reuse();
             self.readbacks.reuse();
@@ -18845,6 +19291,7 @@ mod linux {
             self.steps.reuse();
             self.entries.reuse();
             self.pipelines.clear();
+            self.pipeline_seen.clear();
             self.dump_targets.clear();
             self.probe_targets.clear();
             self.probe_buffers.clear();
@@ -18879,6 +19326,7 @@ mod linux {
         untouched: AtomicBool,
         ends_at_write: AtomicBool,
         pass_state: AtomicBool,
+        pipelines_full: AtomicBool,
         repeat: AtomicU8,
         deferred: Mutex<LinuxDeferred>,
         indirect_budget: OnceLock<Option<OwnedBuffer>>,
@@ -18898,6 +19346,7 @@ mod linux {
                 untouched: AtomicBool::new(true),
                 ends_at_write: AtomicBool::new(false),
                 pass_state: AtomicBool::new(false),
+                pipelines_full: AtomicBool::new(false),
                 repeat: AtomicU8::new(0),
                 deferred: Mutex::new(LinuxDeferred::default()),
                 indirect_budget: OnceLock::new(),
@@ -18937,14 +19386,33 @@ mod linux {
         }
 
         pub(crate) fn note_pipeline(&self, name: &str) {
+            if self.pipelines_full.load(Ordering::Relaxed) {
+                return;
+            }
             let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
-            if d.pipelines.len() < 256 && d.pipelines.last().map(String::as_str) != Some(name) {
-                d.pipelines.push(name.to_owned());
+            if d.pipelines.len() >= 256 {
+                self.pipelines_full.store(true, Ordering::Relaxed);
+                return;
+            }
+            if d.pipeline_seen.contains(name) {
+                return;
+            }
+            let interned = intern_pipeline_name(name);
+            d.pipeline_seen.insert(Arc::clone(&interned));
+            d.pipelines.push(interned);
+            if d.pipelines.len() >= 256 {
+                self.pipelines_full.store(true, Ordering::Relaxed);
             }
         }
 
         pub(crate) fn pipeline_names(&self) -> Vec<String> {
-            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).pipelines.clone()
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pipelines
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
         }
 
         pub(crate) fn note_dump_target(&self, image: ImageId, width: u32, height: u32, format: DxgiFormat, label: String) {
@@ -19012,11 +19480,13 @@ mod linux {
             self.untouched.store(true, Ordering::Relaxed);
             self.ends_at_write.store(false, Ordering::Relaxed);
             self.pass_state.store(false, Ordering::Relaxed);
+            self.pipelines_full.store(false, Ordering::Relaxed);
             self.repeat.store(0, Ordering::Relaxed);
             self.open();
         }
 
         pub(crate) fn release(&self) {
+            self.pipelines_full.store(false, Ordering::Relaxed);
             self.deferred.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
 
@@ -19110,7 +19580,9 @@ mod linux {
         }
 
         pub(crate) fn holds_twin(&self, twin: &Arc<crate::resource::Twin>) {
-            self.hold(Box::new(twin.clone()));
+            let key = Arc::as_ptr(twin) as usize;
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            d.twins_held.entry(key).or_insert_with(|| twin.clone());
         }
 
         pub(crate) fn hold_dyn_slot(&self, heap: usize, slot: u32) {
@@ -19354,6 +19826,7 @@ mod linux {
         }
 
         fn take_for_flight(&self, dst: &mut InFlightSubmit) {
+            let submission = dst.submission;
             let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
             dst._held.append(&mut d.held);
             let dyn_slots = std::mem::take(&mut d.dyn_slots);
@@ -19361,10 +19834,16 @@ mod linux {
                 dst._dyn_slots.push(dyn_slots);
             }
             if !d.copies_held.is_empty() {
+                for sh in d.copies_held.values() {
+                    sh.note_read_in(submission);
+                }
                 dst._copies_held.push(std::mem::take(&mut d.copies_held));
             }
             if !d.textures_held.is_empty() {
                 dst._textures_held.push(std::mem::take(&mut d.textures_held));
+            }
+            if !d.twins_held.is_empty() {
+                dst._twins_held.push(std::mem::take(&mut d.twins_held));
             }
             if !d.open_objects.is_empty() {
                 dst._open_objects.push(std::mem::take(&mut d.open_objects));
@@ -19387,6 +19866,7 @@ mod linux {
                 match step {
                     LinuxStep::GpuWrite(sh, a, l) => dst.gpu_writes.push((sh, a, l)),
                     LinuxStep::Refresh(sh, _, _, _) | LinuxStep::Exact(sh, _, _, _) => {
+                        sh.note_read_in(submission);
                         dst._step_shadows.push(sh);
                     }
                     LinuxStep::Copy(_, _, _) | LinuxStep::Fill(_, _, _) => {}
@@ -19449,7 +19929,7 @@ mod linux {
                 return false;
             }
             self.untouched.store(false, Ordering::Relaxed);
-            self.hold(Box::new(twin.clone()));
+            self.holds_twin(twin);
             let copy_state = if colour { ResourceState::COPY_DEST.0 } else { ResourceState::COPY_SOURCE.0 };
             let depth_barrier = TextureBarrier {
                 sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
@@ -19575,7 +20055,7 @@ mod linux {
             }
             let Some(backend) = crate::backend::backend() else { return };
             self.untouched.store(false, Ordering::Relaxed);
-            self.hold(Box::new(twin.clone()));
+            self.holds_twin(twin);
             let (first_mip, mip_count, first_slice, slice_count) = if sub == crate::barriers::WHOLE {
                 (0, mips.max(1), 0, slices.max(1))
             } else if sub[1] == 0 {
@@ -19645,6 +20125,125 @@ mod linux {
             if let Some(b) = crate::backend::backend() {
                 b.destroy_cmd_list(self.list);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod linux_overlap_tests {
+        use std::sync::Arc;
+
+        use super::{
+            HostList, SyncConfig, UploadRingState, intern_pipeline_name, resolve_sync_config, retire_present_lag,
+        };
+        use larp_gpu_abi::CmdListHandle;
+
+        #[test]
+        fn frame_latency_defaults_and_slot_clamping() {
+            assert_eq!(
+                resolve_sync_config(None, None, 2, false, false),
+                SyncConfig { frame_latency: 0, no_late_signal: false, sync_backs: false, sync_mapped: false }
+            );
+            assert_eq!(resolve_sync_config(None, None, 3, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(None, None, 1, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(None, None, 0, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(Some("1"), None, 2, false, false).frame_latency, 1);
+            assert_eq!(resolve_sync_config(Some("1"), None, 1, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(Some("2"), None, 3, false, false).frame_latency, 2);
+            assert_eq!(resolve_sync_config(Some("2"), None, 2, false, false).frame_latency, 1);
+            assert_eq!(resolve_sync_config(Some("2"), None, 1, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(Some("9"), None, 4, false, false).frame_latency, 2);
+            assert_eq!(resolve_sync_config(Some("0"), None, 3, false, false).frame_latency, 0);
+        }
+
+        #[test]
+        fn frame_latency_forced_zero_under_capture_or_sync_submit() {
+            assert_eq!(resolve_sync_config(Some("2"), None, 3, true, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(Some("1"), None, 3, false, true).frame_latency, 0);
+            assert_eq!(resolve_sync_config(None, Some("ring"), 3, true, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(None, Some("present1"), 3, false, true).frame_latency, 0);
+        }
+
+        #[test]
+        fn frame_latency_precedence_legacy_aliases_and_orthogonal_flags() {
+            assert_eq!(resolve_sync_config(None, Some("present0"), 3, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(None, Some("present1"), 3, false, false).frame_latency, 1);
+            assert_eq!(resolve_sync_config(None, Some("ring"), 3, false, false).frame_latency, 2);
+            assert_eq!(resolve_sync_config(Some(""), Some("present0"), 3, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(Some("0"), Some("ring"), 3, false, false).frame_latency, 0);
+            assert_eq!(resolve_sync_config(Some("2"), Some("present0"), 3, false, false).frame_latency, 2);
+
+            let with_nolatesig = resolve_sync_config(Some("1"), Some("nolatesig"), 3, false, false);
+            assert_eq!(
+                with_nolatesig,
+                SyncConfig { frame_latency: 1, no_late_signal: true, sync_backs: true, sync_mapped: true }
+            );
+            let with_backs = resolve_sync_config(Some("2"), Some("backs"), 3, false, false);
+            assert_eq!(
+                with_backs,
+                SyncConfig { frame_latency: 2, no_late_signal: false, sync_backs: true, sync_mapped: false }
+            );
+            let with_mapped = resolve_sync_config(None, Some("mapped"), 2, false, false);
+            assert_eq!(
+                with_mapped,
+                SyncConfig { frame_latency: 0, no_late_signal: false, sync_backs: false, sync_mapped: true }
+            );
+            let combined = resolve_sync_config(Some("2"), Some("present0,nolatesig"), 3, false, false);
+            assert_eq!(
+                combined,
+                SyncConfig { frame_latency: 2, no_late_signal: true, sync_backs: true, sync_mapped: true }
+            );
+        }
+
+        #[test]
+        fn retire_present_lag_never_drops_below_slots_or_two() {
+            assert_eq!(retire_present_lag(0), 2);
+            assert_eq!(retire_present_lag(1), 2);
+            assert_eq!(retire_present_lag(2), 2);
+            assert_eq!(retire_present_lag(3), 3);
+            assert_eq!(retire_present_lag(4), 4);
+        }
+
+        #[test]
+        fn upload_ring_reuses_completed_slices_and_handles_wrap_and_oversize() {
+            let mut ring = UploadRingState::new(1024);
+            assert!(ring.reserve(0, 2048).is_none());
+
+            let r1 = ring.reserve(0, 300).expect("first slice fits");
+            assert_eq!(r1.offset, 0);
+            assert_eq!(r1.consumed, 512);
+            assert_eq!(ring.used, 0);
+
+            ring.commit(r1, 10);
+            assert_eq!(ring.used, 512);
+
+            let r2 = ring.reserve(0, 400).expect("second slice fits");
+            assert_eq!(r2.offset, 512);
+            ring.commit(r2, 11);
+            assert_eq!(ring.used, 1024);
+            assert!(ring.reserve(10, 600).is_none());
+
+            let r3 = ring.reserve(10, 400).expect("reclaimed first slice wraps to 0");
+            assert_eq!(r3.offset, 0);
+            ring.commit(r3, 12);
+
+            let r4 = ring.reserve(12, 1024).expect("idle ring resets to 0");
+            assert_eq!(r4.offset, 0);
+            assert_eq!(ring.head, 0);
+            assert_eq!(ring.used, 0);
+        }
+
+        #[test]
+        fn note_pipeline_interns_and_deduplicates_without_duplicating_entries() {
+            let a = intern_pipeline_name("ps_test_dedup_a");
+            let a2 = intern_pipeline_name("ps_test_dedup_a");
+            assert!(Arc::ptr_eq(&a, &a2));
+
+            let list = HostList::new(CmdListHandle::from_parts(1, 1));
+            list.note_pipeline("ps_test_dedup_a");
+            list.note_pipeline("ps_test_dedup_b");
+            list.note_pipeline("ps_test_dedup_a");
+            list.note_pipeline("ps_test_dedup_b");
+            assert_eq!(list.pipeline_names(), vec!["ps_test_dedup_a", "ps_test_dedup_b"]);
         }
     }
 } // mod linux

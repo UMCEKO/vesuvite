@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -16,7 +17,108 @@ use larp_gpu_abi::{
 
 use super::descriptors::DescriptorManager;
 use super::device::VkDevice;
+use super::handles::HandleTable;
 use super::resource::{dxgi_to_vk_format, is_depth_dxgi, vk_format_aspect};
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"));
+            self.add(w);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes"));
+            self.add(u64::from(w));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let w = u16::from_ne_bytes(bytes[..2].try_into().expect("2 bytes"));
+            self.add(u64::from(w));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add(i as u32 as u64);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+// Reserve PipelineId::index() == 0 as the profiler's "no pipeline bound" sentinel.
+#[inline]
+fn make_pipeline_id(slot: u32, generation: u32) -> PipelineId {
+    let index = slot.checked_add(1).expect("pipeline handle overflow");
+    PipelineId::from_parts(index, generation)
+}
+
+#[inline]
+fn pipeline_id_parts(id: PipelineId) -> (u32, u32) {
+    match id.index().checked_sub(1) {
+        Some(slot) => (slot, id.generation()),
+        None => (u32::MAX, 0),
+    }
+}
+
+#[inline]
+fn cmd_sig_parts(sig: CmdSigHandle) -> (u32, u32) {
+    (sig.index(), sig.generation())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicStencilOp {
@@ -135,9 +237,6 @@ pub struct CmdSigInfo {
 
 struct PipelineEntry {
     pipeline: AtomicU64,
-    owned: Option<Arc<GplLib>>,
-    retired: Mutex<Vec<vk::Pipeline>>,
-    _gpl_libs: Vec<Arc<GplLib>>,
     layout: vk::PipelineLayout,
     bind_point: vk::PipelineBindPoint,
     set1: Option<vk::DescriptorSet>,
@@ -145,6 +244,9 @@ struct PipelineEntry {
     is_mesh: bool,
     strip_cut: IndexStripCut,
     dyn_state: Option<DynamicGraphicsState>,
+    owned: Option<Arc<GplLib>>,
+    retired: Mutex<Vec<vk::Pipeline>>,
+    _gpl_libs: Vec<Arc<GplLib>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -277,15 +379,15 @@ enum InFlightState<V> {
 type InFlightEntry<V> = Arc<(Mutex<InFlightState<V>>, Condvar)>;
 
 struct SingleFlightCache<K, V> {
-    ready: RwLock<HashMap<K, V>>,
-    inflight: Mutex<HashMap<K, InFlightEntry<V>>>,
+    ready: RwLock<FxHashMap<K, V>>,
+    inflight: Mutex<FxHashMap<K, InFlightEntry<V>>>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> SingleFlightCache<K, V> {
     fn new() -> Self {
         Self {
-            ready: RwLock::new(HashMap::new()),
-            inflight: Mutex::new(HashMap::new()),
+            ready: RwLock::new(FxHashMap::default()),
+            inflight: Mutex::new(FxHashMap::default()),
         }
     }
 
@@ -394,11 +496,9 @@ pub struct PipelineManager {
     cache_dirty: AtomicBool,
     flush_lock: Mutex<()>,
     flush_seq: AtomicU64,
-    pipelines: Arc<RwLock<HashMap<PipelineId, Arc<PipelineEntry>>>>,
-    debug_names: RwLock<HashMap<u32, String>>,
-    next_pipeline_id: AtomicU32,
-    cmd_sigs: RwLock<HashMap<CmdSigHandle, CmdSigInfo>>,
-    next_cmd_sig_id: AtomicU32,
+    pipelines: HandleTable<PipelineEntry>,
+    debug_names: RwLock<FxHashMap<u32, String>>,
+    cmd_sigs: HandleTable<CmdSigInfo>,
     compute_libs: SingleFlightCache<ComputePipelineKey, Arc<GplLib>>,
     vi_libs: SingleFlightCache<VertexInputKey, Arc<GplLib>>,
     pre_rast_libs: SingleFlightCache<PreRastKey, Arc<GplLib>>,
@@ -429,8 +529,6 @@ impl PipelineManager {
             None
         };
         let cache = Arc::new(RwLock::new(vk_cache));
-        let pipelines: Arc<RwLock<HashMap<PipelineId, Arc<PipelineEntry>>>> =
-            Arc::new(RwLock::new(HashMap::new()));
 
         Ok(Self {
             device,
@@ -441,11 +539,9 @@ impl PipelineManager {
             cache_dirty: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             flush_seq: AtomicU64::new(1),
-            pipelines,
-            debug_names: RwLock::new(HashMap::new()),
-            next_pipeline_id: AtomicU32::new(1),
-            cmd_sigs: RwLock::new(HashMap::new()),
-            next_cmd_sig_id: AtomicU32::new(1),
+            pipelines: HandleTable::new(),
+            debug_names: RwLock::new(FxHashMap::default()),
+            cmd_sigs: HandleTable::new(),
             compute_libs: SingleFlightCache::new(),
             vi_libs: SingleFlightCache::new(),
             pre_rast_libs: SingleFlightCache::new(),
@@ -478,17 +574,12 @@ impl PipelineManager {
             (self.create_monolithic_graphics_pipeline(desc, layout, is_mesh)?, Vec::new())
         };
 
-        let idx = self.next_pipeline_id.fetch_add(1, Ordering::Relaxed);
-        let id = PipelineId::from_parts(idx, 1);
         let dyn_state = Some(DynamicGraphicsState::from_desc(
             desc,
             self.device.caps.depth_bounds,
         ));
-        let entry = Arc::new(PipelineEntry {
+        let entry = PipelineEntry {
             pipeline: AtomicU64::new(vk_pipeline.as_raw()),
-            owned: None,
-            retired: Mutex::new(Vec::new()),
-            _gpl_libs: gpl_libs,
             layout,
             bind_point: vk::PipelineBindPoint::GRAPHICS,
             set1,
@@ -496,9 +587,11 @@ impl PipelineManager {
             is_mesh,
             strip_cut: desc.strip_cut,
             dyn_state,
-        });
-        self.pipelines.write().unwrap().insert(id, entry);
-        Ok(id)
+            owned: None,
+            retired: Mutex::new(Vec::new()),
+            _gpl_libs: gpl_libs,
+        };
+        Ok(self.pipelines.insert(make_pipeline_id, entry))
     }
 
     pub fn warm_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<()> {
@@ -573,13 +666,8 @@ impl PipelineManager {
             }))
         })?;
 
-        let idx = self.next_pipeline_id.fetch_add(1, Ordering::Relaxed);
-        let id = PipelineId::from_parts(idx, 1);
-        let entry = Arc::new(PipelineEntry {
+        let entry = PipelineEntry {
             pipeline: AtomicU64::new(shared.pipeline.as_raw()),
-            owned: Some(shared),
-            retired: Mutex::new(Vec::new()),
-            _gpl_libs: Vec::new(),
             layout,
             bind_point: vk::PipelineBindPoint::COMPUTE,
             set1,
@@ -587,39 +675,50 @@ impl PipelineManager {
             is_mesh: false,
             strip_cut: IndexStripCut::Disabled,
             dyn_state: None,
-        });
-        self.pipelines.write().unwrap().insert(id, entry);
-        Ok(id)
+            owned: Some(shared),
+            retired: Mutex::new(Vec::new()),
+            _gpl_libs: Vec::new(),
+        };
+        Ok(self.pipelines.insert(make_pipeline_id, entry))
     }
 
-    pub fn destroy_pipeline(&self, id: PipelineId) {
-        let Some(entry) = self.pipelines.write().unwrap().remove(&id) else {
-            return;
-        };
+    fn destroy_pipeline_entry(&self, entry: PipelineEntry) {
         let current = vk::Pipeline::from_raw(entry.pipeline.load(Ordering::Acquire));
         unsafe {
             if entry.owned.is_none() && current != vk::Pipeline::null() {
                 self.device.raw.destroy_pipeline(current, None);
             }
-            for old in entry.retired.lock().unwrap().drain(..) {
+            for old in entry
+                .retired
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+            {
                 self.device.raw.destroy_pipeline(old, None);
             }
         }
     }
 
+    pub fn destroy_pipeline(&self, id: PipelineId) {
+        let Some(entry) = self.pipelines.remove(id, pipeline_id_parts) else {
+            return;
+        };
+        self.destroy_pipeline_entry(entry);
+    }
+
     pub fn get_pipeline(&self, id: PipelineId) -> Option<PipelineBindingInfo> {
-        let map = self.pipelines.read().unwrap();
-        let entry = map.get(&id)?;
-        let raw = entry.pipeline.load(Ordering::Acquire);
-        Some(PipelineBindingInfo {
-            pipeline: vk::Pipeline::from_raw(raw),
-            layout: entry.layout,
-            bind_point: entry.bind_point,
-            set1: entry.set1,
-            set2: entry.set2,
-            is_mesh: entry.is_mesh,
-            strip_cut: entry.strip_cut,
-            dyn_state: entry.dyn_state,
+        self.pipelines.with(id, pipeline_id_parts, |entry| {
+            let raw = entry.pipeline.load(Ordering::Acquire);
+            PipelineBindingInfo {
+                pipeline: vk::Pipeline::from_raw(raw),
+                layout: entry.layout,
+                bind_point: entry.bind_point,
+                set1: entry.set1,
+                set2: entry.set2,
+                is_mesh: entry.is_mesh,
+                strip_cut: entry.strip_cut,
+                dyn_state: entry.dyn_state,
+            }
         })
     }
 
@@ -628,7 +727,7 @@ impl PipelineManager {
     }
 
     pub fn pipeline_count(&self) -> usize {
-        self.pipelines.read().unwrap().len()
+        self.pipelines.len()
     }
 
     pub fn set_pipeline_debug_name(&self, id: PipelineId, name: &str) {
@@ -798,21 +897,18 @@ impl PipelineManager {
         kind: IndirectKind,
         byte_stride: u32,
     ) -> BackendResult<CmdSigHandle> {
-        let idx = self.next_cmd_sig_id.fetch_add(1, Ordering::Relaxed);
-        let handle = CmdSigHandle::from_parts(idx, 1);
-        self.cmd_sigs
-            .write()
-            .unwrap()
-            .insert(handle, CmdSigInfo { kind, byte_stride });
-        Ok(handle)
+        Ok(self.cmd_sigs.insert(
+            CmdSigHandle::from_parts,
+            CmdSigInfo { kind, byte_stride },
+        ))
     }
 
     pub fn destroy_command_signature(&self, sig: CmdSigHandle) {
-        self.cmd_sigs.write().unwrap().remove(&sig);
+        let _ = self.cmd_sigs.remove(sig, cmd_sig_parts);
     }
 
     pub fn get_command_signature(&self, sig: CmdSigHandle) -> Option<CmdSigInfo> {
-        self.cmd_sigs.read().unwrap().get(&sig).copied()
+        self.cmd_sigs.get(sig, cmd_sig_parts)
     }
 
     fn create_gpl_graphics_pipeline(
@@ -1414,20 +1510,9 @@ impl PipelineManager {
 impl Drop for PipelineManager {
     fn drop(&mut self) {
         self.pipeline_cache_flush();
-        let mut map = self.pipelines.write().unwrap();
-        unsafe {
-            for entry in map.values() {
-                let cur = vk::Pipeline::from_raw(entry.pipeline.load(Ordering::Acquire));
-                if entry.owned.is_none() && cur != vk::Pipeline::null() {
-                    self.device.raw.destroy_pipeline(cur, None);
-                }
-                for old in entry.retired.lock().unwrap().drain(..) {
-                    self.device.raw.destroy_pipeline(old, None);
-                }
-            }
+        for entry in self.pipelines.drain_all() {
+            self.destroy_pipeline_entry(entry);
         }
-        map.clear();
-        drop(map);
         self.compute_libs.clear();
         self.vi_libs.clear();
         self.pre_rast_libs.clear();
@@ -1569,9 +1654,9 @@ fn build_vertex_input(
     Vec<vk::VertexInputAttributeDescription>,
     Vec<vk::VertexInputBindingDivisorDescriptionKHR>,
 ) {
-    let mut bindings_map: HashMap<u32, vk::VertexInputBindingDescription> = HashMap::new();
-    let mut divisors_map: HashMap<u32, u32> = HashMap::new();
-    let mut running_offsets: HashMap<u32, u32> = HashMap::new();
+    let mut bindings_map: FxHashMap<u32, vk::VertexInputBindingDescription> = FxHashMap::default();
+    let mut divisors_map: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut running_offsets: FxHashMap<u32, u32> = FxHashMap::default();
     let mut attrs = Vec::with_capacity(elements.len());
 
     for (idx, elem) in elements.iter().enumerate() {
@@ -1996,7 +2081,10 @@ fn vk_err(op: &str, err: vk::Result) -> BackendError {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_skip_cache_shrink, vk_cache_header_valid};
+    use super::{
+        FxHashMap, PipelineId, make_pipeline_id, pipeline_id_parts, should_skip_cache_shrink,
+        vk_cache_header_valid,
+    };
 
     fn make_cache_header(
         header_size: u32,
@@ -2042,5 +2130,34 @@ mod tests {
         assert!(!should_skip_cache_shrink(0, 1_500_000_000, 98_000_000));
         assert!(!should_skip_cache_shrink(1_500_000_000, 0, 98_000_000));
         assert!(!should_skip_cache_shrink(0, 0, 98_000_000));
+    }
+
+    #[test]
+    fn pipeline_id_slot_mapping_preserves_nonzero_index() {
+        let id = make_pipeline_id(0, 1);
+        assert_eq!(id.index(), 1);
+        assert_eq!(pipeline_id_parts(id), (0, 1));
+        let recycled = make_pipeline_id(42, 7);
+        assert_eq!(recycled.index(), 43);
+        assert_eq!(pipeline_id_parts(recycled), (42, 7));
+        let sentinel = PipelineId::from_parts(0, 1);
+        assert_eq!(pipeline_id_parts(sentinel), (u32::MAX, 0));
+    }
+
+    #[test]
+    fn fx_hashmap_roundtrip() {
+        let mut map: FxHashMap<PipelineId, u32> = FxHashMap::default();
+        for slot in 0..64u32 {
+            let id = make_pipeline_id(slot, 1);
+            map.insert(id, slot * 10);
+        }
+        assert_eq!(map.len(), 64);
+        for slot in 0..64u32 {
+            let id = make_pipeline_id(slot, 1);
+            assert_eq!(map.get(&id), Some(&(slot * 10)));
+        }
+        let removed = make_pipeline_id(7, 1);
+        assert_eq!(map.remove(&removed), Some(70));
+        assert_eq!(map.get(&removed), None);
     }
 }

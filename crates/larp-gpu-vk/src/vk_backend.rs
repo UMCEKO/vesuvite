@@ -387,7 +387,16 @@ impl HostBackend for VulkanBackend {
     }
 
     fn advance_descriptor_frame(&self) {
+        self.descriptors.advance_frame(&self.device);
         self.prof.on_frame_presented(&self.device, &self.pipelines);
+    }
+
+    fn descriptor_frame_count(&self) -> u32 {
+        self.descriptors.frame_set_count()
+    }
+
+    fn descriptor_frame_stats(&self) -> (u64, u64, u64, u64) {
+        self.descriptors.stats()
     }
 
     fn create_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<PipelineId> {
@@ -478,6 +487,33 @@ impl HostBackend for VulkanBackend {
         waits: &[(FenceHandle, u64)],
         signals: &[(FenceHandle, u64)],
     ) -> BackendResult<()> {
+        if queue == QueueKind::Graphics
+            && !lists.is_empty()
+            && self.swapchain.has_active_acquire()
+            && let Some(acq) = self.swapchain.take_graphics_submit_sync()
+        {
+            let mut wait_buf = Vec::new();
+            let waits_slice: &[(FenceHandle, u64)] = if let Some(w) = acq.timeline_wait {
+                wait_buf.reserve(waits.len() + 1);
+                wait_buf.extend_from_slice(waits);
+                wait_buf.push(w);
+                wait_buf.as_slice()
+            } else {
+                waits
+            };
+            let res = self.cmd.queue_submit_synced(
+                queue,
+                lists,
+                waits_slice,
+                signals,
+                &acq.bin_waits,
+                acq.timeline_signal,
+            );
+            if res.is_err() {
+                self.swapchain.restore_graphics_submit_sync(acq);
+            }
+            return res;
+        }
         self.cmd.queue_submit(queue, lists, waits, signals)
     }
 

@@ -272,6 +272,12 @@ pub trait HostBackend: Send + Sync + 'static {
         count: u32,
     );
     fn advance_descriptor_frame(&self) {}
+    fn descriptor_frame_count(&self) -> u32 {
+        1
+    }
+    fn descriptor_frame_stats(&self) -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
 
     fn create_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<PipelineId>;
     fn warm_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<()> {
