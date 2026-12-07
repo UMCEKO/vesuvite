@@ -1,0 +1,225 @@
+#[allow(unused_imports)]
+use super::*;
+
+impl Host {
+    pub(super) fn wait_fence_lists(&self, value: u64, lists: &[&HostList]) -> bool {
+        let mut ok = true;
+        if self.completed_fence_value() < value {
+            let mut warned = false;
+            loop {
+                match self.backend.fence_wait_cpu(self.fence, value, 10_000_000_000) {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        if !warned {
+                            warned = true;
+                            tracing::error!(fence = value, completed = self.completed_fence_value(), lists = lists.len(), "host: wait_fence stalled >10s");
+                            self.backend.dump_gpu_hang_diagnostics();
+                            for (i, l) in lists.iter().enumerate() {
+                                let pipes = l.pipeline_names();
+                                tracing::error!(list_index = i, count = pipes.len(), ?pipes, "host: stalled list pipelines");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(fence = value, error = %e, "host: fence_wait_cpu error");
+                        self.backend.dump_gpu_hang_diagnostics();
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        self.sweep_retired();
+        ok
+    }
+
+    pub(super) fn submit_graphics_raw(
+        &self,
+        queue: QueueKind,
+        lists: &[CmdListHandle],
+        wait_copy: bool,
+        track_gfx_work: bool,
+    ) -> BackendResult<u64> {
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = self.fence_value.load(Ordering::Acquire);
+        let next = cur + 1;
+        let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (prev_q, was_sparse) = *last_q;
+        let need_fence_wait = cur > 0 && (was_sparse || prev_q.is_some_and(|prev| prev != queue));
+        let pending_copy = self.copy_fence_value.load(Ordering::Acquire);
+        let waited_copy = self.gfx_waited_copy.load(Ordering::Acquire);
+        let need_copy_wait = wait_copy && queue == QueueKind::Graphics && pending_copy > waited_copy;
+        let mut wait_buf = [(self.fence, 0u64); 2];
+        let mut wait_len = 0usize;
+        if need_fence_wait {
+            wait_buf[wait_len] = (self.fence, cur);
+            wait_len += 1;
+        }
+        if need_copy_wait {
+            wait_buf[wait_len] = (self.copy_fence, pending_copy);
+            wait_len += 1;
+        }
+        let st = Instant::now();
+        let submit_res = self.backend.queue_submit(queue, lists, &wait_buf[..wait_len], &[(self.fence, next)]);
+        PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        submit_res?;
+        self.fence_value.store(next, Ordering::Release);
+        if queue == QueueKind::Graphics {
+            if track_gfx_work {
+                self.gfx_submitted_value.store(next, Ordering::Release);
+            }
+            if need_copy_wait {
+                self.gfx_waited_copy.store(pending_copy, Ordering::Release);
+            }
+        }
+        *last_q = (Some(queue), false);
+        Ok(next)
+    }
+
+    pub(crate) fn submit(&self, queue: QueueKind, lists: &[CmdListHandle]) -> BackendResult<u64> {
+        self.submit_graphics_raw(queue, lists, true, true)
+    }
+
+    pub(super) fn wait_copy_fence(&self, value: u64) {
+        if value == 0 || self.backend.fence_completed_value(self.copy_fence) >= value {
+            return;
+        }
+        if let Err(e) = self.backend.fence_wait_cpu(self.copy_fence, value, 5_000_000_000) {
+            tracing::error!(copy_fence = value, error = %e, "host: copy fence_wait_cpu error");
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_unwaited_copy(&self) -> bool {
+        self.copy_fence_value.load(Ordering::Acquire) > self.gfx_waited_copy.load(Ordering::Acquire)
+    }
+
+    pub(super) fn submit_copy(
+        &self,
+        cmd: CmdListHandle,
+        phase_count: usize,
+        had_leading_waw: bool,
+    ) -> BackendResult<Option<u64>> {
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let sparse_sent = self.sparse_fence_value.load(Ordering::Acquire);
+        let sparse_waited = self.sparse_waited_by_copy.load(Ordering::Acquire);
+        let prior_gfx_value = self.gfx_submitted_value.load(Ordering::Acquire);
+        let pending_copy = self.copy_fence_value.load(Ordering::Acquire);
+        let waited_copy = self.gfx_waited_copy.load(Ordering::Acquire);
+        let has_unwaited_copy = pending_copy > waited_copy;
+        let plan = plan_copy_sync(CopySyncInput {
+            phase_count,
+            sparse_sent,
+            sparse_waited,
+            prior_gfx_value,
+            has_unwaited_copy,
+        });
+        if !plan.submit_copy {
+            return Ok(None);
+        }
+        let next_copy = pending_copy + 1;
+        let mut wait_buf = [(self.fence, 0u64); 2];
+        let mut wait_len = 0usize;
+        if let Some(gfx_wait) = plan.combined_gfx_wait() {
+            wait_buf[wait_len] = (self.fence, gfx_wait);
+            wait_len += 1;
+        }
+        if plan.leading_waw_barrier && !had_leading_waw {
+            wait_buf[wait_len] = (self.copy_fence, pending_copy);
+            wait_len += 1;
+        }
+        let st = Instant::now();
+        let submit_res = self.backend.queue_submit(
+            QueueKind::Copy,
+            &[cmd],
+            &wait_buf[..wait_len],
+            &[(self.copy_fence, next_copy)],
+        );
+        PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        submit_res?;
+        if plan.gfx_wait_copy {
+            self.copy_fence_value.store(next_copy, Ordering::Release);
+        }
+        if let Some(sv) = plan.wait_sparse {
+            self.sparse_waited_by_copy.fetch_max(sv, Ordering::Release);
+            let tiles = self.tiles_sent.load(Ordering::Acquire);
+            if tiles > self.tiles_waited.load(Ordering::Acquire) && sv >= tiles {
+                self.tiles_waited.store(tiles, Ordering::Release);
+                crate::pieces::copies_waited();
+            }
+        }
+        Ok(Some(next_copy))
+    }
+
+    pub(crate) fn bind_sparse(&self, queue: QueueKind, ops: &[larp_gpu_abi::SparseBindOp]) -> BackendResult<u64> {
+        let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = self.fence_value.load(Ordering::Acquire);
+        let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_copy = self.copy_fence_value.load(Ordering::Acquire);
+        let waited_copy = self.gfx_waited_copy.load(Ordering::Acquire);
+        if sparse_needs_copy_bridge(pending_copy, waited_copy) {
+            let bridge_v = cur + 1;
+            let mut wait_buf = [(self.fence, 0u64); 2];
+            let mut wait_len = 0usize;
+            if cur > 0 {
+                wait_buf[wait_len] = (self.fence, cur);
+                wait_len += 1;
+            }
+            wait_buf[wait_len] = (self.copy_fence, pending_copy);
+            wait_len += 1;
+            self.backend.queue_submit(
+                QueueKind::Graphics,
+                &[],
+                &wait_buf[..wait_len],
+                &[(self.fence, bridge_v)],
+            )?;
+            self.fence_value.store(bridge_v, Ordering::Release);
+            self.gfx_submitted_value.store(bridge_v, Ordering::Release);
+            self.gfx_waited_copy.store(pending_copy, Ordering::Release);
+            *last_q = (Some(QueueKind::Graphics), false);
+            cur = bridge_v;
+        }
+        let next = cur + 1;
+        let wait = (cur > 0).then_some((self.fence, cur));
+        self.backend.queue_bind_sparse(queue, ops, wait, Some((self.fence, next)))?;
+        self.fence_value.store(next, Ordering::Release);
+        self.sparse_fence_value.store(next, Ordering::Release);
+        *last_q = (Some(queue), true);
+        Ok(next)
+    }
+
+    pub(crate) fn geometry_tiles_sent(&self) {
+        let v = self.sparse_fence_value.load(Ordering::Acquire);
+        self.tiles_sent.fetch_max(v, Ordering::Release);
+    }
+
+    pub(super) fn submit_cmd_async(&self, cmd: CmdListHandle) -> bool {
+        if let Err(e) = self.backend.close_cmd_list(cmd) {
+            tracing::warn!(error = %e, "host: async upload close failed");
+            self.backend.destroy_cmd_list(cmd);
+            return false;
+        }
+        match self.submit_graphics_raw(QueueKind::Graphics, &[cmd], false, false) {
+            Ok(v) => {
+                self.retired_cmd_lists
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((v, cmd));
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "host: async upload submit failed");
+                self.backend.destroy_cmd_list(cmd);
+                false
+            }
+        }
+    }
+
+    pub(super) fn submit_and_wait_cmd(&self, cmd: CmdListHandle) {
+        let _ = self.backend.close_cmd_list(cmd);
+        if let Ok(v) = self.submit(QueueKind::Graphics, &[cmd]) {
+            self.wait_fence_raw(v);
+        }
+        self.backend.destroy_cmd_list(cmd);
+    }
+}

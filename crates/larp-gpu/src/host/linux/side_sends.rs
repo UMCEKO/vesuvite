@@ -1,0 +1,266 @@
+#[allow(unused_imports)]
+use super::*;
+
+impl Host {
+    pub(super) fn record_side_sends(
+        &self,
+        object_uploads: Vec<crate::texevents::ObjectUpload>,
+        small_readback: Vec<crate::shadow::OwnedSend>,
+    ) -> SideSendBatch {
+        use larp_gpu_abi::{
+            BarrierAccess, BarrierLayout, BarrierSync, GlobalBarrier, TextureBarrier, TextureCopyLocation,
+        };
+        let mut batch = SideSendBatch::default();
+
+        let card_dirty_batch = if crate::shadow::has_card_dirty() {
+            let seq = self.card_send_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let dirty = crate::shadow::card_dirty(seq);
+            if dirty.is_empty() {
+                self.card_send_submitted.fetch_max(seq, Ordering::Release);
+                None
+            } else {
+                Some((seq, dirty))
+            }
+        } else {
+            None
+        };
+
+        enum CardUploadTarget {
+            Ring(BufferId, *mut u8, RingReserve),
+            Temp(OwnedBuffer, *mut u8),
+        }
+
+        let mut card_mapped_plan: Option<(
+            u64,
+            Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
+            Vec<(usize, *mut u8)>,
+            CardUploadTarget,
+        )> = None;
+
+        if let Some((seq, dirty)) = card_dirty_batch {
+            let mut total = 0u64;
+            let mut entries = Vec::with_capacity(dirty.len());
+            let mut all_mapped = true;
+            for (shadow, ranges) in &dirty {
+                let Some((&staging, _, _)) = shadow.card_sides() else {
+                    continue;
+                };
+                let mut shadow_bytes = 0u64;
+                for &(a, b) in ranges {
+                    if b > a {
+                        shadow_bytes = shadow_bytes.saturating_add((b - a) as u64);
+                    }
+                }
+                if shadow_bytes > 0 {
+                    total = total.saturating_add(shadow_bytes);
+                    let src_ptr = self.backend.buffer_mapped_ptr(staging);
+                    if src_ptr.is_none() {
+                        all_mapped = false;
+                    }
+                    entries.push((shadow, staging, src_ptr, ranges.as_slice()));
+                }
+            }
+            if total == 0 {
+                self.card_send_submitted.fetch_max(seq, Ordering::Release);
+            } else if all_mapped {
+                let target = self.reserve_card_ring(total).map(|(id, ptr, res)| CardUploadTarget::Ring(id, ptr, res)).or_else(|| {
+                    let (up_id, up_ptr) = self.upload_buffer(MemoryPool::Upload, total)?;
+                    Some(CardUploadTarget::Temp(OwnedBuffer::new(up_id), up_ptr))
+                });
+                if let Some(target) = target {
+                    let mut ptrs = Vec::with_capacity(dirty.len());
+                    for (idx, (shadow, ranges)) in dirty.iter().enumerate() {
+                        let Some((&staging, _, _)) = shadow.card_sides() else {
+                            continue;
+                        };
+                        if ranges.iter().any(|&(a, b)| b > a)
+                            && let Some(src_ptr) = self.backend.buffer_mapped_ptr(staging)
+                        {
+                            ptrs.push((idx, src_ptr));
+                        }
+                    }
+                    card_mapped_plan = Some((seq, dirty, ptrs, target));
+                } else {
+                    self.card_sync_unmapped(seq, &entries);
+                }
+            } else {
+                self.card_sync_unmapped(seq, &entries);
+            }
+        }
+
+        let readback_copies: Vec<CopyUp> = small_readback
+            .iter()
+            .map(|send| CopyUp {
+                class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                to: send.copy.buffer,
+                from: send.upload.clone(),
+                offset: send.offset,
+                at: 0,
+                len: send.len,
+            })
+            .collect();
+
+        let has_objects = !object_uploads.is_empty();
+        let has_buf_copies = !readback_copies.is_empty() || card_mapped_plan.is_some();
+        if !has_objects && !has_buf_copies {
+            return batch;
+        }
+
+        let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+            tracing::warn!("host: record_side_sends failed to create command list");
+            return batch;
+        };
+
+        if has_objects {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut to_copy = Vec::new();
+            let mut to_srv = Vec::new();
+            for u in &object_uploads {
+                if !seen.insert(Arc::as_ptr(&u.host) as usize) {
+                    continue;
+                }
+                batch.object_hosts.push(u.host.clone());
+                for (sub, layout) in u.host.layouts() {
+                    let (sync, access, discard) = if layout == crate::barriers::LAYOUT_UNDEFINED {
+                        (BarrierSync::NONE.0, BarrierAccess::NO_ACCESS.0, true)
+                    } else {
+                        (BarrierSync::ALL.0, BarrierAccess::COMMON.0, false)
+                    };
+                    to_copy.push(TextureBarrier {
+                        sync: [sync, BarrierSync::COPY.0],
+                        access: [access, BarrierAccess::COPY_DEST.0],
+                        layout: [layout, BarrierLayout::COPY_DEST.0],
+                        image: u.host.image,
+                        sub,
+                        discard,
+                    });
+                    to_srv.push(TextureBarrier {
+                        sync: [BarrierSync::COPY.0, BarrierSync::ALL_SHADING.0],
+                        access: [BarrierAccess::COPY_DEST.0, BarrierAccess::SHADER_RESOURCE.0],
+                        layout: [BarrierLayout::COPY_DEST.0, BarrierLayout::SHADER_RESOURCE.0],
+                        image: u.host.image,
+                        sub,
+                        discard: false,
+                    });
+                }
+            }
+            self.backend.cmd_barrier(cmd, &[], &to_copy, &[]);
+            for u in &object_uploads {
+                for &(subresource, footprint) in &u.copies {
+                    let dst = TextureCopyLocation::SubresourceIndex { image: u.host.image, subresource };
+                    let src = TextureCopyLocation::PlacedFootprint { buffer: u.buffer.id(), footprint };
+                    self.backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+                    COPY_BYTES.fetch_add(footprint_bytes(&footprint), Ordering::Relaxed);
+                }
+            }
+            self.backend.cmd_barrier(cmd, &[], &to_srv, &[]);
+            batch.held.push(Box::new(object_uploads));
+        }
+
+        if has_buf_copies {
+            let before = GlobalBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+            };
+            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+
+            if !readback_copies.is_empty() {
+                let (cnt, bytes) = self.record_copy_ups(cmd, &readback_copies);
+                batch.small_send_stats = (cnt, bytes);
+                drop(readback_copies);
+                batch.held.push(Box::new(small_readback));
+            }
+
+            if let Some((seq, dirty, ptrs, target)) = card_mapped_plan {
+                let (up_id, up_ptr, base_off, reserve_opt, temp_opt) = match target {
+                    CardUploadTarget::Ring(id, ptr, res) => (id, ptr, res.offset, Some(res), None),
+                    CardUploadTarget::Temp(buf, ptr) => (buf.id(), ptr, 0, None, Some(buf)),
+                };
+                let mut off = 0u64;
+                let mut sync_cnt = 0u64;
+                let mut batcher = CopyRegionBatcher::new();
+                let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+                    self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+                };
+                for (idx, src_ptr) in ptrs {
+                    let (shadow, ranges) = &dirty[idx];
+                    for &(a, b) in ranges {
+                        if b > a {
+                            let bytes = b - a;
+                            let len = bytes as u64;
+                            // SAFETY: staging covers [a, b) and upload slice is mapped for all dirty bytes.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    src_ptr.add(a),
+                                    up_ptr.add((base_off + off) as usize),
+                                    bytes,
+                                );
+                            }
+                            batcher.push(
+                                shadow.buffer,
+                                up_id,
+                                CopyBufferRegion { dst_offset: a as u64, src_offset: base_off + off, size: len },
+                                &mut emit,
+                            );
+                            COPY_BYTES.fetch_add(len, Ordering::Relaxed);
+                            crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
+                            off += len;
+                            sync_cnt += 1;
+                        }
+                    }
+                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                }
+                batcher.flush(&mut emit);
+                batch.card_seq = Some(seq);
+                batch.card_ring_reserve = reserve_opt;
+                batch.card_sync_stats = (sync_cnt, off);
+                if let Some(temp_buf) = temp_opt {
+                    batch.held.push(Box::new(temp_buf));
+                }
+                batch.held.push(Box::new(dirty));
+            }
+
+            let trailing = GlobalBarrier {
+                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+            };
+            self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
+        }
+
+        if let Err(e) = self.backend.close_cmd_list(cmd) {
+            tracing::warn!(error = %e, "host: record_side_sends close failed");
+            self.backend.destroy_cmd_list(cmd);
+            batch.card_ring_reserve = None;
+            batch.card_seq = None;
+            batch.object_hosts.clear();
+            return batch;
+        }
+        for h in batch.object_hosts.drain(..) {
+            h.stated(crate::barriers::WHOLE, BarrierLayout::SHADER_RESOURCE.0);
+        }
+        batch.cmd = Some(cmd);
+        batch
+    }
+
+    pub(super) fn commit_side_send(&self, side: &mut SideSendBatch, fence_val: u64) {
+        if let Some(res) = side.card_ring_reserve.take() {
+            let mut guard = self.card_ring.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ring) = guard.as_mut() {
+                ring.state.commit(res, fence_val);
+            }
+        }
+        if let Some(seq) = side.card_seq.take() {
+            self.card_send_submitted.fetch_max(seq, Ordering::Release);
+        }
+        if vk_stats_on() {
+            if side.small_send_stats.0 > 0 {
+                COPY_STAT_SMALL_SEND_CNT.fetch_add(side.small_send_stats.0, Ordering::Relaxed);
+                COPY_STAT_SMALL_SEND_BYTES.fetch_add(side.small_send_stats.1, Ordering::Relaxed);
+            }
+            if side.card_sync_stats.0 > 0 {
+                COPY_STAT_CARD_SYNC_CNT.fetch_add(side.card_sync_stats.0, Ordering::Relaxed);
+                COPY_STAT_CARD_SYNC_BYTES.fetch_add(side.card_sync_stats.1, Ordering::Relaxed);
+            }
+        }
+    }
+}

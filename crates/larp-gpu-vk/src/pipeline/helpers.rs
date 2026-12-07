@@ -1,0 +1,590 @@
+use super::*;
+
+pub(super) const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+pub(super) fn should_validate_spirv() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_VK_VALIDATE_SPIRV").as_deref() == Ok("1"))
+}
+
+pub(super) fn validate_spirv_with_tool(bytes: &[u8], hash: u64) -> BackendResult<()> {
+    let mut child = Command::new("/usr/bin/spirv-val")
+        .args(["--target-env", "vulkan1.3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| BackendError::Other(format!("failed to spawn /usr/bin/spirv-val: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| BackendError::Other(format!("failed waiting on /usr/bin/spirv-val: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let msg = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(BackendError::InvalidArgument(format!(
+            "spirv-val failed (hash={hash:#018x}): {msg}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn spirv_workgroup_size_x(words: &[u32]) -> Option<u32> {
+    if words.len() < 5 {
+        return None;
+    }
+    let mut local_size_x_id: Option<u32> = None;
+    let mut i = 5;
+    while i < words.len() {
+        let head = words[i];
+        let op = head & 0xFFFF;
+        let wc = (head >> 16) as usize;
+        if wc == 0 || i + wc > words.len() {
+            break;
+        }
+        if op == 16 && wc >= 6 && words[i + 2] == 17 {
+            return Some(words[i + 3]);
+        }
+        if op == 331 && wc >= 6 && words[i + 2] == 38 {
+            local_size_x_id = Some(words[i + 3]);
+        }
+        i += wc;
+    }
+    let target_id = local_size_x_id?;
+    let mut j = 5;
+    while j < words.len() {
+        let head = words[j];
+        let op = head & 0xFFFF;
+        let wc = (head >> 16) as usize;
+        if wc == 0 || j + wc > words.len() {
+            break;
+        }
+        if op == 43 && wc == 4 && words[j + 2] == target_id {
+            return Some(words[j + 3]);
+        }
+        j += wc;
+    }
+    None
+}
+
+pub(super) fn create_shader_module(
+    device: &VkDevice,
+    bytecode: &ShaderBytecode,
+) -> BackendResult<vk::ShaderModule> {
+    create_shader_module_with_wg_x(device, bytecode).map(|(m, _)| m)
+}
+
+pub(super) fn create_shader_module_with_wg_x(
+    device: &VkDevice,
+    bytecode: &ShaderBytecode,
+) -> BackendResult<(vk::ShaderModule, Option<u32>)> {
+    if bytecode.bytes.len() < 20 || bytecode.bytes.len() % 4 != 0 {
+        return Err(BackendError::InvalidArgument(format!(
+            "invalid SPIR-V byte length: {} (hash={:#018x})",
+            bytecode.bytes.len(),
+            bytecode.hash,
+        )));
+    }
+    let magic = u32::from_le_bytes([
+        bytecode.bytes[0],
+        bytecode.bytes[1],
+        bytecode.bytes[2],
+        bytecode.bytes[3],
+    ]);
+    if magic != SPIRV_MAGIC {
+        return Err(BackendError::InvalidArgument(format!(
+            "invalid SPIR-V magic: {magic:#010x} (expected {SPIRV_MAGIC:#010x}, len={}, hash={:#018x})",
+            bytecode.bytes.len(),
+            bytecode.hash,
+        )));
+    }
+    if should_validate_spirv() {
+        validate_spirv_with_tool(&bytecode.bytes, bytecode.hash)?;
+    }
+    let words: Vec<u32> = bytecode
+        .bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let wg_x = spirv_workgroup_size_x(&words);
+    let info = vk::ShaderModuleCreateInfo::default().code(&words);
+    let module = unsafe {
+        device
+            .raw
+            .create_shader_module(&info, None)
+            .map_err(|e| vk_err("create shader module", e))?
+    };
+    Ok((module, wg_x))
+}
+
+pub(super) fn build_vertex_input(
+    elements: &[InputElement],
+) -> (
+    Vec<vk::VertexInputBindingDescription>,
+    Vec<vk::VertexInputAttributeDescription>,
+    Vec<vk::VertexInputBindingDivisorDescriptionKHR>,
+) {
+    let mut bindings_map: FxHashMap<u32, vk::VertexInputBindingDescription> = FxHashMap::default();
+    let mut divisors_map: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut running_offsets: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut attrs = Vec::with_capacity(elements.len());
+
+    for (idx, elem) in elements.iter().enumerate() {
+        if elem.format == DxgiFormat::UNKNOWN {
+            continue;
+        }
+        let fmt_bytes = dxgi_format_bytes(elem.format);
+        let offset = if elem.aligned_byte_offset == u32::MAX {
+            *running_offsets.get(&elem.input_slot).unwrap_or(&0)
+        } else {
+            elem.aligned_byte_offset
+        };
+        running_offsets.insert(elem.input_slot, offset.saturating_add(fmt_bytes));
+
+        bindings_map.entry(elem.input_slot).or_insert_with(|| {
+            let input_rate = if elem.input_slot_class == 1 {
+                vk::VertexInputRate::INSTANCE
+            } else {
+                vk::VertexInputRate::VERTEX
+            };
+            vk::VertexInputBindingDescription::default()
+                .binding(elem.input_slot)
+                .stride(0)
+                .input_rate(input_rate)
+        });
+        if elem.input_slot_class == 1 && elem.instance_data_step_rate != 1 {
+            divisors_map
+                .entry(elem.input_slot)
+                .or_insert(elem.instance_data_step_rate);
+        }
+
+        attrs.push(
+            vk::VertexInputAttributeDescription::default()
+                .location(idx as u32)
+                .binding(elem.input_slot)
+                .format(dxgi_to_vk_format(elem.format, false))
+                .offset(offset),
+        );
+    }
+
+    let mut bindings: Vec<vk::VertexInputBindingDescription> = bindings_map.into_values().collect();
+    bindings.sort_by_key(|b| b.binding);
+    let mut divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = divisors_map
+        .into_iter()
+        .map(|(binding, divisor)| {
+            vk::VertexInputBindingDivisorDescriptionKHR::default()
+                .binding(binding)
+                .divisor(divisor)
+        })
+        .collect();
+    divisors.sort_by_key(|d| d.binding);
+    (bindings, attrs, divisors)
+}
+
+pub(super) fn resolve_ia_topology(
+    topology_type: PrimitiveTopologyType,
+    strip_cut: bool,
+) -> (vk::PrimitiveTopology, bool) {
+    if strip_cut {
+        match topology_type {
+            PrimitiveTopologyType::Line => (vk::PrimitiveTopology::LINE_STRIP, true),
+            PrimitiveTopologyType::Triangle => (vk::PrimitiveTopology::TRIANGLE_STRIP, true),
+            _ => (d3d12_topology_type(topology_type), false),
+        }
+    } else {
+        (d3d12_topology_type(topology_type), false)
+    }
+}
+
+pub(super) fn build_rasterizer<'a>(
+    r: &RasterizerDesc,
+    has_depth_clip: bool,
+) -> vk::PipelineRasterizationStateCreateInfo<'a> {
+    let polygon_mode = if r.fill_mode == 2 {
+        vk::PolygonMode::LINE
+    } else {
+        vk::PolygonMode::FILL
+    };
+    let cull_mode = match r.cull_mode {
+        2 => vk::CullModeFlags::FRONT,
+        3 => vk::CullModeFlags::BACK,
+        _ => vk::CullModeFlags::NONE,
+    };
+    let front_face = if r.front_counter_clockwise != 0 {
+        vk::FrontFace::COUNTER_CLOCKWISE
+    } else {
+        vk::FrontFace::CLOCKWISE
+    };
+    let depth_bias_enable = r.depth_bias != 0 || r.slope_scaled_depth_bias != 0.0;
+    vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(if has_depth_clip {
+            true
+        } else {
+            r.depth_clip_enable == 0
+        })
+        .rasterizer_discard_enable(false)
+        .polygon_mode(polygon_mode)
+        .cull_mode(cull_mode)
+        .front_face(front_face)
+        .depth_bias_enable(depth_bias_enable)
+        .depth_bias_constant_factor(r.depth_bias as f32)
+        .depth_bias_clamp(r.depth_bias_clamp)
+        .depth_bias_slope_factor(r.slope_scaled_depth_bias)
+        .line_width(1.0)
+}
+
+pub(super) fn rasterizer_key(r: &RasterizerDesc) -> RasterizerKey {
+    RasterizerKey {
+        fill_mode: r.fill_mode,
+        depth_clip_enable: r.depth_clip_enable != 0,
+    }
+}
+
+pub(super) fn build_depth_stencil(
+    ds: &DepthStencilDesc1,
+    device_depth_bounds: bool,
+) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
+    let base = &ds.base;
+    vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(base.depth_enable != 0)
+        .depth_write_enable(base.depth_write_mask != 0)
+        .depth_compare_op(d3d12_compare_op(base.depth_func))
+        .depth_bounds_test_enable(ds.depth_bounds_test_enable != 0 && device_depth_bounds)
+        .stencil_test_enable(base.stencil_enable != 0)
+        .front(d3d12_stencil_op_state(
+            &base.front_face,
+            base.stencil_read_mask,
+            base.stencil_write_mask,
+        ))
+        .back(d3d12_stencil_op_state(
+            &base.back_face,
+            base.stencil_read_mask,
+            base.stencil_write_mask,
+        ))
+}
+
+pub(super) fn d3d12_stencil_op_state(
+    op: &DepthStencilOpDesc,
+    read_mask: u8,
+    write_mask: u8,
+) -> vk::StencilOpState {
+    vk::StencilOpState::default()
+        .fail_op(d3d12_stencil_op(op.stencil_fail_op))
+        .pass_op(d3d12_stencil_op(op.stencil_pass_op))
+        .depth_fail_op(d3d12_stencil_op(op.stencil_depth_fail_op))
+        .compare_op(d3d12_compare_op(op.stencil_func))
+        .compare_mask(read_mask as u32)
+        .write_mask(write_mask as u32)
+        .reference(0)
+}
+
+pub(super) fn build_blend_attachments(
+    blend: &BlendDesc,
+    num_rts: usize,
+) -> Vec<vk::PipelineColorBlendAttachmentState> {
+    (0..num_rts)
+        .map(|i| {
+            let rt = if blend.independent_blend_enable != 0 {
+                &blend.render_target[i]
+            } else {
+                &blend.render_target[0]
+            };
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(rt.blend_enable != 0)
+                .src_color_blend_factor(d3d12_blend_factor(rt.src_blend))
+                .dst_color_blend_factor(d3d12_blend_factor(rt.dest_blend))
+                .color_blend_op(d3d12_blend_op(rt.blend_op))
+                .src_alpha_blend_factor(d3d12_blend_factor(rt.src_blend_alpha))
+                .dst_alpha_blend_factor(d3d12_blend_factor(rt.dest_blend_alpha))
+                .alpha_blend_op(d3d12_blend_op(rt.blend_op_alpha))
+                .color_write_mask(vk::ColorComponentFlags::from_raw(
+                    (rt.render_target_write_mask & 0xF) as u32,
+                ))
+        })
+        .collect()
+}
+
+pub(super) fn build_color_blend_state<'a>(
+    blend: &BlendDesc,
+    attachments: &'a [vk::PipelineColorBlendAttachmentState],
+) -> vk::PipelineColorBlendStateCreateInfo<'a> {
+    let logic_op_enable = !attachments.is_empty() && blend.render_target[0].logic_op_enable != 0;
+    vk::PipelineColorBlendStateCreateInfo::default()
+        .logic_op_enable(logic_op_enable)
+        .logic_op(d3d12_logic_op(blend.render_target[0].logic_op))
+        .attachments(attachments)
+}
+
+pub(super) fn resolve_dsv_formats(dsv: DxgiFormat) -> (vk::Format, vk::Format) {
+    if dsv == DxgiFormat::UNKNOWN || !is_depth_dxgi(dsv) {
+        return (vk::Format::UNDEFINED, vk::Format::UNDEFINED);
+    }
+    let fmt = dxgi_to_vk_format(dsv, true);
+    let aspect = vk_format_aspect(fmt);
+    let stencil = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
+        fmt
+    } else {
+        vk::Format::UNDEFINED
+    };
+    (fmt, stencil)
+}
+
+pub(super) fn normalize_sample_mask(sample_mask: u32, sample_count: u32) -> u32 {
+    let mask_bits = if sample_count >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << sample_count) - 1
+    };
+    sample_mask & mask_bits
+}
+
+pub(super) fn sample_count_flags(count: u32) -> vk::SampleCountFlags {
+    match count {
+        2 => vk::SampleCountFlags::TYPE_2,
+        4 => vk::SampleCountFlags::TYPE_4,
+        8 => vk::SampleCountFlags::TYPE_8,
+        16 => vk::SampleCountFlags::TYPE_16,
+        _ => vk::SampleCountFlags::TYPE_1,
+    }
+}
+
+pub(super) fn d3d12_topology_type(t: PrimitiveTopologyType) -> vk::PrimitiveTopology {
+    match t {
+        PrimitiveTopologyType::Point => vk::PrimitiveTopology::POINT_LIST,
+        PrimitiveTopologyType::Line => vk::PrimitiveTopology::LINE_LIST,
+        PrimitiveTopologyType::Patch => vk::PrimitiveTopology::PATCH_LIST,
+        PrimitiveTopologyType::Triangle
+        | PrimitiveTopologyType::Rectangles
+        | PrimitiveTopologyType::Undefined => vk::PrimitiveTopology::TRIANGLE_LIST,
+    }
+}
+
+pub(super) fn d3d12_compare_op(func: u32) -> vk::CompareOp {
+    match func {
+        1 => vk::CompareOp::NEVER,
+        2 => vk::CompareOp::LESS,
+        3 => vk::CompareOp::EQUAL,
+        4 => vk::CompareOp::LESS_OR_EQUAL,
+        5 => vk::CompareOp::GREATER,
+        6 => vk::CompareOp::NOT_EQUAL,
+        7 => vk::CompareOp::GREATER_OR_EQUAL,
+        8 => vk::CompareOp::ALWAYS,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+pub(super) fn d3d12_stencil_op(op: u32) -> vk::StencilOp {
+    match op {
+        1 => vk::StencilOp::KEEP,
+        2 => vk::StencilOp::ZERO,
+        3 => vk::StencilOp::REPLACE,
+        4 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        5 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        6 => vk::StencilOp::INVERT,
+        7 => vk::StencilOp::INCREMENT_AND_WRAP,
+        8 => vk::StencilOp::DECREMENT_AND_WRAP,
+        _ => vk::StencilOp::KEEP,
+    }
+}
+
+pub(super) fn d3d12_blend_factor(b: u32) -> vk::BlendFactor {
+    match b {
+        1 => vk::BlendFactor::ZERO,
+        2 => vk::BlendFactor::ONE,
+        3 => vk::BlendFactor::SRC_COLOR,
+        4 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        5 => vk::BlendFactor::SRC_ALPHA,
+        6 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        7 => vk::BlendFactor::DST_ALPHA,
+        8 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        9 => vk::BlendFactor::DST_COLOR,
+        10 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        11 => vk::BlendFactor::SRC_ALPHA_SATURATE,
+        14 => vk::BlendFactor::CONSTANT_COLOR,
+        15 => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        16 => vk::BlendFactor::SRC1_COLOR,
+        17 => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+        18 => vk::BlendFactor::SRC1_ALPHA,
+        19 => vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
+        20 => vk::BlendFactor::CONSTANT_ALPHA,
+        21 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
+        _ => vk::BlendFactor::ONE,
+    }
+}
+
+pub(super) fn d3d12_blend_op(op: u32) -> vk::BlendOp {
+    match op {
+        1 => vk::BlendOp::ADD,
+        2 => vk::BlendOp::SUBTRACT,
+        3 => vk::BlendOp::REVERSE_SUBTRACT,
+        4 => vk::BlendOp::MIN,
+        5 => vk::BlendOp::MAX,
+        _ => vk::BlendOp::ADD,
+    }
+}
+
+pub(super) fn d3d12_logic_op(op: u32) -> vk::LogicOp {
+    match op {
+        0 => vk::LogicOp::CLEAR,
+        1 => vk::LogicOp::SET,
+        2 => vk::LogicOp::COPY,
+        3 => vk::LogicOp::COPY_INVERTED,
+        4 => vk::LogicOp::NO_OP,
+        5 => vk::LogicOp::INVERT,
+        6 => vk::LogicOp::AND,
+        7 => vk::LogicOp::NAND,
+        8 => vk::LogicOp::OR,
+        9 => vk::LogicOp::NOR,
+        10 => vk::LogicOp::XOR,
+        11 => vk::LogicOp::EQUIVALENT,
+        12 => vk::LogicOp::AND_REVERSE,
+        13 => vk::LogicOp::AND_INVERTED,
+        14 => vk::LogicOp::OR_REVERSE,
+        15 => vk::LogicOp::OR_INVERTED,
+        _ => vk::LogicOp::NO_OP,
+    }
+}
+
+pub(super) fn dxgi_format_bytes(fmt: DxgiFormat) -> u32 {
+    match fmt.0 {
+        1..=4 => 16,
+        5..=8 => 12,
+        9..=18 => 8,
+        19..=22 => 8,
+        23..=47 => 4,
+        48..=59 => 2,
+        60..=65 => 1,
+        67..=69 => 4,
+        85..=86 => 2,
+        87..=93 => 4,
+        115 => 2,
+        116..=117 => 4,
+        189 => 4,
+        190 => 1,
+        191 => 4,
+        _ => 4,
+    }
+}
+
+pub(super) fn vk_cache_header_valid(
+    header: &[u8; 32],
+    file_len: u64,
+    expected_vendor_id: u32,
+    expected_device_id: u32,
+    expected_uuid: &[u8; 16],
+) -> bool {
+    let header_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let vendor = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let dev_id = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let uuid = &header[16..32];
+    header_size >= 32
+        && u64::from(header_size) <= file_len
+        && ver == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
+        && vendor == expected_vendor_id
+        && dev_id == expected_device_id
+        && uuid == expected_uuid
+}
+
+pub(super) fn read_valid_pipeline_cache(
+    path: &Path,
+    expected_vendor_id: u32,
+    expected_device_id: u32,
+    expected_uuid: &[u8; 16],
+) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 32 {
+        return None;
+    }
+    let mut header = [0u8; 32];
+    if file.read_exact(&mut header).is_err() {
+        return None;
+    }
+    if !vk_cache_header_valid(
+        &header,
+        file_len,
+        expected_vendor_id,
+        expected_device_id,
+        expected_uuid,
+    ) {
+        let header_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let vendor = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        let dev_id = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        tracing::warn!(
+            path = %path.display(),
+            header_size,
+            ver,
+            vendor = format_args!("{vendor:#x}"),
+            dev_id = format_args!("{dev_id:#x}"),
+            "discarding mismatched Vulkan pipeline cache header"
+        );
+        return None;
+    }
+    let cap = usize::try_from(file_len).ok()?;
+    let mut bytes = Vec::with_capacity(cap);
+    bytes.extend_from_slice(&header);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+pub(super) fn uuid_hex(uuid: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for &b in uuid {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+pub(super) fn pipeline_cache_key(uuid: &[u8; 16], has_maintenance8: bool) -> String {
+    let hex = uuid_hex(uuid);
+    if has_maintenance8 {
+        format!("{hex}-maint8")
+    } else {
+        hex
+    }
+}
+
+pub(super) fn pipeline_cache_path(dir: &Path, uuid: &[u8; 16], has_maintenance8: bool) -> PathBuf {
+    let key = pipeline_cache_key(uuid, has_maintenance8);
+    dir.join(format!("vk-pipeline-cache-{key}.bin"))
+}
+
+pub(super) fn load_initial_pipeline_cache(
+    dir: &Path,
+    vendor_id: u32,
+    device_id: u32,
+    uuid: &[u8; 16],
+    has_maintenance8: bool,
+) -> (PathBuf, Option<Vec<u8>>) {
+    let path = pipeline_cache_path(dir, uuid, has_maintenance8);
+    let legacy_path = dir.join("vk-pipeline-cache.bin");
+    let initial = read_valid_pipeline_cache(&path, vendor_id, device_id, uuid).or_else(|| {
+        if has_maintenance8 {
+            return None;
+        }
+        read_valid_pipeline_cache(&legacy_path, vendor_id, device_id, uuid)
+    });
+    (path, initial)
+}
+
+pub(super) fn should_skip_cache_shrink(loaded_bytes: u64, disk_bytes: u64, new_bytes: u64) -> bool {
+    loaded_bytes > 0 && disk_bytes > 0 && new_bytes < loaded_bytes.max(disk_bytes)
+}
+
+pub(super) fn vk_err(op: &str, err: vk::Result) -> BackendError {
+    BackendError::Driver {
+        code: err.as_raw() as i64,
+        message: format!("{op}: {err:?}"),
+    }
+}

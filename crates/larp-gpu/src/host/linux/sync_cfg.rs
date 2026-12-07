@@ -1,0 +1,223 @@
+#[allow(unused_imports)]
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SyncConfig {
+    pub(super) frame_latency: u32,
+    pub(super) no_late_signal: bool,
+    pub(super) sync_backs: bool,
+    pub(super) sync_mapped: bool,
+}
+
+pub(super) fn resolve_sync_config(
+    frame_latency_env: Option<&str>,
+    sync_mode_env: Option<&str>,
+    slot_count: u32,
+    capture_world: bool,
+    sync_submit: bool,
+) -> SyncConfig {
+    let mut no_late_signal = false;
+    let mut sync_backs = false;
+    let mut sync_mapped = false;
+    let mut legacy_latency = None;
+    if let Some(raw) = sync_mode_env {
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if tok.eq_ignore_ascii_case("nolatesig") {
+                no_late_signal = true;
+                sync_backs = true;
+                sync_mapped = true;
+            } else if tok.eq_ignore_ascii_case("both") {
+                sync_backs = true;
+                sync_mapped = true;
+            } else if tok.eq_ignore_ascii_case("backs") {
+                sync_backs = true;
+            } else if tok.eq_ignore_ascii_case("mapped") {
+                sync_mapped = true;
+            } else if tok.eq_ignore_ascii_case("present0") {
+                legacy_latency = Some(0);
+            } else if tok.eq_ignore_ascii_case("present1") {
+                legacy_latency = Some(1);
+            } else if tok.eq_ignore_ascii_case("ring") {
+                legacy_latency = Some(2);
+            }
+        }
+    }
+    let requested = frame_latency_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|v| v.min(2))
+        .or(legacy_latency)
+        .unwrap_or(0);
+    let frame_latency = if capture_world || sync_submit {
+        0
+    } else {
+        requested.min(slot_count.saturating_sub(1))
+    };
+    SyncConfig { frame_latency, no_late_signal, sync_backs, sync_mapped }
+}
+
+pub(super) fn retire_present_lag(slot_count: u32) -> u64 {
+    u64::from(slot_count).max(2)
+}
+
+pub(super) fn sync_submit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SYNC_SUBMIT").is_ok_and(|v| v == "1"))
+}
+
+pub(super) fn capture_world_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
+}
+
+pub(super) fn frame_latency_env() -> Option<&'static str> {
+    static VAL: OnceLock<Option<String>> = OnceLock::new();
+    VAL.get_or_init(|| std::env::var("LARP_FRAME_LATENCY").ok()).as_deref()
+}
+
+pub(super) fn sync_mode() -> &'static str {
+    static MODE: OnceLock<String> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var("LARP_SYNC_MODE").unwrap_or_default())
+}
+
+pub(crate) fn late() -> bool {
+    !sync_submit_on()
+}
+
+pub(crate) fn settle_for_fence() {
+    if let Some(h) = host() {
+        h.wait_idle();
+    }
+}
+
+pub(crate) fn settle_for_suspend() {
+    settle_for_fence();
+}
+
+#[cfg(test)]
+pub(crate) fn set_line_landing(_landing: bool) {}
+
+pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+    if !late() {
+        return false;
+    }
+    let Some(h) = host() else {
+        return false;
+    };
+    if h.sync_config.no_late_signal {
+        return false;
+    }
+    let mut q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = q.entries.back_mut() {
+        last.signals.push((fence, value));
+        PROF_LATE_SIGNALS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    if q.reaping {
+        q.reaping_signals.push((fence, value));
+        PROF_LATE_SIGNALS.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+    let h = host()?;
+    let (address, bytes) = wait.place();
+    let end = address.saturating_add(bytes);
+    let (settle_fence, wait_reaping) = {
+        let q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unsure_fence = 0u64;
+        let mut unsure_reaping = false;
+        for &(at, what, n) in &q.reaping_writes {
+            if at >= end || address >= at.saturating_add(n) {
+                continue;
+            }
+            match what {
+                crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                    if wait.holds_for(v) {
+                        return Some([0; 2]);
+                    }
+                }
+                _ => unsure_reaping = true,
+            }
+        }
+        for &(_, a, e) in &q.reaping_ranges {
+            if a < end && e > address {
+                unsure_reaping = true;
+            }
+        }
+        for entry in q.entries.iter() {
+            for &(at, what, n) in &entry.writes {
+                if at >= end || address >= at.saturating_add(n) {
+                    continue;
+                }
+                match what {
+                    crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                        if wait.holds_for(v) {
+                            return Some([0; 2]);
+                        }
+                    }
+                    _ => unsure_fence = unsure_fence.max(entry.fence_val),
+                }
+            }
+            for &(_, a, len) in &entry.gpu_writes {
+                if a < end && a.saturating_add(len) > address {
+                    unsure_fence = unsure_fence.max(entry.fence_val);
+                }
+            }
+            for &(_, dst, [_, rows, pitch]) in &entry.backs {
+                let len = rows.saturating_mul(pitch);
+                if dst < end && dst.saturating_add(len) > address {
+                    unsure_fence = unsure_fence.max(entry.fence_val);
+                }
+            }
+        }
+        (unsure_fence, unsure_reaping || q.reaping)
+    };
+    if settle_fence > 0 {
+        let wt = Instant::now();
+        h.wait_reaped(settle_fence);
+        PROF_WAIT_LATE_MET_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return wait.met().then_some([0; 2]);
+    }
+    if wait_reaping {
+        let wt = Instant::now();
+        drop(h.reap_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        PROF_WAIT_LATE_MET_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return wait.met().then_some([0; 2]);
+    }
+    None
+}
+
+pub(crate) fn copy_line(_frames: f64) {}
+
+pub(crate) fn watch_shown(_object: usize, _shape: String) {}
+
+pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, _title_dst: bool) {
+    if len == 0 || (dst as usize) < 0x10000 || (src as usize) < 0x10000 {
+        return;
+    }
+    if !crate::safecopy::copy_known(src, dst, len) {
+        tracing::debug!(src = src as usize, dst = dst as usize, len, "copy_mapped: faulted");
+    }
+}
+
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped(dst, src, len, false);
+}
+
+pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    if (src as usize) < 0x10000 {
+        return false;
+    }
+    crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len())
+}
+
+pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
+    read_into(src, dst)
+}
