@@ -125,6 +125,17 @@ impl CmdManager {
             }
             IndirectKind::Dispatch => {
                 let stride = u64::from(sig_info.byte_stride.max(12));
+                self.end_rendering_slot(&mut slot);
+                self.emit_indirect_tap(
+                    &mut slot,
+                    "dispatch_indirect",
+                    arg_entry.buffer,
+                    arg_entry.gpu_va,
+                    arg_entry.vk_size,
+                    arg_offset,
+                    max_count,
+                    true,
+                );
                 let (ind_buf, ind_off) = if (clamp_indirect_mask() & CLAMP_BIT_DISPATCH) != 0
                     || count_buf.is_some()
                 {
@@ -236,7 +247,7 @@ impl CmdManager {
         if max_count == 0 {
             return;
         }
-        if clamp_indirect_mask() == 0xF || count_buf.is_some() {
+        if !indirect_direct_enabled() || count_buf.is_some() {
             self.cmd_execute_indirect(cmd, sig, max_count, arg_buf, arg_offset, count_buf);
             return;
         }
@@ -255,6 +266,16 @@ impl CmdManager {
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
+        self.emit_indirect_tap(
+            &mut slot,
+            "dispatch_direct",
+            arg_entry.buffer,
+            arg_entry.gpu_va,
+            arg_entry.vk_size,
+            arg_offset,
+            max_count,
+            true,
+        );
         let raw = &self.device.raw;
         let stride = u64::from(sig_info.byte_stride.max(12));
         self.flush_compute_push(&mut slot);

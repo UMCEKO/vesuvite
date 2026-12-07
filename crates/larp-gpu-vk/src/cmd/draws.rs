@@ -506,6 +506,71 @@ impl CmdManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_indirect_tap(
+        &self,
+        slot: &mut CmdListSlot,
+        kind: &'static str,
+        buf: vk::Buffer,
+        gpu_va: u64,
+        buf_size: u64,
+        offset: u64,
+        max_count: u32,
+        needs_src_barrier: bool,
+    ) {
+        if !crate::diag::breadcrumbs_enabled()
+            || slot.rendering_active
+            || slot.queue == QueueKind::Copy
+        {
+            return;
+        }
+        if offset.checked_add(12).is_none_or(|end| end > buf_size) {
+            return;
+        }
+        let Some((tap_buf, tap_off, seq)) = self.device.diag.record_indirect_tap_tracked(
+            slot.buf.as_raw(),
+            slot.last_marker_id,
+            kind,
+            gpu_va,
+            offset,
+            max_count,
+        ) else {
+            return;
+        };
+        let raw = &self.device.raw;
+        if needs_src_barrier {
+            let src_to_copy = vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_GRAPHICS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buf)
+                .offset(offset)
+                .size(12);
+            let dep = vk::DependencyInfo::default()
+                .buffer_memory_barriers(std::slice::from_ref(&src_to_copy));
+            unsafe {
+                raw.cmd_pipeline_barrier2(slot.buf, &dep);
+            }
+        }
+        let copy = vk::BufferCopy {
+            src_offset: offset,
+            dst_offset: tap_off,
+            size: 12,
+        };
+        unsafe {
+            raw.cmd_copy_buffer(slot.buf, buf, tap_buf, std::slice::from_ref(&copy));
+        }
+        slot.recorded_taps
+            .push(((tap_off as usize) / crate::diag::INDIRECT_TAP_STRIDE, seq));
+    }
+
     pub(super) fn clamp_indirect_args(
         &self,
         slot: &mut CmdListSlot,
@@ -563,16 +628,47 @@ impl CmdManager {
         };
         let mut pre_barriers = [vk::BufferMemoryBarrier2::default(); 2];
         let mut pre_count = 0usize;
+        let tap_on = crate::diag::breadcrumbs_enabled();
+        let (dst_stage, dst_access) = if tap_on {
+            (
+                vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::TRANSFER_READ,
+            )
+        } else {
+            (
+                vk::PipelineStageFlags2::DRAW_INDIRECT,
+                vk::AccessFlags2::INDIRECT_COMMAND_READ,
+            )
+        };
         let comp_to_ind = vk::BufferMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .buffer(scratch.buffer)
             .offset(scratch_off)
             .size(need_bytes);
+        let (pre_tap_kind, post_tap_kind) = match kind {
+            0 => (Some("clamp_draw_pre"), "clamp_draw_post"),
+            1 => (Some("clamp_draw_indexed_pre"), "clamp_draw_indexed_post"),
+            // Dispatch pre-clamp args are already tapped in cmd_execute_indirect as "dispatch_indirect".
+            2 => (None, "clamp_dispatch_post"),
+            _ => (Some("clamp_mesh_pre"), "clamp_mesh_post"),
+        };
+        if tap_on && let Some(pk) = pre_tap_kind {
+            self.emit_indirect_tap(
+                slot,
+                pk,
+                arg_entry.buffer,
+                arg_entry.gpu_va,
+                arg_entry.vk_size,
+                arg_offset,
+                max_count,
+                true,
+            );
+        }
         let raw = &self.device.raw;
         crate::prof::inc_clamps_inline();
         let q_start = self
@@ -632,6 +728,18 @@ impl CmdManager {
             let dep2 = vk::DependencyInfo::default()
                 .buffer_memory_barriers(std::slice::from_ref(&comp_to_ind));
             raw.cmd_pipeline_barrier2(slot.buf, &dep2);
+        }
+        if tap_on {
+            self.emit_indirect_tap(
+                slot,
+                post_tap_kind,
+                scratch.buffer,
+                scratch.gpu_va,
+                scratch.vk_size,
+                scratch_off,
+                max_count,
+                false,
+            );
         }
         self.prof.end_scope(
             slot.buf,

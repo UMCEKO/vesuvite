@@ -81,6 +81,7 @@ pub(super) fn classify_licm_inst(
     opc: u16,
     inst: &[u32],
     is_guaranteed: bool,
+    has_sb_or_psb_write: bool,
     b: &SpvBuilder,
     mem: &GvnMemInfo,
 ) -> Option<bool> {
@@ -94,9 +95,11 @@ pub(super) fn classify_licm_inst(
         return None;
     }
     match opc {
-        op::FUNCTION_CALL => {
-            (inst.len() >= 4 && b.is_bda_ro_load_fn(inst[3])).then_some(true)
-        }
+        op::FUNCTION_CALL => (is_guaranteed
+            && !has_sb_or_psb_write
+            && inst.len() >= 4
+            && b.is_bda_ro_load_fn(inst[3]))
+        .then_some(true),
         op::LOAD => {
             if inst.len() < 4 || !is_safe_load_mem_ops(inst) {
                 return None;
@@ -158,6 +161,69 @@ pub(super) fn rewrite_branch_target(term: &mut [u32], old_target: BlockId, new_t
         }
         _ => {}
     }
+}
+
+fn is_sb_or_psb_ptr(ptr: SpvId, t: &mut OptTables, mem: &GvnMemInfo) -> bool {
+    let ptr = resolve(&mut t.alias, ptr) as usize;
+    let root = mem.ptr_root.get(ptr).copied().unwrap_or(0) as usize;
+    if root == 0 {
+        return true;
+    }
+    if root < t.is_local_var.len() && t.is_local_var[root] {
+        return false;
+    }
+    let sc = mem.global_var_sc.get(root).copied().unwrap_or(u32::MAX);
+    matches!(
+        sc,
+        storage::STORAGE_BUFFER | storage::PHYSICAL_STORAGE_BUFFER | u32::MAX
+    )
+}
+
+fn loop_writes_sb_or_psb(
+    b: &SpvBuilder,
+    dom: &DomTree,
+    loop_rpos: &[usize],
+    t: &mut OptTables,
+    mem: &GvnMemInfo,
+) -> bool {
+    for &u in loop_rpos {
+        let blk_id = dom.rpo[u];
+        let Some(blk) = b.blocks.get(&blk_id) else {
+            continue;
+        };
+        let mut p = 0usize;
+        while p < blk.insts.len() {
+            let len = (blk.insts[p] >> 16) as usize;
+            let opc = (blk.insts[p] & 0xFFFF) as u16;
+            if len == 0 || p + len > blk.insts.len() {
+                break;
+            }
+            let inst = &blk.insts[p..p + len];
+            let writes = match opc {
+                op::STORE | op::COPY_MEMORY => len < 2 || is_sb_or_psb_ptr(inst[1], t, mem),
+                op::IMAGE_WRITE
+                | op::CONTROL_BARRIER
+                | op::MEMORY_BARRIER
+                | op::BEGIN_INVOCATION_INTERLOCK_EXT
+                | op::END_INVOCATION_INTERLOCK_EXT
+                | op::ATOMIC_LOAD
+                | op::ATOMIC_STORE
+                | op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR => true,
+                op::FUNCTION_CALL => {
+                    len < 4
+                        || !(b.is_bda_ro_load_fn(inst[3])
+                            || b.fn_bda_load_rw_u32 == Some(inst[3])
+                            || b.fn_bda_load_rw_vec.contains(&Some(inst[3])))
+                }
+                _ => false,
+            };
+            if writes {
+                return true;
+            }
+            p += len;
+        }
+    }
+    false
 }
 
 pub(super) fn run_post_gvn_licm(
@@ -302,6 +368,7 @@ pub(super) fn run_post_gvn_licm(
                 is_anchor: bool,
                 operands: Vec<SpvId>,
             }
+            let has_sb_or_psb_write = loop_writes_sb_or_psb(b, &dom, &lp.loop_rpos, t, mem);
             let mut def_in_loop: HashSet<SpvId> = HashSet::new();
             let mut cands: Vec<CandInst> = Vec::new();
             for &u in &lp.loop_rpos {
@@ -327,7 +394,14 @@ pub(super) fn run_post_gvn_licm(
                     if !is_void_op(opc) && len >= 3 {
                         let id = inst[2];
                         def_in_loop.insert(id);
-                        if let Some(is_anchor) = classify_licm_inst(opc, inst, is_guaranteed, b, mem)
+                        if let Some(is_anchor) = classify_licm_inst(
+                            opc,
+                            inst,
+                            is_guaranteed,
+                            has_sb_or_psb_write,
+                            b,
+                            mem,
+                        )
                         {
                             let mut operands = Vec::new();
                             for_each_id_operand(opc, len, |k| operands.push(inst[k]));

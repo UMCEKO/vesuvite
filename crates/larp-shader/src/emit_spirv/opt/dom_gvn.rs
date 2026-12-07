@@ -133,7 +133,12 @@ pub(super) fn is_gvn_eligible(
                 && glsl_ext == Some(inst[3])
                 && !matches!(inst[4], 35 | 51 | 73 | 74 | 75 | 76)
         }
-        op::FUNCTION_CALL => inst.len() >= 4 && bda_ro_fns.contains(&Some(inst[3])),
+        op::FUNCTION_CALL => {
+            inst.len() >= 4
+                && (inst[2] as usize) < has_other_dec.len()
+                && !has_other_dec[inst[2] as usize]
+                && bda_ro_fns.contains(&Some(inst[3]))
+        }
         _ => false,
     }
 }
@@ -141,7 +146,10 @@ pub(super) fn is_gvn_eligible(
 impl DomWalkCtx<'_> {
     pub(super) fn inst_clobbers_sb_loads(&self, opc: u16, inst: &[u32]) -> bool {
         match opc {
-            op::STORE if inst.len() >= 2 => {
+            op::STORE => {
+                if inst.len() < 2 {
+                    return true;
+                }
                 let ptr = inst[1] as usize;
                 let root = if ptr < self.ptr_root.len() && self.ptr_root[ptr] != 0 {
                     self.ptr_root[ptr] as usize
@@ -151,14 +159,15 @@ impl DomWalkCtx<'_> {
                 !(root < self.t.is_local_var.len() && self.t.is_local_var[root])
             }
             op::COPY_MEMORY
+            | op::IMAGE_WRITE
             | op::CONTROL_BARRIER
             | op::MEMORY_BARRIER
+            | op::BEGIN_INVOCATION_INTERLOCK_EXT
+            | op::END_INVOCATION_INTERLOCK_EXT
+            | op::ATOMIC_LOAD
             | op::ATOMIC_STORE
             | op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR => true,
-            op::FUNCTION_CALL if inst.len() >= 4 => {
-                let callee = inst[3];
-                !self.bda_load_fns.contains(&Some(callee))
-            }
+            op::FUNCTION_CALL => inst.len() < 4 || !self.bda_load_fns.contains(&Some(inst[3])),
             _ => false,
         }
     }
@@ -330,13 +339,14 @@ impl DomWalkCtx<'_> {
                         }
                     }
                 } else if repl.is_none()
-                    && opc == op::LOAD
                     && inst.len() >= 4
                     && (id as usize) < self.has_other_dec.len()
                     && !self.has_other_dec[id as usize]
-                    && (inst[3] as usize) < self.sb_load_ptr.len()
-                    && self.sb_load_ptr[inst[3] as usize]
-                    && is_safe_load_mem_ops(&inst)
+                    && ((opc == op::LOAD
+                        && (inst[3] as usize) < self.sb_load_ptr.len()
+                        && self.sb_load_ptr[inst[3] as usize]
+                        && is_safe_load_mem_ops(&inst))
+                        || (opc == op::FUNCTION_CALL && self.b.is_bda_ro_load_fn(inst[3])))
                 {
                     let non_uniform = (id as usize) < self.is_non_uniform.len()
                         && self.is_non_uniform[id as usize];
@@ -600,6 +610,12 @@ pub(super) fn run_domtree_gvn_facts(
             op::FUNCTION_END => cur_helper = None,
             op::STORE
             | op::COPY_MEMORY
+            | op::IMAGE_WRITE
+            | op::CONTROL_BARRIER
+            | op::MEMORY_BARRIER
+            | op::BEGIN_INVOCATION_INTERLOCK_EXT
+            | op::END_INVOCATION_INTERLOCK_EXT
+            | op::ATOMIC_LOAD
             | op::ATOMIC_STORE
             | op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR => {
                 if let Some(fid) = cur_helper {
@@ -647,35 +663,36 @@ pub(super) fn run_domtree_gvn_facts(
                         }
                     }
                 }
+                op::IMAGE_WRITE
+                | op::CONTROL_BARRIER
+                | op::MEMORY_BARRIER
+                | op::BEGIN_INVOCATION_INTERLOCK_EXT
+                | op::END_INVOCATION_INTERLOCK_EXT
+                | op::ATOMIC_LOAD => {
+                    has_sb_or_psb_write = true;
+                }
                 op::ATOMIC_STORE if len >= 2 => {
+                    has_sb_or_psb_write = true;
                     let ptr = resolve(&mut t.alias, blk.insts[off + 1]) as usize;
                     let root = if ptr < n_ids { ptr_root[ptr] as usize } else { 0 };
-                    if root == 0 {
-                        has_sb_or_psb_write = true;
-                    } else if !t.is_local_var[root] {
+                    if root != 0 && !t.is_local_var[root] {
                         var_written[root] = true;
-                        let sc = global_var_sc[root];
-                        if sc == storage::STORAGE_BUFFER || sc == storage::PHYSICAL_STORAGE_BUFFER {
-                            has_sb_or_psb_write = true;
-                        }
                     }
                 }
                 op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR if len >= 4 => {
+                    has_sb_or_psb_write = true;
                     let ptr = resolve(&mut t.alias, blk.insts[off + 3]) as usize;
                     let root = if ptr < n_ids { ptr_root[ptr] as usize } else { 0 };
-                    if root == 0 {
-                        has_sb_or_psb_write = true;
-                    } else if !t.is_local_var[root] {
+                    if root != 0 && !t.is_local_var[root] {
                         var_written[root] = true;
-                        let sc = global_var_sc[root];
-                        if sc == storage::STORAGE_BUFFER || sc == storage::PHYSICAL_STORAGE_BUFFER {
-                            has_sb_or_psb_write = true;
-                        }
                     }
                 }
                 op::FUNCTION_CALL if len >= 4 => {
                     let callee = blk.insts[off + 3];
-                    if helper_writes_mem.contains(&callee) || b.is_bda_store_fn(callee) {
+                    let is_bda_load = b.is_bda_ro_load_fn(callee)
+                        || b.fn_bda_load_rw_u32 == Some(callee)
+                        || b.fn_bda_load_rw_vec.contains(&Some(callee));
+                    if helper_writes_mem.contains(&callee) || b.is_bda_store_fn(callee) || !is_bda_load {
                         has_sb_or_psb_write = true;
                     }
                     for k in 4..len {
@@ -739,12 +756,16 @@ pub(super) fn run_domtree_gvn_facts(
     }
 
     let glsl_ext = b.glsl_ext_id;
-    let bda_ro_fns = [
-        b.fn_bda_load_ro_u32,
-        b.fn_bda_load_ro_vec[0],
-        b.fn_bda_load_ro_vec[1],
-        b.fn_bda_load_ro_vec[2],
-    ];
+    let bda_ro_fns = if has_sb_or_psb_write {
+        [None; 4]
+    } else {
+        [
+            b.fn_bda_load_ro_u32,
+            b.fn_bda_load_ro_vec[0],
+            b.fn_bda_load_ro_vec[1],
+            b.fn_bda_load_ro_vec[2],
+        ]
+    };
     let bda_load_fns = [
         b.fn_bda_load_ro_u32,
         b.fn_bda_load_ro_vec[0],

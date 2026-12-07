@@ -11,7 +11,6 @@ use crate::host::host;
 
 const PORTABLE_VIEWS: u32 = larp_gpu_abi::MAX_VIEW_SLOTS_PORTABLE;
 const SINGLES: u32 = 1 << 17;
-const COMPACT_SINGLES: u32 = 1 << 15;
 const STAGED: u32 = 1 << 18;
 const SAMPLERS: u32 = larp_gpu_abi::MAX_SAMPLER_SLOTS;
 const REMADE_AWAY: u64 = u32::MAX as u64;
@@ -117,7 +116,7 @@ fn region_sizes(size: u32) -> (u32, u32) {
     if size >= 1_000_000 {
         (SINGLES, STAGED)
     } else {
-        let singles = (size / 4).clamp(16_384, COMPACT_SINGLES);
+        let singles = (size / 4).clamp(16_384, SINGLES);
         let staged = (size / 16).min(4_096);
         (singles, staged)
     }

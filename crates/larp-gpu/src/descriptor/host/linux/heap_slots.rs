@@ -110,7 +110,21 @@ impl HostHeap {
     }
 
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
         if n == 0 || n > self.dynamic || self.free.load(Relaxed) < n || n >= self.too_long.load(Relaxed) {
+            if n > 0 {
+                let c = EXHAUSTED.fetch_add(1, Relaxed) + 1;
+                if c <= 8 || c.is_power_of_two() {
+                    tracing::warn!(
+                        count = c,
+                        requested = n,
+                        free = self.free.load(Relaxed),
+                        capacity = self.dynamic,
+                        too_long = self.too_long.load(Relaxed),
+                        "host descriptor dynamic slots exhausted"
+                    );
+                }
+            }
             return None;
         }
         let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());

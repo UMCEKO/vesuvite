@@ -1,7 +1,9 @@
 use ash::vk;
 use larp_gpu_abi::{BarrierAccess, BarrierSync, ResourceState};
 
-use super::{legacy_state_to_vk, map_access, map_sync, mask_for_queue};
+use super::{
+    legacy_state_to_vk, map_access, map_sync, mask_for_queue, parse_indirect_direct_env,
+};
 
 #[test]
 fn indirect_argument_barriers_cover_draw_indirect_and_compute() {
@@ -62,4 +64,21 @@ fn mask_for_queue_strips_non_transfer_stages_on_copy_queue() {
     let (s4, a4) = mask_for_queue(forbidden, forbidden_access, false);
     assert_eq!(s4, forbidden);
     assert_eq!(a4, forbidden_access);
+}
+
+#[test]
+fn parse_indirect_direct_env_respects_defaults_and_falsy_values() {
+    assert!(parse_indirect_direct_env(None));
+    assert!(parse_indirect_direct_env(Some("")));
+    assert!(parse_indirect_direct_env(Some("1")));
+    assert!(parse_indirect_direct_env(Some("true")));
+    assert!(parse_indirect_direct_env(Some("yes")));
+    assert!(!parse_indirect_direct_env(Some("0")));
+    assert!(!parse_indirect_direct_env(Some(" 0 ")));
+    assert!(!parse_indirect_direct_env(Some("false")));
+    assert!(!parse_indirect_direct_env(Some("FALSE")));
+    assert!(!parse_indirect_direct_env(Some("off")));
+    assert!(!parse_indirect_direct_env(Some("Off")));
+    assert!(!parse_indirect_direct_env(Some("no")));
+    assert!(!parse_indirect_direct_env(Some(" NO ")));
 }

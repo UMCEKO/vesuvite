@@ -78,11 +78,15 @@ impl CmdManager {
         self.lists.get(cmd, cmd_parts)
     }
 
-    pub(super) fn emit_slot_breadcrumb(&self, slot: &CmdListSlot, label: &str) {
+    pub(super) fn emit_slot_breadcrumb(&self, slot: &mut CmdListSlot, label: &str) -> u32 {
         // Breadcrumb buffer is EXCLUSIVE; skip vkCmdFillBuffer on a dedicated transfer queue family.
         let skip_fill = slot.rendering_active
             || (slot.queue == QueueKind::Copy && self.device.has_dedicated_copy_queue());
-        self.device.emit_breadcrumb(slot.buf, skip_fill, label);
+        let id = self
+            .device
+            .emit_breadcrumb_for_cmd(slot.buf, slot.buf.as_raw(), skip_fill, label);
+        slot.last_marker_id = id;
+        id
     }
 
     pub(super) fn forbid_dedicated_copy_image_op(&self, queue: QueueKind, op: &str) -> bool {
@@ -178,6 +182,9 @@ impl CmdManager {
             return;
         }
         for item in &mut ready {
+            if !lost && !item.recorded_taps.is_empty() {
+                self.device.diag.inspect_completed_taps(&item.recorded_taps);
+            }
             for buf_id in item.buffers.drain(..) {
                 self.resources.destroy_buffer(buf_id);
             }
@@ -344,10 +351,13 @@ impl CmdManager {
             scratch_buf_barriers: Vec::new(),
             cmd_scope: None,
             rp_scope: None,
+            last_marker_id: 0,
+            recorded_taps: Vec::new(),
         };
         if initially_open {
             self.emit_graphics_defaults(&mut slot);
-            self.emit_slot_breadcrumb(&slot, queue_begin_label(slot.queue));
+            let label = queue_begin_label(slot.queue);
+            self.emit_slot_breadcrumb(&mut slot, label);
             crate::prof::inc_cmd_bufs();
             slot.cmd_scope = self.prof.begin_cmdbuf_scope(slot.buf, slot.queue);
         }
@@ -485,6 +495,7 @@ impl CmdManager {
         if self.is_submit_in_flight(slot.last_submit) {
             let new_bundle = self.acquire_cmd_pool(slot.queue)?;
             let buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
+            let recorded_taps = std::mem::take(&mut slot.recorded_taps);
             let old_bundle = RecycledCmdPool {
                 pool: std::mem::replace(&mut slot.pool, new_bundle.pool),
                 buf: std::mem::replace(&mut slot.buf, new_bundle.buf),
@@ -508,6 +519,7 @@ impl CmdManager {
                         queue: slot.queue,
                         bundle: old_bundle,
                         buffers,
+                        recorded_taps,
                     });
             } else {
                 for buf_id in buffers {
@@ -517,6 +529,13 @@ impl CmdManager {
             }
             slot.dispatch_scratch_cursor = 0;
         } else {
+            if slot.last_submit.is_some()
+                && !self.device.diag.is_device_lost()
+                && !slot.recorded_taps.is_empty()
+            {
+                self.device.diag.inspect_completed_taps(&slot.recorded_taps);
+            }
+            slot.recorded_taps.clear();
             for old_buf in slot.retired_buffers.drain(..) {
                 self.resources.destroy_buffer(old_buf);
             }
@@ -540,7 +559,8 @@ impl CmdManager {
         slot.reset_state();
         slot.is_open = true;
         self.emit_graphics_defaults(&mut slot);
-        self.emit_slot_breadcrumb(&slot, queue_begin_label(slot.queue));
+        let label = queue_begin_label(slot.queue);
+        self.emit_slot_breadcrumb(&mut slot, label);
         crate::prof::inc_cmd_bufs();
         slot.cmd_scope = self.prof.begin_cmdbuf_scope(slot.buf, slot.queue);
         Ok(())
@@ -555,7 +575,8 @@ impl CmdManager {
             return Ok(());
         }
         self.end_rendering_slot(&mut slot);
-        self.emit_slot_breadcrumb(&slot, queue_end_label(slot.queue));
+        let label = queue_end_label(slot.queue);
+        self.emit_slot_breadcrumb(&mut slot, label);
         if let Some(q_start) = slot.cmd_scope.take() {
             self.prof
                 .end_cmdbuf_scope(slot.buf, slot.queue, Some(q_start));
@@ -594,6 +615,7 @@ impl CmdManager {
             };
             if self.is_submit_in_flight(slot.last_submit) {
                 let buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
+                let recorded_taps = std::mem::take(&mut slot.recorded_taps);
                 if let Some((fence, value)) = slot.last_submit.take() {
                     self.pool_cache
                         .lock()
@@ -605,6 +627,7 @@ impl CmdManager {
                             queue: slot.queue,
                             bundle,
                             buffers,
+                            recorded_taps,
                         });
                 } else {
                     for buf_id in buffers {
@@ -613,6 +636,13 @@ impl CmdManager {
                     self.recycle_or_destroy_pool(slot.queue, bundle);
                 }
             } else {
+                if slot.last_submit.is_some()
+                    && !self.device.diag.is_device_lost()
+                    && !slot.recorded_taps.is_empty()
+                {
+                    self.device.diag.inspect_completed_taps(&slot.recorded_taps);
+                }
+                slot.recorded_taps.clear();
                 for old_buf in slot.retired_buffers.drain(..) {
                     self.resources.destroy_buffer(old_buf);
                 }

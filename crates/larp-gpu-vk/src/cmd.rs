@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use larp_gpu_abi::{
     AccelStructCopyMode, AccelStructHandle, AccelStructInputs, BackendError, BackendResult,
     BarrierAccess, BarrierLayout, BarrierSync, Box3d, BufferBarrier, BufferId, CardComparePassDesc,
@@ -62,6 +62,20 @@ fn clamp_indirect_mask() -> u8 {
     })
 }
 
+pub(super) fn parse_indirect_direct_env(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn indirect_direct_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_indirect_direct_env(std::env::var("LARP_INDIRECT_DIRECT").ok().as_deref())
+    })
+}
+
 struct CmdListSlot {
     queue: QueueKind,
     pool: vk::CommandPool,
@@ -111,6 +125,8 @@ struct CmdListSlot {
     scratch_buf_barriers: Vec<vk::BufferMemoryBarrier2<'static>>,
     cmd_scope: Option<u32>,
     rp_scope: Option<(u32, u32, u32)>,
+    last_marker_id: u32,
+    recorded_taps: Vec<(usize, u64)>,
 }
 
 unsafe impl Send for CmdListSlot {}
@@ -159,6 +175,8 @@ impl CmdListSlot {
         self.resolved_queries.clear();
         self.cmd_scope = None;
         self.rp_scope = None;
+        self.last_marker_id = 0;
+        self.recorded_taps.clear();
     }
 
     fn note_rp_draw(&mut self) {
@@ -186,6 +204,7 @@ struct DeferredCmdRetire {
     queue: QueueKind,
     bundle: RecycledCmdPool,
     buffers: Vec<BufferId>,
+    recorded_taps: Vec<(usize, u64)>,
 }
 
 unsafe impl Send for DeferredCmdRetire {}

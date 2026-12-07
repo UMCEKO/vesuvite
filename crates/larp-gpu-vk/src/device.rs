@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use larp_gpu_abi::{
     BackendError, BackendResult, DeviceCapabilities, FenceHandle, MAX_VIEW_SLOTS_PORTABLE,
     MAX_VIEW_SLOTS_UNCAPPED, QueueKind, ShaderTarget,

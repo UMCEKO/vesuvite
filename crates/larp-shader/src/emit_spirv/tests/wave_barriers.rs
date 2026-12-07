@@ -90,7 +90,7 @@ use super::*;
                 .expect("translate made unguarded wave32");
             assert_eq!(sh.required_subgroup_size, Some(32));
             assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
-            assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 0);
+            assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 1);
             validate_spirv(&sh.spirv).expect("self-validate made unguarded wave32");
             run_spirv_val(&sh.spirv);
 
@@ -99,10 +99,31 @@ use super::*;
             let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
                 .expect("translate made guarded wave32");
             assert_eq!(sh.required_subgroup_size, Some(32));
-            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
-            assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 0);
+            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 2);
             validate_spirv(&sh.spirv).expect("self-validate made guarded wave32");
             run_spirv_val(&sh.spirv);
+
+            crate::emit::lower::with_console_branches(|| {
+                let nat = build_cs(made_unguarded);
+                let p = crate::spill::build(&nat).expect("build made unguarded cb");
+                let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                    .expect("translate made unguarded wave32 cb");
+                assert_eq!(sh.required_subgroup_size, Some(32));
+                assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
+                assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 0);
+                validate_spirv(&sh.spirv).expect("self-validate made unguarded wave32 cb");
+                run_spirv_val(&sh.spirv);
+
+                let nat = build_cs(made_guarded);
+                let p = crate::spill::build(&nat).expect("build made guarded cb");
+                let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                    .expect("translate made guarded wave32 cb");
+                assert_eq!(sh.required_subgroup_size, Some(32));
+                assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
+                assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 0);
+                validate_spirv(&sh.spirv).expect("self-validate made guarded wave32 cb");
+                run_spirv_val(&sh.spirv);
+            });
 
             let nat = build_cs(uniform_non_plain);
             let p = crate::spill::build(&nat).expect("build uniform non-plain");

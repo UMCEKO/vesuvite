@@ -695,11 +695,15 @@ pub(in crate::emit) fn made_on() -> bool {
 /// with the rules that keep the exchanges (two group barriers each) to the values that do
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
-pub(in crate::emit) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
     let was = CONSOLE_BRANCHES.replace(true);
     let r = f();
     CONSOLE_BRANCHES.set(was);
     r
+}
+
+pub(crate) fn console_branches() -> bool {
+    CONSOLE_BRANCHES.get()
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number

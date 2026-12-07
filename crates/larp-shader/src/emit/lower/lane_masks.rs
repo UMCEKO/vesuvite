@@ -484,59 +484,318 @@ pub(crate) fn need(block: usize) {
     });
 }
 
-/// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
-/// written by an instruction every arriving lane runs (no guard), lane by lane, from scalars,
-/// constants and such values; or loaded from an address made of them. The compiler keeps
-/// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
-/// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
-/// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-pub(crate) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+fn scalar_op_uniform(
+    inst: &Inst,
+    op: &Operand,
+    same: &HashSet<Value>,
+    st: &Structured,
+    allow_mask: bool,
+) -> bool {
+    let ok = |x: Value| {
+        same.contains(&x)
+            && (allow_mask || !(st.masks.contains_key(&x) || st.highs.contains_key(&x)))
+    };
+    match *op {
+        Operand::Scalar { code: NULL, .. } | Operand::Literal(_) => true,
+        Operand::Const(c) => match c {
+            251 | 252 | 254 => false,
+            253 => inst.read(Reg::Scc).is_some_and(ok),
+            _ => true,
+        },
+        Operand::Scalar { code, dwords } => (u16::from(code)..u16::from(code) + u16::from(dwords))
+            .all(|c| {
+                u8::try_from(c).is_ok_and(|c| {
+                    c != EXEC && c != EXEC + 1 && inst.read(Reg::S(c)).is_some_and(ok)
+                })
+            }),
+        Operand::Vector { .. } | Operand::Attr { .. } => false,
+    }
+}
+
+fn uniform_analysis(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    per_lane: &[Value],
+) -> (Vec<bool>, HashSet<Value>) {
+    use super::super::wave::Shape;
+    let n = p.blocks.len();
+    let Some(regions) = branch_regions(st, true) else {
+        return (vec![false; n], HashSet::new());
+    };
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut reached = vec![false; n];
+    for &b in &order {
+        reached[b] = true;
+    }
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let per_lane: HashSet<Value> = per_lane.iter().copied().collect();
+    let sections: Vec<_> = (0..n).map(|b| super::super::wave::sections(p, b)).collect();
+    let succ_has = |b: usize, target: usize| match st.exits[b] {
+        LaneExit::Jump(t) => t == target,
+        LaneExit::Branch { taken, not_taken, .. } => taken == target || not_taken == target,
+        LaneExit::End | LaneExit::Indirect => false,
+    };
+    let branches: Vec<(usize, Vec<bool>, bool)> = regions
+        .into_iter()
+        .map(|(d, region)| {
+            let reenters = region[d] || (0..n).any(|b| (b == d || region[b]) && succ_has(b, d));
+            (d, region, reenters)
+        })
+        .collect();
+    let reads_special = |ops: &[Operand]| {
+        ops.iter().any(|op| {
+            matches!(*op, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+                || matches!(*op, Operand::Const(252 | 254) | Operand::Attr { .. })
+        })
+    };
+    enum Cand {
+        Scalar { regs: Vec<Reg> },
+        Valu { regs: Vec<Reg> },
+        ReadFirstLane,
+        ReadLane,
+        Section(Vec<(Reg, Value, Shape)>),
+    }
     let mut same: HashSet<Value> = HashSet::new();
-    for b in crate::ir::reverse_postorder(&p.blocks) {
+    for &(reg, v) in &p.inputs {
+        if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1)
+            && !is_mask(v)
+            && !per_lane.contains(&v)
+        {
+            same.insert(v);
+        }
+    }
+    let add_writes = |same: &mut HashSet<Value>, inst: &Inst, allow_mask: bool, allow_scc: bool| {
+        let mut any = false;
+        for &(reg, w) in &inst.writes {
+            if !is_exec(reg)
+                && (allow_scc || reg != Reg::Scc)
+                && (allow_mask || !is_mask(w))
+                && !per_lane.contains(&w)
+            {
+                same.insert(w);
+                any = true;
+            }
+        }
+        any
+    };
+    let mut cands: Vec<(usize, usize, Cand)> = Vec::new();
+    for &b in &order {
         let block = &p.blocks[b];
-        let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
         for phi in &block.phis {
-            if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
+            if !is_exec(phi.reg) && !is_mask(phi.value) && !per_lane.contains(&phi.value) {
                 same.insert(phi.value);
             }
         }
         for (i, inst) in block.insts.iter().enumerate() {
+            if let Some((_, sec)) = sections[b].iter().find(|(s, sec)| i > **s && i < sec.end) {
+                let mut entries = Vec::new();
+                for &(reg, w) in &inst.writes {
+                    if !is_exec(reg)
+                        && !is_mask(w)
+                        && !per_lane.contains(&w)
+                        && let Some(&sh) = sec.shapes.get(&w)
+                        && matches!(sh, Shape::K(_) | Shape::Value(_) | Shape::Active(..) | Shape::ActiveF64(..))
+                    {
+                        same.insert(w);
+                        entries.push((reg, w, sh));
+                    }
+                }
+                if !entries.is_empty() {
+                    cands.push((b, i, Cand::Section(entries)));
+                }
+                continue;
+            }
+            if super::super::sites::Synthetic::of(&inst.machine).is_some() {
+                continue;
+            }
             let name = inst.name();
-            let ops: Vec<Operand> = match &inst.fields {
+            match &inst.fields {
+                Fields::Sop { src, .. }
+                    if !matches!(name, "s_getreg_b32" | "s_version") && !reads_special(src) =>
+                {
+                    if add_writes(&mut same, inst, false, true) {
+                        cands.push((b, i, Cand::Scalar { regs: crate::ir::operand_reads(p, inst) }));
+                    }
+                }
+                Fields::Smem { .. }
+                    if name.starts_with("s_load_") || name.starts_with("s_buffer_load_") =>
+                {
+                    if add_writes(&mut same, inst, false, true) {
+                        cands.push((b, i, Cand::Scalar { regs: crate::ir::operand_reads(p, inst) }));
+                    }
+                }
+                Fields::Valu(_) if name == "v_readfirstlane_b32" || name == "v_readlane_b32" => {
+                    if add_writes(&mut same, inst, false, false) {
+                        let kind = if name == "v_readfirstlane_b32" {
+                            Cand::ReadFirstLane
+                        } else {
+                            Cand::ReadLane
+                        };
+                        cands.push((b, i, kind));
+                    }
+                }
                 Fields::Valu(v)
                     if v.dpp.is_none()
                         && v.sdwa.is_none()
+                        && st.guards[b][i].is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
-                        && !name.contains("lane") =>
+                        && !name.contains("lane")
+                        && !name.starts_with("v_interp_")
+                        && !name.contains("rel")
+                        && !reads_special(&v.src) =>
                 {
-                    v.src.clone()
+                    if add_writes(&mut same, inst, true, false) {
+                        let mut regs = super::super::made::operands(p, inst);
+                        if super::super::made::partial(name) {
+                            for &(reg, _) in &inst.writes {
+                                if matches!(reg, Reg::V(_)) && !regs.contains(&reg) {
+                                    regs.push(reg);
+                                }
+                            }
+                        }
+                        regs.retain(|r| !is_exec(*r));
+                        cands.push((b, i, Cand::Valu { regs }));
+                    }
                 }
-                _ => continue,
-            };
-            if st.guards[b][i].is_some() {
-                continue; // lanes outside EXEC keep another value
-            }
-            let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
-            if alike {
-                same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                _ => {}
             }
         }
     }
-    same
+    loop {
+        let mut whole: Vec<bool> = (0..n).map(|b| all.get(b).copied().unwrap_or(false)).collect();
+        for (d, region, reenters) in &branches {
+            let wave_uniform = st.wide.contains(d)
+                || match st.exits[*d] {
+                    LaneExit::Branch { when, .. } => st
+                        .bools
+                        .support(when)
+                        .iter()
+                        .all(|a| matches!(*a, Atom::Uniform(v) if same.contains(&v))),
+                    _ => true,
+                };
+            if !wave_uniform {
+                for (b, &inside) in region.iter().enumerate() {
+                    if inside {
+                        whole[b] = false;
+                    }
+                }
+                if *reenters {
+                    whole[*d] = false;
+                }
+            }
+        }
+        let mut struck = Vec::new();
+        for &b in &order {
+            let block = &p.blocks[b];
+            if !block.phis.is_empty() {
+                let preds_whole = whole[b] && block.preds.iter().all(|&q| !reached[q] || whole[q]);
+                for phi in &block.phis {
+                    if !same.contains(&phi.value) {
+                        continue;
+                    }
+                    let ok = preds_whole
+                        && block
+                            .preds
+                            .iter()
+                            .zip(&phi.args)
+                            .all(|(&q, arg)| !reached[q] || same.contains(arg));
+                    if !ok {
+                        struck.push(phi.value);
+                    }
+                }
+            }
+        }
+        for (b, i, cand) in &cands {
+            let inst = &p.blocks[*b].insts[*i];
+            match cand {
+                Cand::Section(entries) => {
+                    for &(reg, w, sh) in entries {
+                        if !same.contains(&w) {
+                            continue;
+                        }
+                        let ok = match sh {
+                            Shape::K(_) => matches!(reg, Reg::V(_)) || whole[*b],
+                            Shape::Value(v) => (matches!(reg, Reg::V(_)) || whole[*b]) && same.contains(&v),
+                            Shape::Active(..) | Shape::ActiveF64(..) => whole[*b],
+                            _ => false,
+                        };
+                        if !ok {
+                            struck.push(w);
+                        }
+                    }
+                }
+                Cand::Scalar { regs } => {
+                    if !inst.writes.iter().any(|w| same.contains(&w.1)) {
+                        continue;
+                    }
+                    let ok = whole[*b]
+                        && regs.iter().all(|&r| !is_exec(r) && inst.read(r).is_some_and(|x| same.contains(&x)))
+                        && inst.reads.iter().all(|&(r, x)| !is_exec(r) && same.contains(&x));
+                    if !ok {
+                        struck.extend(inst.writes.iter().map(|w| w.1).filter(|w| same.contains(w)));
+                    }
+                }
+                Cand::ReadFirstLane => {
+                    if !inst.writes.iter().any(|w| same.contains(&w.1)) {
+                        continue;
+                    }
+                    let Fields::Valu(v) = &inst.fields else { unreachable!() };
+                    let ok = whole[*b]
+                        && match v.src.first() {
+                            Some(&Operand::Vector { reg, .. }) => {
+                                inst.read(Reg::V(reg)).is_some_and(|x| !per_lane.contains(&x))
+                            }
+                            Some(op) => scalar_op_uniform(inst, op, &same, st, true),
+                            None => false,
+                        };
+                    if !ok {
+                        struck.extend(inst.writes.iter().map(|w| w.1).filter(|w| same.contains(w)));
+                    }
+                }
+                Cand::ReadLane => {
+                    if !inst.writes.iter().any(|w| same.contains(&w.1)) {
+                        continue;
+                    }
+                    let Fields::Valu(v) = &inst.fields else { unreachable!() };
+                    let ok = whole[*b]
+                        && v.src.get(1).is_some_and(|op| scalar_op_uniform(inst, op, &same, st, true));
+                    if !ok {
+                        struck.extend(inst.writes.iter().map(|w| w.1).filter(|w| same.contains(w)));
+                    }
+                }
+                Cand::Valu { regs } => {
+                    if !inst.writes.iter().any(|w| same.contains(&w.1)) {
+                        continue;
+                    }
+                    let ops_ok = regs.iter().all(|&r| inst.read(r).is_some_and(|x| same.contains(&x)));
+                    for &(reg, w) in &inst.writes {
+                        if same.contains(&w) && !(ops_ok && (matches!(reg, Reg::V(_)) || whole[*b])) {
+                            struck.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        if struck.is_empty() {
+            return (whole, same);
+        }
+        for v in struck {
+            same.remove(&v);
+        }
+    }
+}
+
+/// Wave64-uniform values (scalars, VGPRs, and compare masks) via greatest fixed point.
+pub(crate) fn lane_uniform(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    per_lane: &[Value],
+) -> HashSet<Value> {
+    uniform_analysis(p, st, all, per_lane).1
 }
 
 /// The compiler computes with scalars in VGPRs (a float operation has no scalar form) and
@@ -572,32 +831,13 @@ pub(crate) fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: 
     ];
     let n = p.blocks.len();
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    // scalars that derive from a per-lane or per-host-wave scalar (through scalars: what a
-    // VGPR or a lane mask gives back to a scalar is a first lane, a lane or a ballot)
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
-    let mut tainted: HashSet<Value> = per_lane.iter().copied().collect();
+    let (whole, same) = uniform_analysis(p, st, all, per_lane);
+    let per_lane_set: HashSet<Value> = per_lane.iter().copied().collect();
     let mut def: HashMap<Value, usize> = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
         def.extend(block.phis.iter().map(|phi| (phi.value, b)));
         def.extend(block.insts.iter().flat_map(|i| i.writes.iter().map(move |w| (w.1, b))));
-    }
-    let mut changed = !tainted.is_empty();
-    while changed {
-        changed = false;
-        for block in &p.blocks {
-            for phi in &block.phis {
-                if scalar(phi.reg) && phi.args.iter().any(|a| tainted.contains(a)) {
-                    changed |= tainted.insert(phi.value);
-                }
-            }
-            for inst in &block.insts {
-                if inst.reads.iter().any(|r| scalar(r.0) && tainted.contains(&r.1)) {
-                    for w in inst.writes.iter().filter(|w| scalar(w.0)) {
-                        changed |= tainted.insert(w.1);
-                    }
-                }
-            }
-        }
     }
     // The blocks that can run after block `from` before one of `walls` runs again (the walls
     // themselves where reached).
@@ -657,7 +897,9 @@ pub(crate) fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: 
             for phi in &block.phis {
                 if !matches!(phi.reg, Reg::V(_))
                     || sites.contains_key(&phi.value)
-                    || !block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false))
+                    || per_lane_set.contains(&phi.value)
+                    || !whole.get(b).copied().unwrap_or(false)
+                    || !block.preds.iter().all(|&q| whole.get(q).copied().unwrap_or(false))
                     || !phi.args.iter().all(|a| sites.contains_key(a))
                 {
                     continue;
@@ -689,9 +931,8 @@ pub(crate) fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: 
                 if out.evals.contains(&(b, i)) {
                     continue;
                 }
-                // (scalars: the wave's own, and no lane mask but EXEC)
-                if inst.reads.iter().any(|&(r, x)| scalar(r) && (tainted.contains(&x) || is_mask(x)))
-                    || inst.writes.iter().any(|w| !matches!(w.0, Reg::V(_)))
+                if inst.reads.iter().any(|&(r, x)| scalar(r) && (!same.contains(&x) || is_mask(x)))
+                    || inst.writes.iter().any(|&(r, w)| !matches!(r, Reg::V(_)) || per_lane_set.contains(&w))
                     || inst.writes.is_empty()
                 {
                     continue;
@@ -705,15 +946,15 @@ pub(crate) fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: 
                             && matches!(v.dst, Some(Operand::Vector { dwords: 1, .. }))
                             && v.src.iter().all(|op| match *op {
                                 Operand::Vector { reg, dwords } => dwords == 1 && made_at(reg, &sites, &covers),
-                                Operand::Scalar { .. } | Operand::Const(_) | Operand::Literal(_) => true,
-                                _ => false,
+                                _ => scalar_op_uniform(inst, op, &same, st, false),
                             })
                     }
-                    Fields::Buffer { addr, soffset, offen, idxen, lds, tfe, .. } => {
+                    Fields::Buffer { addr, rsrc, soffset, offen, idxen, lds, tfe, .. } => {
                         name.starts_with("buffer_load_")
                             && !lds
                             && !tfe
-                            && matches!(soffset, Operand::Scalar { .. } | Operand::Const(_))
+                            && scalar_op_uniform(inst, rsrc, &same, st, false)
+                            && scalar_op_uniform(inst, soffset, &same, st, false)
                             && match *addr {
                                 Operand::Vector { reg, dwords } if *offen || *idxen => {
                                     (0..dwords).all(|k| made_at(reg + k, &sites, &covers))
@@ -721,8 +962,9 @@ pub(crate) fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: 
                                 _ => true,
                             }
                     }
-                    Fields::Image { addr, .. } => {
+                    Fields::Image { addr, rsrc, .. } => {
                         matches!(name, "image_load" | "image_load_mip")
+                            && scalar_op_uniform(inst, rsrc, &same, st, false)
                             && addr.iter().all(|op| match *op {
                                 Operand::Vector { reg, dwords } => (0..dwords).all(|k| made_at(reg + k, &sites, &covers)),
                                 _ => false,

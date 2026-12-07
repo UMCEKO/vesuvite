@@ -171,6 +171,8 @@ pub(super) fn load_prepared_raw_vec(
         return vec![load_prepared_raw_u32(ctx, prepared, byte_off)];
     }
     if count > 4 {
+        // Pre-clamp base so adding 4 * done cannot wrap negative/OOB byte_off in u32.
+        let base = emit_umin_u32_c(ctx, byte_off, RAW_OFFSET_CLAMP);
         let mut out = Vec::with_capacity(count as usize);
         let mut done = 0u32;
         while done < count {
@@ -178,7 +180,7 @@ pub(super) fn load_prepared_raw_vec(
             let at = if done == 0 {
                 byte_off
             } else {
-                emit_u32_bin_c(ctx, op::I_ADD, byte_off, 4 * done)
+                emit_u32_bin_c(ctx, op::I_ADD, base, 4 * done)
             };
             out.extend(load_prepared_raw_vec(ctx, prepared, at, chunk));
             done += chunk;
@@ -241,13 +243,15 @@ pub(super) fn store_raw_vec(ctx: &mut LowerCtx<'_>, target: RawTarget, byte_off:
         return;
     }
     if vals.len() > 4 {
+        // Pre-clamp base so adding 4 * done cannot wrap negative/OOB byte_off in u32.
+        let base = emit_umin_u32_c(ctx, byte_off, RAW_OFFSET_CLAMP);
         let mut done = 0usize;
         while done < vals.len() {
             let chunk = (vals.len() - done).min(4);
             let at = if done == 0 {
                 byte_off
             } else {
-                emit_u32_bin_c(ctx, op::I_ADD, byte_off, 4 * done as u32)
+                emit_u32_bin_c(ctx, op::I_ADD, base, 4 * done as u32)
             };
             store_raw_vec(ctx, target, at, &vals[done..done + chunk]);
             done += chunk;
@@ -657,4 +661,225 @@ pub(super) fn store_texel_buffer(
     ctx.b.require_cap(cap::STORAGE_IMAGE_WRITE_WITHOUT_FORMAT);
     let img = load_set0_image(ctx, BIND_STORAGE_TEXEL, key, slot, non_uniform);
     ctx.b.emit(ctx.cur, op::IMAGE_WRITE, &[img, coord, texel]);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::dxbc::Container;
+    use crate::emit_spirv::tests::{minimal_osg1_dxbc, run_spirv_val, with_host_wave32};
+    use crate::emit_spirv::{SpirvOptions, translate_spirv_built, validate_spirv};
+    use crate::native::{ComputeIo, NativeProgram, RootParam, StageIo};
+
+    fn build_b6_cs(words: &[u32]) -> NativeProgram {
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 0,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 0,
+                    user_data: 2,
+                    slot: 0,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                threads: [64, 1, 1],
+                rsrc2: 0,
+            }),
+            code,
+        }
+    }
+
+    #[test]
+    fn b6_s_buffer_load_dwordx8_negative_offset_clamps_without_wrap() {
+        let dxbc = minimal_osg1_dxbc();
+        let c = Container::parse(&dxbc).expect("parse minimal dxbc");
+        let words: &[u32] = &[
+            0xbe84_0300,
+            0xbe85_0301,
+            0xbe86_03c1,
+            0xbe87_03ff,
+            0x0002_7000,
+            (0x3d << 26) | (0x0b << 18) | (8 << 6) | (4 >> 1),
+            (125 << 25) | ((-16i32 as u32) & 0x1f_ffff),
+            (0x25 << 25) | (1 << 17) | (0 << 9) | 8,
+            (0x25 << 25) | (2 << 17) | (0 << 9) | 12,
+            (0x37 << 26) | (0x1d << 18) | (2 << 14),
+            (2 << 16) | (1 << 8),
+            0xbf81_0000,
+        ];
+        for wave32 in [true, false] {
+            with_host_wave32(wave32, || {
+                let nat = build_b6_cs(words);
+                let p = crate::spill::build(&nat).expect("build b6 neg offset ir");
+                let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                    .expect("translate b6 neg offset shader");
+                let spv = &sh.spirv;
+                let mut void_ty = 0u32;
+                let mut u32_ty = 0u32;
+                let mut main_id = 0u32;
+                let mut u32_consts: HashMap<u32, u32> = HashMap::new();
+                let mut in_main = false;
+                let mut load_calls = 0usize;
+                let mut i = 5usize;
+                while i < spv.len() {
+                    let wc = (spv[i] >> 16) as usize;
+                    let opc = (spv[i] & 0xffff) as u16;
+                    if opc == op::TYPE_VOID && wc >= 2 {
+                        void_ty = spv[i + 1];
+                    } else if opc == op::TYPE_INT && wc >= 4 && spv[i + 2] == 32 && spv[i + 3] == 0
+                    {
+                        u32_ty = spv[i + 1];
+                    } else if opc == op::CONSTANT && wc == 4 && spv[i + 1] == u32_ty {
+                        u32_consts.insert(spv[i + 2], spv[i + 3]);
+                    } else if opc == op::ENTRY_POINT && wc >= 3 {
+                        main_id = spv[i + 2];
+                    } else if opc == op::FUNCTION && wc >= 3 {
+                        in_main = spv[i + 2] == main_id;
+                    } else if opc == op::FUNCTION_END {
+                        in_main = false;
+                    } else if in_main && opc == op::FUNCTION_CALL && wc >= 7 && spv[i + 1] != void_ty
+                    {
+                        load_calls += 1;
+                        assert_eq!(
+                            u32_consts.get(&spv[i + 6]),
+                            Some(&RAW_OFFSET_CLAMP),
+                            "wave32={wave32}: s_buffer_load_dwordx8 at -16 must clamp all chunks to RAW_OFFSET_CLAMP without wrapping to 0"
+                        );
+                    }
+                    i += wc;
+                }
+                assert!(load_calls >= 1, "expected at least one BDA load call in main");
+                validate_spirv(spv).expect("self-validate b6 neg offset spirv");
+                run_spirv_val(spv);
+            });
+        }
+
+        let dyn_words: &[u32] = &[
+            0xbe84_0300,
+            0xbe85_0301,
+            0xbe86_03c1,
+            0xbe87_03ff,
+            0x0002_7000,
+            (0x3d << 26) | (0x08 << 18) | (16 << 6) | (4 >> 1),
+            125 << 25,
+            (0x3d << 26) | (0x0b << 18) | (8 << 6) | (4 >> 1),
+            16 << 25,
+            (0x25 << 25) | (1 << 17) | (0 << 9) | 8,
+            (0x25 << 25) | (2 << 17) | (0 << 9) | 12,
+            (0x37 << 26) | (0x1d << 18) | (2 << 14),
+            (2 << 16) | (1 << 8),
+            0xbf81_0000,
+        ];
+        with_host_wave32(true, || {
+            let nat = build_b6_cs(dyn_words);
+            let p = crate::spill::build(&nat).expect("build b6 dyn offset ir");
+            let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                .expect("translate b6 dyn offset shader");
+            let spv = &sh.spirv;
+            let mut void_ty = 0u32;
+            let mut u32_ty = 0u32;
+            let mut main_id = 0u32;
+            let mut u32_consts: HashMap<u32, u32> = HashMap::new();
+            let mut umin_args: HashMap<u32, (u32, u32)> = HashMap::new();
+            let mut iadd_args: HashMap<u32, (u32, u32)> = HashMap::new();
+            let mut in_main = false;
+            let mut saw_clamped_chunk1 = false;
+            let mut i = 5usize;
+            while i < spv.len() {
+                let wc = (spv[i] >> 16) as usize;
+                let opc = (spv[i] & 0xffff) as u16;
+                if opc == op::TYPE_VOID && wc >= 2 {
+                    void_ty = spv[i + 1];
+                } else if opc == op::TYPE_INT && wc >= 4 && spv[i + 2] == 32 && spv[i + 3] == 0 {
+                    u32_ty = spv[i + 1];
+                } else if opc == op::CONSTANT && wc == 4 && spv[i + 1] == u32_ty {
+                    u32_consts.insert(spv[i + 2], spv[i + 3]);
+                } else if opc == op::ENTRY_POINT && wc >= 3 {
+                    main_id = spv[i + 2];
+                } else if opc == op::FUNCTION && wc >= 3 {
+                    in_main = spv[i + 2] == main_id;
+                } else if opc == op::FUNCTION_END {
+                    in_main = false;
+                } else if in_main {
+                    if opc == op::EXT_INST && wc == 7 && spv[i + 4] == glsl_op::U_MIN {
+                        umin_args.insert(spv[i + 2], (spv[i + 5], spv[i + 6]));
+                    } else if opc == op::I_ADD && wc == 5 {
+                        iadd_args.insert(spv[i + 2], (spv[i + 3], spv[i + 4]));
+                    } else if opc == op::FUNCTION_CALL && wc >= 7 && spv[i + 1] != void_ty {
+                        let off_id = spv[i + 6];
+                        if let Some(&(a, b)) = umin_args.get(&off_id) {
+                            let inner = if u32_consts.get(&b) == Some(&RAW_OFFSET_CLAMP) {
+                                Some(a)
+                            } else if u32_consts.get(&a) == Some(&RAW_OFFSET_CLAMP) {
+                                Some(b)
+                            } else {
+                                None
+                            };
+                            if let Some(add_id) = inner
+                                && let Some(&(x, y)) = iadd_args.get(&add_id)
+                            {
+                                let base_is_clamped = (u32_consts.get(&y) == Some(&16)
+                                    && umin_args.contains_key(&x))
+                                    || (u32_consts.get(&x) == Some(&16)
+                                        && umin_args.contains_key(&y));
+                                assert!(
+                                    base_is_clamped,
+                                    "dynamic s_buffer_load_dwordx8 chunk 1 must add 16 to pre-clamped base"
+                                );
+                                saw_clamped_chunk1 = true;
+                            }
+                        }
+                    }
+                }
+                i += wc;
+            }
+            assert!(
+                saw_clamped_chunk1,
+                "expected dynamic s_buffer_load_dwordx8 chunk 1 with pre-clamped base + 16"
+            );
+            validate_spirv(spv).expect("self-validate b6 dyn offset spirv");
+            run_spirv_val(spv);
+        });
+    }
 }

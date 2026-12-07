@@ -241,14 +241,21 @@ pub(super) fn lower_made_instruction(
         };
         ctx.made.insert(w, x);
         if let Some(g) = guard {
-            let o = inst.read(reg);
-            let was_read = o.is_some_and(|v| ctx.read_vals.contains(&v));
-            let old = o
-                .and_then(|v| ctx.u32_of(v).ok())
+            let old = inst
+                .read(reg)
+                .and_then(|v| {
+                    let was_read = ctx.read_vals.contains(&v);
+                    match ctx.u32_of(v) {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            if !was_read {
+                                ctx.read_vals.remove(&v);
+                            }
+                            None
+                        }
+                    }
+                })
                 .unwrap_or_else(|| ctx.b.const_u32(0));
-            if let Some(v) = o.filter(|_| !was_read) {
-                ctx.read_vals.remove(&v);
-            }
             let u32_ty = ctx.b.ty_u32();
             let sel = ctx.b.emit_res(ctx.cur, op::SELECT, u32_ty, &[g, x, old]);
             ctx.vals.insert(w, SVal::U32(sel));

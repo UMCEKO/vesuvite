@@ -283,10 +283,20 @@ impl<'a> Lower<'a> {
             }
             _ => Default::default(),
         };
+        let per_lane: Vec<Value> = match &exchange {
+            Some((_, false, _)) if !LOCAL_WAVES.get() => x
+                .res
+                .waterfall
+                .reads
+                .iter()
+                .chain(&own_bits.totals)
+                .chain(&own_bits.alike)
+                .copied()
+                .collect(),
+            _ => Vec::new(),
+        };
         let made_of = match &exchange {
             Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
-                let mut per_lane = x.res.waterfall.reads.clone();
-                per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
                 scalar_made(p, x.st, all, &per_lane)
             }
             _ => Made::default(),
@@ -367,7 +377,7 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all, &per_lane),
                 _ => HashSet::new(),
             },
             whole_blocks: std::cell::OnceCell::new(),

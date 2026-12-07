@@ -62,7 +62,8 @@ pub(super) fn emit_spirv_with_retries(
                     }
                 }
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = widen_spirv(c, native, p, true, opts);
+                    let again =
+                        dxil_lower::with_console_branches(|| widen_spirv(c, native, p, true, opts));
                     if done(&again) {
                         return again;
                     }

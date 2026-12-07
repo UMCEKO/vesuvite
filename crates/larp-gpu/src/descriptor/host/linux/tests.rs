@@ -123,16 +123,15 @@ fn freed_unmade_buffer_slot_is_removed_from_buffer_slots() {
 }
 
 #[test]
-fn compact_vulkan_view_heap_layout_lifts_title_end_without_overlap() {
+fn compact_vulkan_view_heap_layout_reserves_128k_singles_without_overlap() {
     let view_slots = 524_288u32;
     assert!(view_slots <= 524_288);
     let (singles, staged) = region_sizes(view_slots);
     let end = title_end(view_slots);
-    assert_eq!(singles, COMPACT_SINGLES);
-    assert_eq!(singles, 32_768);
+    assert_eq!(singles, SINGLES);
+    assert_eq!(singles, 131_072);
     assert_eq!(staged, 4_096);
-    assert_eq!(end, 487_422);
-    assert!(end >= 480_000);
+    assert_eq!(end, 389_118);
     let title_null = end;
     let dynamic_base = end + 1;
     let staged_base = dynamic_base + singles;

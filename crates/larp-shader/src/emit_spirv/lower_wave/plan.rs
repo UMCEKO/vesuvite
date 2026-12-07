@@ -142,22 +142,32 @@ pub(in crate::emit_spirv) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
                                     exchange_dwords += 2 * pairs * console_waves;
                                     exchange_pairs = pairs;
                                     if group > 32 {
-                                        split_facts.uniform =
-                                            dxil_lower::lane_uniform(ctx.p, ctx.st, &all_lanes);
                                         let own_bits = crate::emit::own_bits::find(ctx.p, ctx.st);
                                         let mut per_lane = ctx.res.waterfall.reads.clone();
                                         per_lane.extend(
-                                            own_bits.totals.iter().chain(&own_bits.alike).copied(),
+                                            own_bits
+                                                .totals
+                                                .iter()
+                                                .chain(&own_bits.alike)
+                                                .copied(),
                                         );
-                                        let made = dxil_lower::scalar_made(
+                                        split_facts.uniform = dxil_lower::lane_uniform(
                                             ctx.p,
                                             ctx.st,
                                             &all_lanes,
                                             &per_lane,
                                         );
+                                        if dxil_lower::console_branches() {
+                                            let made = dxil_lower::scalar_made(
+                                                ctx.p,
+                                                ctx.st,
+                                                &all_lanes,
+                                                &per_lane,
+                                            );
+                                            split_facts.made_of = prune_made(ctx.p, made);
+                                        }
                                         split_facts.own_alike = own_bits.alike;
                                         split_facts.own_totals = own_bits.totals;
-                                        split_facts.made_of = prune_made(ctx.p, made);
                                     }
                                 }
                             }

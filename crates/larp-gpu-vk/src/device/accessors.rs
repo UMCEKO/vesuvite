@@ -298,8 +298,14 @@ impl VkDevice {
         let _ = unsafe { du.set_debug_utils_object_name(&info) };
     }
 
-    pub fn emit_breadcrumb(&self, cmd: vk::CommandBuffer, in_rendering: bool, label: &str) {
-        let id = self.diag.next_marker(label);
+    pub fn emit_breadcrumb_for_cmd(
+        &self,
+        cmd: vk::CommandBuffer,
+        cmd_raw: u64,
+        in_rendering: bool,
+        label: &str,
+    ) -> u32 {
+        let id = self.diag.next_marker_for_cmd(cmd_raw, label);
         if let Some(cp) = self.ext_diag_checkpoints.as_ref() {
             unsafe {
                 cp.cmd_set_checkpoint(cmd, (id as usize) as *const std::ffi::c_void);
@@ -314,6 +320,11 @@ impl VkDevice {
                 }
             }
         }
+        id
+    }
+
+    pub fn emit_breadcrumb(&self, cmd: vk::CommandBuffer, in_rendering: bool, label: &str) -> u32 {
+        self.emit_breadcrumb_for_cmd(cmd, cmd.as_raw(), in_rendering, label)
     }
 
     pub fn dump_gpu_hang_diagnostics(&self) {
@@ -324,6 +335,7 @@ impl VkDevice {
             .label_for(last_id)
             .unwrap_or_else(|| "<none>".to_string());
         let host_id = self.diag.read_host_marker();
+        let host_cmd_raw = self.diag.cmd_for(host_id).unwrap_or(0);
         let host_label = self
             .diag
             .label_for(host_id)
@@ -333,10 +345,30 @@ impl VkDevice {
             last_marker_id = last_id,
             last_marker_label = %last_label,
             host_marker_id = host_id,
-            host_marker_label = %host_label,
+            host_cmd_raw = format_args!("{host_cmd_raw:#x}"),
+            host_label = %host_label,
+            clamp_hits = self.diag.clamp_hit_count(),
             device_lost = self.diag.is_device_lost(),
             "vk gpu hang diagnostics"
         );
+        if host_cmd_raw != 0 {
+            for (marker_id, label) in self.diag.recent_for_cmd(host_cmd_raw, host_id, 32) {
+                tracing::error!(
+                    cmd_raw = format_args!("{host_cmd_raw:#x}"),
+                    marker_id,
+                    label = %label,
+                    "vk diag recent marker on host cmdlist"
+                );
+            }
+            for (marker_id, label) in self.diag.pending_for_cmd(host_cmd_raw, host_id, last_id, 8) {
+                tracing::error!(
+                    cmd_raw = format_args!("{host_cmd_raw:#x}"),
+                    marker_id,
+                    label = %label,
+                    "vk diag pending marker on host cmdlist"
+                );
+            }
+        }
         if host_id > 0 && last_id > host_id {
             let end = last_id.min(host_id.saturating_add(8));
             for next_id in (host_id + 1)..=end {
@@ -350,6 +382,20 @@ impl VkDevice {
                     "vk diag pending marker after host breadcrumb"
                 );
             }
+        }
+        for tap in self.diag.collect_indirect_taps(host_id, host_cmd_raw) {
+            let [x, y, z] = tap.words;
+            tracing::error!(
+                marker_id = tap.marker_id,
+                cmd_raw = format_args!("{:#x}", tap.cmd_raw),
+                kind = tap.kind,
+                arg_va = format_args!("{:#x}", tap.arg_va),
+                arg_off = format_args!("{:#x}", tap.arg_offset),
+                max = tap.max_count,
+                raw = format_args!("[{x:#x}, {y:#x}, {z:#x}]"),
+                dec = format_args!("[{x}, {y}, {z}]"),
+                "vk diag indirect tap"
+            );
         }
         if let Some(cp) = self.ext_diag_checkpoints.as_ref() {
             self.dump_queue_checkpoints(cp, "graphics", &self.graphics_queue);

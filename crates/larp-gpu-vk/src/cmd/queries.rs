@@ -179,7 +179,8 @@ impl CmdManager {
             return;
         };
         self.end_rendering_slot(&mut slot);
-        self.emit_slot_breadcrumb(&slot, &format!("cmd_end({:?})", slot.queue));
+        let label = queue_end_label(slot.queue);
+        self.emit_slot_breadcrumb(&mut slot, label);
         unsafe {
             self.device.raw.cmd_copy_query_pool_results(
                 slot.buf,
@@ -231,11 +232,11 @@ impl CmdManager {
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
-        let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         if !slot.is_open {
             return;
         }
-        self.emit_slot_breadcrumb(&slot, name);
+        self.emit_slot_breadcrumb(&mut slot, name);
         let Some(ext) = self.device.ext_debug_utils.as_ref() else {
             return;
         };
