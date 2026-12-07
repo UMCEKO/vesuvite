@@ -390,27 +390,9 @@ pub(super) fn requested_frame_set_count(
     frame_latency_env: Option<&str>,
     sync_mode_env: Option<&str>,
 ) -> u32 {
-    if let Some(raw) = frame_latency_env.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(lat) = raw.parse::<u32>()
-    {
-        return match lat {
-            0 => 1,
-            1 => 2,
-            _ => 3,
-        };
-    }
-    if let Some(mode) = sync_mode_env.map(str::trim).filter(|s| !s.is_empty()) {
-        if mode.eq_ignore_ascii_case("present0") {
-            return 1;
-        }
-        if mode.eq_ignore_ascii_case("present1") {
-            return 2;
-        }
-        if mode.eq_ignore_ascii_case("ring") {
-            return 3;
-        }
-    }
-    1
+    larp_gpu_abi::requested_frame_latency(frame_latency_env, sync_mode_env)
+        .saturating_add(1)
+        .min(3)
 }
 
 pub(super) fn total_bindings_per_set(view_slots: u32, sampler_slots: u32, accel_count: u32) -> u64 {

@@ -151,6 +151,13 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
 }
 
+/// `LARP_VK_BARRIER_NARROW=1`, off unless set.
+#[cfg(target_os = "linux")]
+fn barrier_narrow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_VK_BARRIER_NARROW").is_some_and(|v| v == "1"))
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -176,8 +183,18 @@ impl Read {
     /// keep their syncs, which order, and name any access before and
     /// after.
     pub(super) fn host_access(&mut self) {
+        #[cfg(target_os = "linux")]
+        let narrow = barrier_narrow_on();
+        #[cfg(not(target_os = "linux"))]
+        let narrow = false;
+        self.host_access_with(narrow);
+    }
+
+    /// [`Read::host_access`] with `narrow` given: kept entries keep their exact access, except shading-rate ones.
+    pub(super) fn host_access_with(&mut self, narrow: bool) {
         for g in &mut self.kept {
-            if !g.global_takes() {
+            let shading_rate = (g.access[0] | g.access[1]) & ACCESS_SHADING_RATE_SOURCE != 0;
+            if !g.global_takes() && (!narrow || shading_rate) {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 self.any_access += 1;
             }

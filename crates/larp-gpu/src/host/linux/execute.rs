@@ -1,6 +1,68 @@
 #[allow(unused_imports)]
 use super::*;
 
+const ASYNC_PROBE_WINDOW: u64 = 600;
+
+#[derive(Default)]
+struct AsyncProbeQueue {
+    submits: AtomicU64,
+    lists: AtomicU64,
+    exec_us: AtomicU64,
+}
+
+#[derive(Default)]
+struct AsyncProbe {
+    ticks: AtomicU64,
+    queues: [AsyncProbeQueue; 2],
+}
+
+fn async_probe() -> &'static AsyncProbe {
+    static PROBE: OnceLock<AsyncProbe> = OnceLock::new();
+    PROBE.get_or_init(AsyncProbe::default)
+}
+
+fn async_probe_note(queue: usize, lists: usize, started: Instant) {
+    let probe = async_probe();
+    let slot = &probe.queues[usize::from(queue == crate::queues::COMPUTE)];
+    slot.submits.fetch_add(1, Ordering::Relaxed);
+    slot.lists.fetch_add(lists as u64, Ordering::Relaxed);
+    slot.exec_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let tick = probe.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+    if tick % ASYNC_PROBE_WINDOW != 0 {
+        return;
+    }
+    let take = |q: &AsyncProbeQueue| {
+        (
+            q.submits.swap(0, Ordering::Relaxed),
+            q.lists.swap(0, Ordering::Relaxed),
+            q.exec_us.swap(0, Ordering::Relaxed),
+        )
+    };
+    let (gfx_submits, gfx_lists, gfx_us) = take(&probe.queues[0]);
+    let (cmp_submits, cmp_lists, cmp_us) = take(&probe.queues[1]);
+    if cmp_submits > 0 {
+        tracing::info!(
+            window_submits = ASYNC_PROBE_WINDOW,
+            gfx_submits,
+            gfx_lists,
+            gfx_exec_us = gfx_us,
+            cmp_submits,
+            cmp_lists,
+            cmp_exec_us = cmp_us,
+            "async-compute probe (host queue COMPUTE vs GRAPHICS, CPU execute time)"
+        );
+    } else {
+        tracing::debug!(
+            window_submits = ASYNC_PROBE_WINDOW,
+            gfx_submits,
+            gfx_lists,
+            gfx_exec_us = gfx_us,
+            cmp_submits = 0u64,
+            "async-compute probe: no compute-queue lists in window"
+        );
+    }
+}
+
 impl Host {
     pub(super) fn settle_hazards_before_prepare(&self, lists: &[&HostList]) {
         let (mut wait_fence, mut wait_reaping, active) = {
@@ -143,21 +205,26 @@ impl Host {
         if lists.is_empty() {
             return;
         }
+        let t0 = Instant::now();
         self.execute_inner(ExecBatch::Borrowed(lists));
+        async_probe_note(crate::queues::GRAPHICS, lists.len(), t0);
     }
 
     pub(crate) fn execute_late(
         &self,
         lists: Vec<crate::list::Detached>,
         order: Vec<usize>,
-        _queue: usize,
+        queue: usize,
         _after: [u64; 2],
     ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
         }
+        let n = order.len();
+        let t0 = Instant::now();
         self.execute_inner(ExecBatch::Detached(lists, order));
+        async_probe_note(queue, n, t0);
     }
 
     pub(super) fn execute_inner(&self, batch: ExecBatch<'_>) {

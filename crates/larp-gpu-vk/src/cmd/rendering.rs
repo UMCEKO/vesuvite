@@ -1,4 +1,64 @@
 use super::*;
+use std::sync::atomic::AtomicU64;
+
+const UAV_CLASS_NAMES: [&str; 6] = [
+    "rp",
+    "copy_q",
+    "compute_q",
+    "direct_cs",
+    "direct_gfx",
+    "direct_none",
+];
+const UAV_PROBE_LOG_INTERVAL_MS: u64 = 5000;
+static UAV_GLOBAL_BY_CLASS: [AtomicU64; UAV_CLASS_NAMES.len()] =
+    [const { AtomicU64::new(0) }; UAV_CLASS_NAMES.len()];
+static UAV_BUFFER_TOTAL: AtomicU64 = AtomicU64::new(0);
+static UAV_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+// Approximate: bound_* persist after a pass ends, so direct_* classes are a best guess.
+fn uav_stage_class(slot: &CmdListSlot) -> usize {
+    if slot.rendering_active {
+        0
+    } else if slot.queue == QueueKind::Copy {
+        1
+    } else if slot.queue == QueueKind::Compute {
+        2
+    } else if slot.bound_compute.is_some() {
+        3
+    } else if slot.bound_gfx.is_some() {
+        4
+    } else {
+        5
+    }
+}
+
+fn log_uav_probe_throttled() {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let last = UAV_LAST_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) < UAV_PROBE_LOG_INTERVAL_MS
+        || UAV_LAST_LOG_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let mut global_total = 0u64;
+    let mut by_class = String::new();
+    for (name, counter) in UAV_CLASS_NAMES.iter().zip(&UAV_GLOBAL_BY_CLASS) {
+        let n = counter.load(Ordering::Relaxed);
+        global_total += n;
+        by_class.push_str(&format!(" {name}={n}"));
+    }
+    tracing::info!(
+        target: "larp_gpu_vk::cmd",
+        "vk_uav_probe: uav_global={global_total} uav_buffer={}{by_class}",
+        UAV_BUFFER_TOTAL.load(Ordering::Relaxed)
+    );
+}
 
 impl CmdManager {
     pub(super) fn end_rendering_slot(&self, slot: &mut CmdListSlot) {
@@ -564,10 +624,14 @@ impl CmdManager {
                 vk::AccessFlags2::empty()
             };
         let mut skipped_copy_img = false;
+        let probe_class = crate::prof::stats_enabled().then(|| uav_stage_class(&slot));
+        let mut probe_global = 0u64;
+        let mut probe_buffer = 0u64;
         for b in barriers {
             match *b {
                 LegacyBarrier::Uav { buffer: None } => {
                     has_uav = true;
+                    probe_global += 1;
                     let (ss, sa) = mask_for_queue(uav_src_stage, uav_src_access, is_copy);
                     let (ds, da) = mask_for_queue(uav_dst_stage, uav_dst_access, is_copy);
                     slot.scratch_mem_barriers.push(
@@ -581,6 +645,7 @@ impl CmdManager {
                 LegacyBarrier::Uav { buffer: Some(id) } => {
                     if let Some(entry) = self.resources.get_buffer(id) {
                         has_uav = true;
+                        probe_buffer += 1;
                         let (ss, sa) = mask_for_queue(uav_src_stage, uav_src_access, is_copy);
                         let (ds, da) = mask_for_queue(uav_dst_stage, uav_dst_access, is_copy);
                         slot.scratch_buf_barriers.push(
@@ -697,6 +762,17 @@ impl CmdManager {
                         );
                     }
                 }
+            }
+        }
+        if let Some(class) = probe_class {
+            if probe_global != 0 {
+                UAV_GLOBAL_BY_CLASS[class].fetch_add(probe_global, Ordering::Relaxed);
+            }
+            if probe_buffer != 0 {
+                UAV_BUFFER_TOTAL.fetch_add(probe_buffer, Ordering::Relaxed);
+            }
+            if probe_global != 0 || probe_buffer != 0 {
+                log_uav_probe_throttled();
             }
         }
         if slot.scratch_mem_barriers.is_empty()

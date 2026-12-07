@@ -339,7 +339,7 @@ pub(crate) fn line(frames: f64) {
         v[REPEAT_COMPARED],
         v[REPEAT_DIFFERENT],
     );
-    let [highest, past] = crate::descriptor::DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
+    let [highest, past] = crate::descriptor::host::DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
     tracing::debug!(
         "  title slots device calls wrote, since the start: the highest {} (the host's title slots end at {}), {past} writes at or past that end",
         highest.saturating_sub(1),
