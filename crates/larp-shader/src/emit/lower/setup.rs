@@ -3,18 +3,13 @@ use super::*;
 impl<'a> Lower<'a> {
     pub(super) fn new(
         x: &'a Parts<'a>,
+        fixed: &'a Fixed<'a>,
         bad: &'a HashMap<Value, Why>,
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
     ) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -40,10 +35,6 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -124,7 +115,7 @@ impl<'a> Lower<'a> {
                     }
                     let every = match &alike {
                         Some(a) => Some(a.all.clone()),
-                        None => all_lane_blocks(x.st),
+                        None => fixed.whole_blocks(x.st).map(<[bool]>::to_vec),
                     };
                     if let Some(all) = every {
                         let within = |blocks: &[bool]| {
@@ -224,7 +215,7 @@ impl<'a> Lower<'a> {
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
-            if group > 32 && crate::ir::gone_on() && !crate::ir::left(p).is_empty() {
+            if group > 32 && !fixed.left.is_empty() {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
@@ -319,14 +310,14 @@ impl<'a> Lower<'a> {
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
-            phi_at,
-            readers: Readers::of(p, x.res),
+            phi_at: &fixed.phi_at,
+            readers: &fixed.readers,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
-            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
             half_views: Default::default(),
@@ -335,29 +326,10 @@ impl<'a> Lower<'a> {
             slot_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
-            descriptors: x
-                .res
-                .descriptors
-                .iter()
-                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-                .collect(),
-            scalar: x.res.scalar.iter().copied().collect(),
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
-                // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
-                // starts. Approximate for those other bits (P0 + i P10 on the console); a
-                // first half only the second half reads is gone before lowering.
-                for (_, i) in &x.io.interps {
-                    if let Interp::Interpolated { first, .. } = i {
-                        for s in first {
-                            m.entry(*s).or_insert(i);
-                        }
-                    }
-                }
-                m
-            },
+            descriptors: &fixed.descriptors,
+            scalar: &fixed.scalar,
+            exports: &fixed.exports,
+            interps: &fixed.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
@@ -366,7 +338,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            writes_uavs: fixed.writes_uavs,
             src0: None,
             console_lanes,
             split_lds,
@@ -380,7 +352,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all, &per_lane),
                 _ => HashSet::new(),
             },
-            whole_blocks: std::cell::OnceCell::new(),
+            whole_blocks: &fixed.whole_blocks,
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: std::cell::Cell::new(false),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
@@ -394,7 +366,7 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -403,18 +375,7 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &fixed.def_block,
             cur_ir: 0,
             cur_site: (0, 0),
             made_of,
@@ -434,13 +395,13 @@ impl<'a> Lower<'a> {
             abort: None,
             rules: super::super::by_hash::current(),
             meets: Vec::new(),
-            every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
+            every: &fixed.every,
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
-            left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
+            left: fixed.left.clone(),
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
             gone: HashMap::new(),
@@ -451,7 +412,7 @@ impl<'a> Lower<'a> {
             gone_own: None,
             span: None,
             live_guards: HashMap::new(),
-            round16: round16(p),
+            round16: &fixed.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
         }

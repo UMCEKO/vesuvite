@@ -2,7 +2,15 @@ use super::*;
 
 impl SpvBuilder {
     pub fn finish(mut self, block_order: &[BlockId]) -> (Vec<u32>, SpirvCapabilities) {
-        let block_order = super::super::opt::optimize(&mut self, block_order);
+        let order = self.optimize_order(block_order);
+        self.serialize(&order)
+    }
+
+    pub fn optimize_order(&mut self, block_order: &[BlockId]) -> Vec<BlockId> {
+        super::super::opt::optimize(self, block_order)
+    }
+
+    pub fn serialize(mut self, block_order: &[BlockId]) -> (Vec<u32>, SpirvCapabilities) {
         let void_ty = self.ty_void();
         let fn_ty = self.ty(TypeKey::Function {
             ret: void_ty,

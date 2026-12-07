@@ -1,57 +1,5 @@
 use super::*;
 
-impl Readers {
-    pub(super) fn of(p: &Program, res: &Resources) -> Self {
-        let mut r = Readers {
-            phis: HashMap::new(),
-            insts: HashMap::new(),
-            taken: HashMap::new(),
-        };
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for &a in &phi.args {
-                    r.phis.entry(a).or_default().push(phi.value);
-                }
-            }
-            for (i, at) in block.insts.iter().enumerate() {
-                for &(_, v) in &at.reads {
-                    r.insts.entry(v).or_default().push((b, i));
-                }
-            }
-        }
-        for d in &res.descriptors {
-            for leaf in d.source.leaves() {
-                if let Source::Loaded { load, .. } | Source::Fetched { load, .. } = leaf {
-                    r.taken.entry(*load).or_default().insert(d.site);
-                }
-            }
-        }
-        r
-    }
-
-    #[cfg(test)]
-    pub(in crate::emit) fn from_program(p: &Program) -> Self {
-        let mut r = Readers {
-            phis: HashMap::new(),
-            insts: HashMap::new(),
-            taken: HashMap::new(),
-        };
-        for (b, block) in p.blocks.iter().enumerate() {
-            for phi in &block.phis {
-                for &a in &phi.args {
-                    r.phis.entry(a).or_default().push(phi.value);
-                }
-            }
-            for (i, at) in block.insts.iter().enumerate() {
-                for &(_, v) in &at.reads {
-                    r.insts.entry(v).or_default().push((b, i));
-                }
-            }
-        }
-        r
-    }
-}
-
 pub(in crate::emit) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, depth: u32) -> bool {
     let Some(sites) = readers.insts.get(&v) else {
         return false;

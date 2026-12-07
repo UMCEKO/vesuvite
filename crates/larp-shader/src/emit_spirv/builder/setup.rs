@@ -110,6 +110,43 @@ impl SpvBuilder {
         }
     }
 
+    pub fn set_exec_mode(&mut self, mode: u32, operands: &[u32]) {
+        match self.exec_modes.iter_mut().find(|(m, _)| *m == mode) {
+            Some(entry) => entry.1 = operands.to_vec(),
+            None => self.exec_modes.push((mode, operands.to_vec())),
+        }
+    }
+
+    pub fn exec_mode_operands(&self, mode: u32) -> Option<&[u32]> {
+        self.exec_modes
+            .iter()
+            .find(|(m, _)| *m == mode)
+            .map(|(_, operands)| operands.as_slice())
+    }
+
+    pub fn u32_const_value(&self, id: SpvId) -> Option<u32> {
+        self.u32_consts.get(&id).copied()
+    }
+
+    pub fn is_bda_load_fn(&self, id: SpvId) -> bool {
+        self.fn_bda_load_ro_u32 == Some(id)
+            || self.fn_bda_load_rw_u32 == Some(id)
+            || self.fn_bda_load_ro_vec.contains(&Some(id))
+            || self.fn_bda_load_rw_vec.contains(&Some(id))
+    }
+
+    pub fn block_def_ty(&self, id: SpvId) -> Option<SpvId> {
+        self.defs.get(&id).map(|&(_, ty)| ty)
+    }
+
+    pub fn set_def(&mut self, id: SpvId, blk: BlockId, ty: SpvId) {
+        self.defs.insert(id, (blk, ty));
+    }
+
+    pub fn interfaces(&self) -> &[SpvId] {
+        &self.interfaces
+    }
+
     pub fn add_interface(&mut self, var_id: SpvId) {
         if !self.interfaces.contains(&var_id) {
             self.interfaces.push(var_id);

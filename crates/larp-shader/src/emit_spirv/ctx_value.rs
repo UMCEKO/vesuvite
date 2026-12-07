@@ -138,6 +138,7 @@ impl<'a> LowerCtx<'a> {
             abort: None,
             exported: vec![false; n_blocks],
             descriptors,
+            loaded_uses: crate::emit::lower::loaded_uses(res),
             scalar,
             exports,
             interps,

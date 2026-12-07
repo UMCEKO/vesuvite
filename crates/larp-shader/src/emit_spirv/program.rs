@@ -145,6 +145,7 @@ pub(super) fn emit_spirv_program(
     let ptr_u32 = ctx.b.ty_ptr(storage::FUNCTION, u32_ty);
     let c_false = ctx.b.const_bool(false);
     let c_zero = ctx.b.const_u32(0);
+    // lane pairs need one variable per phi, or a shared slot mixes per-lane and uniform values
     let mut phi_u32_pool: Vec<SpvId> = Vec::new();
     let mut phi_bool_pool: Vec<SpvId> = Vec::new();
     for &ir_b in &cfg.rpo_order {
@@ -155,7 +156,7 @@ pub(super) fn emit_spirv_program(
         for (pi, phi) in p.blocks[ir_b].phis.iter().enumerate() {
             if st.phi_masks.contains_key(&phi.value) {
                 let id = if use_var {
-                    let var = if bool_slot < phi_bool_pool.len() {
+                    let var = if !opts.pair_lanes && bool_slot < phi_bool_pool.len() {
                         phi_bool_pool[bool_slot]
                     } else {
                         let v = ctx.b.add_local_var(ptr_bool);
@@ -178,7 +179,7 @@ pub(super) fn emit_spirv_program(
                 ctx.vals.insert(phi.value, SVal::Missing("a lane mask"));
             } else if phi.reg == Reg::Scc {
                 let id = if use_var {
-                    let var = if bool_slot < phi_bool_pool.len() {
+                    let var = if !opts.pair_lanes && bool_slot < phi_bool_pool.len() {
                         phi_bool_pool[bool_slot]
                     } else {
                         let v = ctx.b.add_local_var(ptr_bool);
@@ -197,7 +198,7 @@ pub(super) fn emit_spirv_program(
                 ctx.vals.insert(phi.value, SVal::Bool(id));
             } else {
                 let id = if use_var {
-                    let var = if u32_slot < phi_u32_pool.len() {
+                    let var = if !opts.pair_lanes && u32_slot < phi_u32_pool.len() {
                         phi_u32_pool[u32_slot]
                     } else {
                         let v = ctx.b.add_local_var(ptr_u32);
@@ -364,8 +365,37 @@ pub(super) fn emit_spirv_program(
 
     let rpo = lower_cfg::linearize_rpo(&ctx.b, ctx.entry);
     ctx.b.demote_non_dominated_ssa(&rpo);
-    let workgroup_size = ctx.host_threads();
-    let required_subgroup_size = ctx.wave_size;
+    let mut order = ctx.b.optimize_order(&rpo);
+    let mut workgroup_size = ctx.host_threads();
+    let mut required_subgroup_size = ctx.wave_size;
+    if opts.pair_lanes {
+        let group = match workgroup_size {
+            Some(group)
+                if native.stage == HwStage::Cs
+                    && ctx.wave_size == Some(64)
+                    && ctx.lds_dwords == 0
+                    && ctx.exchange.is_none()
+                    && {
+                        let n = group[0] as u64 * group[1] as u64 * group[2] as u64;
+                        n > 0 && n % 64 == 0
+                    } =>
+            {
+                group
+            }
+            _ => {
+                return Err(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "lane pairs: not a compute program of whole 64-lane waves without group memory",
+                });
+            }
+        };
+        pairs::pair_lanes(&mut ctx.b, &mut order, group)
+            .map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+        order = ctx.b.optimize_order(&order);
+        let g = group[0] * group[1] * group[2];
+        workgroup_size = Some([g / 2, 1, 1]);
+        required_subgroup_size = Some(32);
+    }
     let mesh_info = ctx.mesh_info;
     let uses_bda_user_data = ctx.uses_bda_user_data;
     let uses_globals_table = ctx.uses_globals_table;
@@ -402,7 +432,7 @@ pub(super) fn emit_spirv_program(
     let output_semantics = ctx.output_semantics;
     let prim_output_semantics = ctx.prim_output_semantics;
 
-    let (spirv, capabilities) = ctx.b.finish(&rpo);
+    let (spirv, capabilities) = ctx.b.serialize(&order);
     validate::validate_spirv(&spirv)
         .map_err(|_| ShaderError::Malformed("SPIR-V self-validation failed"))?;
 
