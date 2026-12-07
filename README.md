@@ -60,6 +60,28 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 
 ---
 
+## Native Linux (Vulkan 1.4, No Wine) Quick Start
+
+`larp` builds and runs natively on Linux with Vulkan 1.4 — no Wine or Proton required.
+
+- **Prerequisites:** Rust toolchain (`rustup` / `cargo`), `dxc` in `PATH` (for SPIR-V replacement shaders), SDL3, and a Vulkan 1.4 GPU driver. Run `./linux/build.sh --check-deps` to verify.
+- **Build:**
+  ```bash
+  ./linux/build.sh
+  # or directly:
+  cargo build --release -p larp
+  ```
+- **Run:**
+  ```bash
+  ./linux/run.sh /path/to/game_scarlett_master.exe
+  # or directly:
+  LARP_SHADER_REPLACE="$PWD/target/shader-replace-spv" ./target/release/larp run --execute /path/to/game_scarlett_master.exe
+  ```
+- **First launch:** Pre-warms pipelines once; subsequent warm boots take ~4 seconds.
+- **Windows cross-compile / Wine:** Still available explicitly via `./linux/build.sh --windows` and `./linux/run.sh --wine /path/to/game_scarlett_master.exe`.
+
+---
+
 ## Fast Self-Diagnosis (Most Common Issues)
 
 *(Full details and register/offset tables in **[docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)**.)*
@@ -134,24 +156,16 @@ cargo build --release -p larp
 
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
 
-## Running on Linux (Proton / Wine)
+## Running on Linux (Native Vulkan 1.4 & Optional Proton / Wine)
 
-`larp` cross-compiles on Linux via `cargo-xwin` and runs under Proton (`umu-run`
-+ `vkd3d-proton`). Users supply their own game files, Proton install, and
-optional GPU upscaler DLLs. See [docs/linux.md](docs/linux.md) for setup,
-`devenv` / `direnv` / Nix flake usage, and troubleshooting:
+Native Linux (Vulkan 1.4, no Wine) is the default for `./linux/build.sh` and `./linux/run.sh` — see **[Native Linux (Vulkan 1.4, No Wine) Quick Start](#native-linux-vulkan-14-no-wine-quick-start)** above.
 
-```bash
-direnv allow      # optional: auto-loads devenv (or flake) on cd
-devenv shell -- larp-build --install-toolchain
-```
-
-Or run the standalone scripts directly:
+If you explicitly want to cross-compile `larp.exe` via `cargo-xwin` and run under Proton (`umu-run` + `vkd3d-proton`), pass `--windows` / `--wine` (see [docs/linux.md](docs/linux.md) for `devenv` / `direnv` / Nix flake setup and troubleshooting):
 
 ```bash
-./linux/build.sh --install-toolchain
+./linux/build.sh --windows --install-toolchain
 ./linux/setup.sh
-./linux/run.sh /path/to/game/game_scarlett_master.exe
+./linux/run.sh --wine /path/to/game/game_scarlett_master.exe
 ```
 
 ---

@@ -9,6 +9,7 @@ source "$SCRIPT_DIR/common.sh"
 REPO_ROOT="$(larp_repo_root)"
 larp_load_config "$REPO_ROOT"
 
+USE_WINE=0
 DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
@@ -21,14 +22,15 @@ usage() {
   cat <<'EOF'
 Usage: linux/run.sh [options] [game_exe_or_dir] [-- extra larp args...]
 
-Launch an Xbox Series title via larp.exe inside Proton (umu-run).
+Launch an Xbox Series title via native Linux larp (Vulkan 1.4, default) or Proton/Wine (--wine).
 
 Options:
-  --dry-run                Prepare without passing --execute to larp.exe
-  --setup                  Run linux/setup.sh before launching
+  --wine, --proton         Run Windows larp.exe inside Proton (umu-run) instead of native Linux
+  --dry-run                Prepare without passing --execute to larp
+  --setup                  Run linux/setup.sh before launching (--wine mode)
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
-  --no-tail                Do not stream play.log to stdout while running
+  --no-tail                Do not stream play.log to stdout while running (--wine mode)
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
 EOF
@@ -37,6 +39,10 @@ EOF
 ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --wine|--proton)
+      USE_WINE=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -101,17 +107,6 @@ case "$PROFILE" in
     ;;
 esac
 
-if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
-  "$SCRIPT_DIR/setup.sh"
-fi
-
-if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
-  larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
-  printf 'error: umu-run is required to launch larp under Proton.\n' >&2
-  printf 'Install umu-launcher or run: nix develop "path:%s"\n' "$REPO_ROOT" >&2
-  exit 1
-fi
-
 GAME_INPUT="${GAME_ARG:-${LARP_GAME_EXE:-}}"
 if [[ -z "$GAME_INPUT" ]]; then
   printf 'error: no game executable specified.\n' >&2
@@ -139,10 +134,101 @@ fi
 GAME_EXE="$(larp_abspath "$GAME_EXE")"
 GAME_DIR="$(dirname "$GAME_EXE")"
 
+if [[ -n "${LARP_RESOLUTION:-}" ]]; then
+  printf 'warning: LARP_RESOLUTION=%s is set; Xbox Series X builds allocate a fixed 64 MiB 4K backbuffer arena and can assert on lower resolutions.\n' "$LARP_RESOLUTION" >&2
+fi
+
+GPU_VENDOR="$(larp_detect_gpu)"
+CPUS="$(nproc 2>/dev/null || echo 8)"
+PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
+[[ "$PRELOAD_DEFAULT" -lt 4 ]] && PRELOAD_DEFAULT=4
+[[ "$PRELOAD_DEFAULT" -gt 18 ]] && PRELOAD_DEFAULT=18
+
+DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
+[[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
+[[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
+
+export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-$PRELOAD_DEFAULT}"
+export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
+export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
+export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
+
+if [[ "$USE_WINE" -eq 0 ]]; then
+  LARP_BIN="$REPO_ROOT/target/$PROFILE/larp"
+  if [[ ! -x "$LARP_BIN" ]]; then
+    printf 'error: native larp binary not found at %s\n' "$LARP_BIN" >&2
+    printf 'Build it first with: %s/build.sh%s\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+    exit 1
+  fi
+
+  export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$LARP_LINUX_CACHE}"
+  export LARP_DATA_DIR="${LARP_DATA_DIR:-$LARP_LINUX_DATA/data}"
+
+  SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace-spv"
+  if [[ "$PROFILE" == "diag" && -d "$REPO_ROOT/target/shader-replace-spv-diag" ]]; then
+    SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace-spv-diag"
+  fi
+  if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
+    export LARP_SHADER_REPLACE="$SHADER_REPLACE_DIR"
+  fi
+
+  case "$GPU_VENDOR" in
+    nvidia)
+      export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
+      export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
+      export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LARP_LINUX_CACHE/gl-shader-cache}"
+      ;;
+    amd)
+      export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
+      ;;
+  esac
+
+  RUN_ARGS=("run")
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    RUN_ARGS+=("--execute")
+  fi
+  RUN_ARGS+=("$GAME_EXE" "${PASS_ARGS[@]}")
+
+  if [[ "$PRINT_ENV" -eq 1 ]]; then
+    cat <<EOF
+Mode:                         native
+GPU vendor:                   $GPU_VENDOR
+LARP_BIN:                     $LARP_BIN
+GAME_EXE:                     $GAME_EXE
+LARP_CACHE_DIR:               $LARP_CACHE_DIR
+LARP_DATA_DIR:                $LARP_DATA_DIR
+LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
+LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
+LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
+Command:                      $LARP_BIN ${RUN_ARGS[*]}
+EOF
+    exit 0
+  fi
+
+  mkdir -p "$LARP_DATA_DIR" "$LARP_CACHE_DIR"
+  if [[ -n "${__GL_SHADER_DISK_CACHE_PATH:-}" ]]; then
+    mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
+  fi
+
+  exec "$LARP_BIN" "${RUN_ARGS[@]}"
+fi
+
+if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
+  "$SCRIPT_DIR/setup.sh"
+fi
+
+if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
+  larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
+  printf 'error: umu-run is required to launch larp under Proton.\n' >&2
+  printf 'Install umu-launcher or run: nix develop "path:%s"\n' "$REPO_ROOT" >&2
+  exit 1
+fi
+
 LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
 if [[ ! -f "$LARP_EXE" ]]; then
   printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
-  printf 'Build it first with: %s/build.sh%s\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+  printf 'Build it first with: %s/build.sh --windows%s\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
   exit 1
 fi
 
@@ -158,20 +244,6 @@ elif ! larp_has_native_d3dcompiler; then
   printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 fi
 
-if [[ -n "${LARP_RESOLUTION:-}" ]]; then
-  printf 'warning: LARP_RESOLUTION=%s is set; Xbox Series X builds allocate a fixed 64 MiB 4K backbuffer arena and can assert on lower resolutions.\n' "$LARP_RESOLUTION" >&2
-fi
-
-GPU_VENDOR="$(larp_detect_gpu)"
-CPUS="$(nproc 2>/dev/null || echo 8)"
-PRELOAD_DEFAULT="$(( (CPUS * 3) / 4 ))"
-[[ "$PRELOAD_DEFAULT" -lt 4 ]] && PRELOAD_DEFAULT=4
-[[ "$PRELOAD_DEFAULT" -gt 18 ]] && PRELOAD_DEFAULT=18
-
-DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
-[[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
-[[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
-
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
 export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
@@ -180,16 +252,13 @@ export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
 
 SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace"
+if [[ "$PROFILE" == "diag" && -d "$REPO_ROOT/target/shader-replace-diag" ]]; then
+  SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace-diag"
+fi
 if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   export LARP_SHADER_REPLACE
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
-
-export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
-export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-$PRELOAD_DEFAULT}"
-export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
-export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
-export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
 dlss_symlinks=()
 case "$GPU_VENDOR" in
