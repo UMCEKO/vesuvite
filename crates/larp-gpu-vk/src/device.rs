@@ -1553,13 +1553,14 @@ fn has_ext(exts: &[vk::ExtensionProperties], name: &CStr) -> bool {
 }
 
 fn parse_maint8_env(val: Option<&str>) -> bool {
-    val.is_some_and(|v| {
-        let t = v.trim();
-        t == "1"
-            || t.eq_ignore_ascii_case("true")
-            || t.eq_ignore_ascii_case("on")
-            || t.eq_ignore_ascii_case("yes")
-    })
+    let Some(v) = val else {
+        return true;
+    };
+    let t = v.trim();
+    !(t == "0"
+        || t.eq_ignore_ascii_case("false")
+        || t.eq_ignore_ascii_case("off")
+        || t.eq_ignore_ascii_case("no"))
 }
 
 fn vk_err(op: &str, err: vk::Result) -> BackendError {
@@ -1588,21 +1589,23 @@ mod tests {
     }
 
     #[test]
-    fn maint8_env_defaults_off_and_honors_opt_in() {
-        assert!(!parse_maint8_env(None));
-        assert!(!parse_maint8_env(Some("")));
-        assert!(!parse_maint8_env(Some("0")));
-        assert!(!parse_maint8_env(Some(" 0 ")));
-        assert!(!parse_maint8_env(Some("false")));
-        assert!(!parse_maint8_env(Some("FALSE")));
-        assert!(!parse_maint8_env(Some("off")));
-        assert!(!parse_maint8_env(Some("OFF")));
+    fn maint8_env_defaults_on_and_honors_opt_out() {
+        assert!(parse_maint8_env(None));
+        assert!(parse_maint8_env(Some("")));
         assert!(parse_maint8_env(Some("1")));
         assert!(parse_maint8_env(Some(" 1 ")));
         assert!(parse_maint8_env(Some("true")));
         assert!(parse_maint8_env(Some("TRUE")));
         assert!(parse_maint8_env(Some("on")));
         assert!(parse_maint8_env(Some("yes")));
+        assert!(!parse_maint8_env(Some("0")));
+        assert!(!parse_maint8_env(Some(" 0 ")));
+        assert!(!parse_maint8_env(Some("false")));
+        assert!(!parse_maint8_env(Some("FALSE")));
+        assert!(!parse_maint8_env(Some("off")));
+        assert!(!parse_maint8_env(Some("OFF")));
+        assert!(!parse_maint8_env(Some("no")));
+        assert!(!parse_maint8_env(Some("NO")));
     }
 
     #[test]

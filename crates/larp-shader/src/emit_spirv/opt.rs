@@ -435,7 +435,7 @@ fn is_gvn_eligible(
     opc: u16,
     inst: &[u32],
     glsl_ext: Option<SpvId>,
-    bda_ro_fn: Option<SpvId>,
+    bda_ro_fns: &[Option<SpvId>; 4],
     imm_ptr: &[bool],
     imm_load_ptr: &[bool],
     has_other_dec: &[bool],
@@ -533,7 +533,7 @@ fn is_gvn_eligible(
                 && glsl_ext == Some(inst[3])
                 && !matches!(inst[4], 35 | 51 | 73 | 74 | 75 | 76)
         }
-        op::FUNCTION_CALL => inst.len() >= 4 && bda_ro_fn == Some(inst[3]),
+        op::FUNCTION_CALL => inst.len() >= 4 && bda_ro_fns.contains(&Some(inst[3])),
         _ => false,
     }
 }
@@ -1412,13 +1412,21 @@ fn forward_single_store_vars(
     changed
 }
 
+struct GvnMemInfo {
+    imm_ptr: Vec<bool>,
+    imm_load_ptr: Vec<bool>,
+    has_other_dec: Vec<bool>,
+    global_var_sc: Vec<u32>,
+    ptr_root: Vec<SpvId>,
+}
+
 struct DomWalkCtx<'a> {
     b: &'a mut SpvBuilder,
     t: &'a mut OptTables,
     dom: &'a DomTree,
     glsl_ext: Option<SpvId>,
-    bda_ro_fn: Option<SpvId>,
-    bda_rw_fn: Option<SpvId>,
+    bda_ro_fns: [Option<SpvId>; 4],
+    bda_load_fns: [Option<SpvId>; 8],
     is_non_uniform: Vec<bool>,
     has_other_dec: Vec<bool>,
     imm_ptr: Vec<bool>,
@@ -1454,7 +1462,7 @@ impl DomWalkCtx<'_> {
             | op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR => true,
             op::FUNCTION_CALL if inst.len() >= 4 => {
                 let callee = inst[3];
-                self.bda_ro_fn != Some(callee) && self.bda_rw_fn != Some(callee)
+                !self.bda_load_fns.contains(&Some(callee))
             }
             _ => false,
         }
@@ -1572,7 +1580,7 @@ impl DomWalkCtx<'_> {
                         opc,
                         &inst,
                         self.glsl_ext,
-                        self.bda_ro_fn,
+                        &self.bda_ro_fns,
                         &self.imm_ptr,
                         &self.imm_load_ptr,
                         &self.has_other_dec,
@@ -1743,10 +1751,19 @@ fn run_domtree_gvn_facts(
     entry: BlockId,
     active_blocks: &mut Vec<BlockId>,
     t: &mut OptTables,
-) -> (bool, Vec<bool>) {
+) -> (bool, GvnMemInfo) {
     let dom = DomTree::build(b, entry);
     if dom.rpo.is_empty() {
-        return (false, Vec::new());
+        return (
+            false,
+            GvnMemInfo {
+                imm_ptr: Vec::new(),
+                imm_load_ptr: Vec::new(),
+                has_other_dec: Vec::new(),
+                global_var_sc: Vec::new(),
+                ptr_root: Vec::new(),
+            },
+        );
     }
     let changed = forward_single_store_vars(b, &dom, active_blocks, t);
 
@@ -1963,7 +1980,7 @@ fn run_domtree_gvn_facts(
                 }
                 op::FUNCTION_CALL if len >= 4 => {
                     let callee = blk.insts[off + 3];
-                    if helper_writes_mem.contains(&callee) || b.fn_bda_store_u32 == Some(callee) {
+                    if helper_writes_mem.contains(&callee) || b.is_bda_store_fn(callee) {
                         has_sb_or_psb_write = true;
                     }
                     for k in 4..len {
@@ -2027,15 +2044,29 @@ fn run_domtree_gvn_facts(
     }
 
     let glsl_ext = b.glsl_ext_id;
-    let bda_ro_fn = b.fn_bda_load_ro_u32;
-    let bda_rw_fn = b.fn_bda_load_rw_u32;
+    let bda_ro_fns = [
+        b.fn_bda_load_ro_u32,
+        b.fn_bda_load_ro_vec[0],
+        b.fn_bda_load_ro_vec[1],
+        b.fn_bda_load_ro_vec[2],
+    ];
+    let bda_load_fns = [
+        b.fn_bda_load_ro_u32,
+        b.fn_bda_load_ro_vec[0],
+        b.fn_bda_load_ro_vec[1],
+        b.fn_bda_load_ro_vec[2],
+        b.fn_bda_load_rw_u32,
+        b.fn_bda_load_rw_vec[0],
+        b.fn_bda_load_rw_vec[1],
+        b.fn_bda_load_rw_vec[2],
+    ];
     let mut ctx = DomWalkCtx {
         b,
         t,
         dom: &dom,
         glsl_ext,
-        bda_ro_fn,
-        bda_rw_fn,
+        bda_ro_fns,
+        bda_load_fns,
         is_non_uniform,
         has_other_dec,
         imm_ptr,
@@ -2054,24 +2085,533 @@ fn run_domtree_gvn_facts(
     ctx.walk(0);
     let walk_changed = ctx.changed;
     let walk_branch_folded = ctx.branch_folded;
-    let final_imm_load_ptr = ctx.imm_load_ptr;
+    let mem_info = GvnMemInfo {
+        imm_ptr: ctx.imm_ptr,
+        imm_load_ptr: ctx.imm_load_ptr,
+        has_other_dec: ctx.has_other_dec,
+        global_var_sc,
+        ptr_root: ctx.ptr_root,
+    };
     if walk_branch_folded {
         prune_unreachable(b, entry, active_blocks, t);
         merge_structured_blocks(b, entry, active_blocks, t);
     }
-    (changed || walk_changed, final_imm_load_ptr)
+    (changed || walk_changed, mem_info)
 }
 
-pub(super) fn optimize(b: &mut SpvBuilder, block_order: &[BlockId]) {
-    if !opt_enabled() || block_order.is_empty() {
+fn is_licm_pure_alu(opc: u16, inst: &[u32], glsl_ext: Option<SpvId>) -> bool {
+    match opc {
+        op::BITCAST
+        | op::COPY_OBJECT
+        | op::U_CONVERT
+        | op::S_CONVERT
+        | op::F_CONVERT
+        | op::CONVERT_F_TO_U
+        | op::CONVERT_F_TO_S
+        | op::CONVERT_S_TO_F
+        | op::CONVERT_U_TO_F
+        | op::CONVERT_U_TO_PTR
+        | op::CONVERT_PTR_TO_U
+        | op::S_NEGATE
+        | op::F_NEGATE
+        | op::NOT
+        | op::LOGICAL_NOT
+        | op::I_ADD
+        | op::I_SUB
+        | op::I_MUL
+        | op::F_ADD
+        | op::F_SUB
+        | op::F_MUL
+        | op::SHIFT_LEFT_LOGICAL
+        | op::SHIFT_RIGHT_LOGICAL
+        | op::SHIFT_RIGHT_ARITHMETIC
+        | op::BITWISE_AND
+        | op::BITWISE_OR
+        | op::BITWISE_XOR
+        | op::BIT_FIELD_INSERT
+        | op::BIT_FIELD_S_EXTRACT
+        | op::BIT_FIELD_U_EXTRACT
+        | op::BIT_REVERSE
+        | op::BIT_COUNT
+        | op::I_EQUAL
+        | op::I_NOT_EQUAL
+        | op::U_GREATER_THAN
+        | op::U_GREATER_THAN_EQUAL
+        | op::U_LESS_THAN
+        | op::U_LESS_THAN_EQUAL
+        | op::S_GREATER_THAN
+        | op::S_GREATER_THAN_EQUAL
+        | op::S_LESS_THAN
+        | op::S_LESS_THAN_EQUAL
+        | op::F_ORD_EQUAL
+        | op::F_ORD_NOT_EQUAL
+        | op::F_ORD_LESS_THAN
+        | op::F_ORD_LESS_THAN_EQUAL
+        | op::F_ORD_GREATER_THAN
+        | op::F_ORD_GREATER_THAN_EQUAL
+        | op::F_UNORD_EQUAL
+        | op::F_UNORD_NOT_EQUAL
+        | op::F_UNORD_LESS_THAN
+        | op::F_UNORD_LESS_THAN_EQUAL
+        | op::F_UNORD_GREATER_THAN
+        | op::F_UNORD_GREATER_THAN_EQUAL
+        | op::IS_NAN
+        | op::IS_INF
+        | op::LOGICAL_AND
+        | op::LOGICAL_OR
+        | op::LOGICAL_EQUAL
+        | op::LOGICAL_NOT_EQUAL
+        | op::SELECT
+        | op::COMPOSITE_CONSTRUCT
+        | op::COMPOSITE_EXTRACT
+        | op::VECTOR_SHUFFLE
+        | op::VECTOR_EXTRACT_DYNAMIC
+        | op::VECTOR_INSERT_DYNAMIC => true,
+        op::EXT_INST => {
+            inst.len() >= 5
+                && glsl_ext == Some(inst[3])
+                && !matches!(inst[4], 35 | 51 | 73 | 74 | 75 | 76 | 77 | 78)
+        }
+        _ => false,
+    }
+}
+
+fn classify_licm_inst(
+    opc: u16,
+    inst: &[u32],
+    is_guaranteed: bool,
+    b: &SpvBuilder,
+    mem: &GvnMemInfo,
+) -> Option<bool> {
+    if is_void_op(opc) || inst.len() < 3 {
+        return None;
+    }
+    if matches!(
+        opc,
+        op::GROUP_NON_UNIFORM_ELECT..=op::GROUP_NON_UNIFORM_QUAD_SWAP
+    ) {
+        return None;
+    }
+    match opc {
+        op::FUNCTION_CALL => {
+            (inst.len() >= 4 && b.is_bda_ro_load_fn(inst[3])).then_some(true)
+        }
+        op::LOAD => {
+            if inst.len() < 4 || !is_safe_load_mem_ops(inst) {
+                return None;
+            }
+            let id = inst[2] as usize;
+            let ptr = inst[3] as usize;
+            if id >= mem.has_other_dec.len()
+                || mem.has_other_dec[id]
+                || ptr >= mem.imm_load_ptr.len()
+                || !mem.imm_load_ptr[ptr]
+            {
+                return None;
+            }
+            let root = mem.ptr_root.get(ptr).copied().unwrap_or(0) as usize;
+            let sc = mem.global_var_sc.get(root).copied().unwrap_or(u32::MAX);
+            let non_trapping = matches!(sc, storage::PUSH_CONSTANT | storage::INPUT);
+            (is_guaranteed || non_trapping).then_some(true)
+        }
+        op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN => {
+            (inst.len() >= 4
+                && (inst[3] as usize) < mem.imm_ptr.len()
+                && mem.imm_ptr[inst[3] as usize])
+                .then_some(true)
+        }
+        _ => is_licm_pure_alu(opc, inst, b.glsl_ext_id).then_some(false),
+    }
+}
+
+fn rewrite_branch_target(term: &mut [u32], old_target: BlockId, new_target: BlockId) {
+    if term.is_empty() {
         return;
     }
-    optimize_with_ssa(b, block_order, opt_ssa_enabled());
+    let opc = (term[0] & 0xFFFF) as u16;
+    match opc {
+        op::BRANCH if term.len() >= 2 => {
+            if term[1] == old_target {
+                term[1] = new_target;
+            }
+        }
+        op::BRANCH_CONDITIONAL if term.len() >= 4 => {
+            if term[2] == old_target {
+                term[2] = new_target;
+            }
+            if term[3] == old_target {
+                term[3] = new_target;
+            }
+        }
+        op::SWITCH if term.len() >= 3 => {
+            if term[2] == old_target {
+                term[2] = new_target;
+            }
+            let mut k = 4;
+            while k < term.len() {
+                if term[k] == old_target {
+                    term[k] = new_target;
+                }
+                k += 2;
+            }
+        }
+        _ => {}
+    }
 }
 
-fn optimize_with_ssa(b: &mut SpvBuilder, block_order: &[BlockId], ssa_enabled: bool) {
+fn run_post_gvn_licm(
+    b: &mut SpvBuilder,
+    entry: BlockId,
+    active_blocks: &mut Vec<BlockId>,
+    t: &mut OptTables,
+    mem: &GvnMemInfo,
+) -> bool {
+    let has_loop = active_blocks.iter().any(|blk_id| {
+        b.blocks.get(blk_id).is_some_and(|blk| {
+            blk.merge.as_ref().is_some_and(|m| {
+                m.len() >= 3 && (m[0] & 0xFFFF) as u16 == op::LOOP_MERGE
+            })
+        })
+    });
+    if !has_loop {
+        return false;
+    }
+
+    let mut any_hoisted = false;
+    for _round in 0..4 {
+        let dom = DomTree::build(b, entry);
+        if dom.rpo.is_empty() {
+            break;
+        }
+        let mut protected_targets: HashSet<BlockId> = HashSet::new();
+        protected_targets.insert(entry);
+        for &blk_id in &dom.rpo {
+            if let Some(blk) = b.blocks.get(&blk_id)
+                && let Some(ref merge) = blk.merge
+                && !merge.is_empty()
+            {
+                let mopc = (merge[0] & 0xFFFF) as u16;
+                if mopc == op::SELECTION_MERGE && merge.len() >= 2 {
+                    protected_targets.insert(merge[1]);
+                } else if mopc == op::LOOP_MERGE && merge.len() >= 3 {
+                    protected_targets.insert(merge[1]);
+                    protected_targets.insert(merge[2]);
+                }
+            }
+        }
+
+        struct LoopCand {
+            h_blk_id: BlockId,
+            pre_blk_id: BlockId,
+            uncond_pre: bool,
+            loop_rpos: Vec<usize>,
+            exiting_and_latches: Vec<usize>,
+        }
+
+        let mut loops: Vec<LoopCand> = Vec::new();
+        for (h_rpo, &h_blk_id) in dom.rpo.iter().enumerate() {
+            let is_loop_hdr = b.blocks.get(&h_blk_id).is_some_and(|blk| {
+                blk.merge.as_ref().is_some_and(|m| {
+                    m.len() >= 3 && (m[0] & 0xFFFF) as u16 == op::LOOP_MERGE
+                })
+            });
+            if !is_loop_hdr {
+                continue;
+            }
+            let back_preds: Vec<usize> = dom.preds[h_rpo]
+                .iter()
+                .copied()
+                .filter(|&p| dom.dominates(h_rpo, p))
+                .collect();
+            if back_preds.is_empty() {
+                continue;
+            }
+            let mut body_set: HashSet<usize> = HashSet::new();
+            body_set.insert(h_rpo);
+            let mut work = back_preds.clone();
+            while let Some(x) = work.pop() {
+                if body_set.insert(x) {
+                    work.extend(dom.preds[x].iter().copied());
+                }
+            }
+            if !body_set.iter().all(|&x| dom.dominates(h_rpo, x)) {
+                continue;
+            }
+            let outside_preds: Vec<usize> = dom.preds[h_rpo]
+                .iter()
+                .copied()
+                .filter(|p| !body_set.contains(p))
+                .collect();
+            if outside_preds.len() != 1 {
+                continue;
+            }
+            let pre_rpo = outside_preds[0];
+            let pre_blk_id = dom.rpo[pre_rpo];
+            let uncond_pre = b
+                .blocks
+                .get(&pre_blk_id)
+                .and_then(|blk| blk.term.as_deref())
+                .is_some_and(|term| {
+                    term.len() >= 2
+                        && (term[0] & 0xFFFF) as u16 == op::BRANCH
+                        && term[1] == h_blk_id
+                });
+            if !uncond_pre && protected_targets.contains(&h_blk_id) {
+                continue;
+            }
+            let mut loop_rpos: Vec<usize> = body_set.iter().copied().collect();
+            loop_rpos.sort_unstable();
+            let mut exiting_and_latches = back_preds;
+            for &u in &loop_rpos {
+                let u_blk_id = dom.rpo[u];
+                let succs = b
+                    .blocks
+                    .get(&u_blk_id)
+                    .and_then(|blk| blk.term.as_deref())
+                    .map(term_succs)
+                    .unwrap_or_default();
+                let exits_loop = succs.is_empty()
+                    || succs
+                        .iter()
+                        .any(|s| dom.pos.get(s).is_none_or(|si| !body_set.contains(si)));
+                if exits_loop && !exiting_and_latches.contains(&u) {
+                    exiting_and_latches.push(u);
+                }
+            }
+            loops.push(LoopCand {
+                h_blk_id,
+                pre_blk_id,
+                uncond_pre,
+                loop_rpos,
+                exiting_and_latches,
+            });
+        }
+
+        if loops.is_empty() {
+            break;
+        }
+        loops.sort_by_key(|lp| lp.loop_rpos.len());
+
+        let mut created_preheader = false;
+        let mut round_hoisted = false;
+        for lp in loops {
+            struct CandInst {
+                blk_id: BlockId,
+                id: SpvId,
+                is_anchor: bool,
+                operands: Vec<SpvId>,
+            }
+            let mut def_in_loop: HashSet<SpvId> = HashSet::new();
+            let mut cands: Vec<CandInst> = Vec::new();
+            for &u in &lp.loop_rpos {
+                let blk_id = dom.rpo[u];
+                let Some(blk) = b.blocks.get(&blk_id) else {
+                    continue;
+                };
+                let is_guaranteed = lp
+                    .exiting_and_latches
+                    .iter()
+                    .all(|&e| dom.dominates(u, e));
+                for phi in &blk.phis {
+                    def_in_loop.insert(phi.id);
+                }
+                let mut p = 0usize;
+                while p < blk.insts.len() {
+                    let len = (blk.insts[p] >> 16) as usize;
+                    let opc = (blk.insts[p] & 0xFFFF) as u16;
+                    if len == 0 || p + len > blk.insts.len() {
+                        break;
+                    }
+                    let inst = &blk.insts[p..p + len];
+                    if !is_void_op(opc) && len >= 3 {
+                        let id = inst[2];
+                        def_in_loop.insert(id);
+                        if let Some(is_anchor) = classify_licm_inst(opc, inst, is_guaranteed, b, mem)
+                        {
+                            let mut operands = Vec::new();
+                            for_each_id_operand(opc, len, |k| operands.push(inst[k]));
+                            cands.push(CandInst {
+                                blk_id,
+                                id,
+                                is_anchor,
+                                operands,
+                            });
+                        }
+                    }
+                    p += len;
+                }
+            }
+
+            let mut inv_set: HashSet<SpvId> = HashSet::new();
+            loop {
+                let mut added = false;
+                for c in &cands {
+                    if inv_set.contains(&c.id) {
+                        continue;
+                    }
+                    if c.operands
+                        .iter()
+                        .all(|op_id| !def_in_loop.contains(op_id) || inv_set.contains(op_id))
+                    {
+                        inv_set.insert(c.id);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+
+            let mut cand_by_id: HashMap<SpvId, usize> = HashMap::with_capacity(cands.len());
+            for (ci, c) in cands.iter().enumerate() {
+                cand_by_id.insert(c.id, ci);
+            }
+            let mut want: HashSet<SpvId> = HashSet::new();
+            let mut work: Vec<SpvId> = Vec::new();
+            for c in &cands {
+                if c.is_anchor && inv_set.contains(&c.id) && want.insert(c.id) {
+                    work.push(c.id);
+                }
+            }
+            if want.is_empty() {
+                continue;
+            }
+            while let Some(v) = work.pop() {
+                if let Some(&ci) = cand_by_id.get(&v) {
+                    for &op_id in &cands[ci].operands {
+                        if inv_set.contains(&op_id) && want.insert(op_id) {
+                            work.push(op_id);
+                        }
+                    }
+                }
+            }
+
+            let mut touched_blks: HashSet<BlockId> = HashSet::new();
+            for &id in &want {
+                if let Some(&ci) = cand_by_id.get(&id) {
+                    touched_blks.insert(cands[ci].blk_id);
+                }
+            }
+            let mut extracted: HashMap<SpvId, Vec<u32>> = HashMap::with_capacity(want.len());
+            for blk_id in touched_blks {
+                let Some(blk) = b.blocks.get_mut(&blk_id) else {
+                    continue;
+                };
+                let raw = std::mem::take(&mut blk.insts);
+                let mut kept = Vec::with_capacity(raw.len());
+                let mut p = 0usize;
+                while p < raw.len() {
+                    let len = (raw[p] >> 16) as usize;
+                    let opc = (raw[p] & 0xFFFF) as u16;
+                    if len == 0 || p + len > raw.len() {
+                        break;
+                    }
+                    if !is_void_op(opc) && len >= 3 && want.contains(&raw[p + 2]) {
+                        extracted.insert(raw[p + 2], raw[p..p + len].to_vec());
+                    } else {
+                        kept.extend_from_slice(&raw[p..p + len]);
+                    }
+                    p += len;
+                }
+                blk.insts = kept;
+            }
+
+            let mut ordered: Vec<u32> = Vec::new();
+            let mut remaining: HashSet<SpvId> = want.clone();
+            let mut emit_list: Vec<SpvId> = cands
+                .iter()
+                .filter(|c| want.contains(&c.id))
+                .map(|c| c.id)
+                .collect();
+            while !emit_list.is_empty() {
+                let mut next_list = Vec::new();
+                let mut progress = false;
+                for id in emit_list {
+                    let ci = cand_by_id[&id];
+                    let ready = cands[ci]
+                        .operands
+                        .iter()
+                        .all(|op_id| !remaining.contains(op_id));
+                    if ready {
+                        if let Some(words) = extracted.remove(&id) {
+                            ordered.extend_from_slice(&words);
+                        }
+                        remaining.remove(&id);
+                        progress = true;
+                    } else {
+                        next_list.push(id);
+                    }
+                }
+                emit_list = next_list;
+                if !progress {
+                    break;
+                }
+            }
+
+            let target_pre = if lp.uncond_pre {
+                lp.pre_blk_id
+            } else {
+                let pre_id = b.new_block();
+                t.ensure_len(b.next_id as usize);
+                b.terminate_branch(pre_id, lp.h_blk_id);
+                if let Some(pblk) = b.blocks.get_mut(&lp.pre_blk_id) {
+                    if let Some(ref mut term) = pblk.term {
+                        rewrite_branch_target(term, lp.h_blk_id, pre_id);
+                    }
+                    for s in &mut pblk.succs {
+                        if *s == lp.h_blk_id {
+                            *s = pre_id;
+                        }
+                    }
+                }
+                if let Some(hblk) = b.blocks.get_mut(&lp.h_blk_id) {
+                    for phi in &mut hblk.phis {
+                        for (_, pred) in &mut phi.incoming {
+                            if *pred == lp.pre_blk_id {
+                                *pred = pre_id;
+                            }
+                        }
+                    }
+                }
+                if let Some(pos) = active_blocks.iter().position(|&id| id == lp.h_blk_id) {
+                    active_blocks.insert(pos, pre_id);
+                } else {
+                    active_blocks.push(pre_id);
+                }
+                created_preheader = true;
+                pre_id
+            };
+
+            if let Some(pre_blk) = b.blocks.get_mut(&target_pre) {
+                pre_blk.insts.extend_from_slice(&ordered);
+            }
+            round_hoisted = true;
+            any_hoisted = true;
+            if created_preheader {
+                break;
+            }
+        }
+        if !created_preheader || !round_hoisted {
+            break;
+        }
+    }
+    any_hoisted
+}
+
+pub(super) fn optimize(b: &mut SpvBuilder, block_order: &[BlockId]) -> Vec<BlockId> {
+    if !opt_enabled() || block_order.is_empty() {
+        return block_order.to_vec();
+    }
+    optimize_with_ssa(b, block_order, opt_ssa_enabled())
+}
+
+fn optimize_with_ssa(
+    b: &mut SpvBuilder,
+    block_order: &[BlockId],
+    ssa_enabled: bool,
+) -> Vec<BlockId> {
     if block_order.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut t = OptTables::new(b.next_id as usize);
 
@@ -2695,12 +3235,15 @@ fn optimize_with_ssa(b: &mut SpvBuilder, block_order: &[BlockId], ssa_enabled: b
             }
         }
 
-        let (dom_changed, imm_load_ptr) =
+        let (dom_changed, mem_info) =
             run_domtree_gvn_facts(b, entry, &mut active_blocks, &mut t);
-        last_imm_load_ptr = imm_load_ptr;
         if dom_changed {
             changed = true;
         }
+        if run_post_gvn_licm(b, entry, &mut active_blocks, &mut t, &mem_info) {
+            changed = true;
+        }
+        last_imm_load_ptr = mem_info.imm_load_ptr;
 
         for &blk_id in &active_blocks {
             if let Some(blk) = b.blocks.get_mut(&blk_id) {
@@ -2783,8 +3326,6 @@ fn optimize_with_ssa(b: &mut SpvBuilder, block_order: &[BlockId], ssa_enabled: b
         }
     }
 
-    let bda_ro_fn = b.fn_bda_load_ro_u32;
-    let bda_rw_fn = b.fn_bda_load_rw_u32;
     for _dce_pass in 0..2 {
         let mut any_removed = false;
         for &blk_id in active_blocks.iter().rev() {
@@ -2832,8 +3373,10 @@ fn optimize_with_ssa(b: &mut SpvBuilder, block_order: &[BlockId], ssa_enabled: b
                                 && is_safe_load_mem_ops(&blk.insts[s..s + len])));
                     let is_bda_load = opc == op::FUNCTION_CALL
                         && len >= 4
-                        && (bda_ro_fn == Some(blk.insts[s + 3])
-                            || bda_rw_fn == Some(blk.insts[s + 3]));
+                        && (b.fn_bda_load_ro_u32 == Some(blk.insts[s + 3])
+                            || b.fn_bda_load_rw_u32 == Some(blk.insts[s + 3])
+                            || b.fn_bda_load_ro_vec.contains(&Some(blk.insts[s + 3]))
+                            || b.fn_bda_load_rw_vec.contains(&Some(blk.insts[s + 3])));
                     if id < n_ids
                         && use_count[id] == 0
                         && is_pure_op(opc, ptr_is_pure_load, is_bda_load)
@@ -2909,6 +3452,7 @@ fn optimize_with_ssa(b: &mut SpvBuilder, block_order: &[BlockId], ssa_enabled: b
 
     strip_dead_meta(&mut b.annotations, &t.removed);
     strip_dead_meta(&mut b.names, &t.removed);
+    active_blocks
 }
 
 fn strip_dead_meta(words: &mut Vec<u32>, removed: &[bool]) {
@@ -3416,11 +3960,356 @@ mod tests {
         b.emit(cur, op::STORE, &[wg, total]);
         b.terminate_return(cur);
 
-        super::optimize_with_ssa(&mut b, &order, true);
+        let order = super::optimize_with_ssa(&mut b, &order, true);
         let (spv, _) = b.finish(&order);
         assert_eq!(count_fn_vars(&spv), 1);
         assert_eq!(count_op(&spv, op::PHI), 1);
         validate_spirv(&spv).expect("self-validate budgeted pruned ssa spirv");
+    }
+
+    fn run_spirv_val(spv: &[u32]) {
+        let path = std::path::Path::new("/usr/bin/spirv-val");
+        if !path.exists() {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(spv.len() * 4);
+        for &w in spv {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut child = std::process::Command::new(path)
+            .args(["--target-env", "vulkan1.3"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn spirv-val");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(&bytes)
+                .expect("write spirv");
+        }
+        let out = child.wait_with_output().expect("wait spirv-val");
+        assert!(
+            out.status.success(),
+            "spirv-val failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn main_block_ops(spv: &[u32]) -> std::collections::HashMap<u32, Vec<u16>> {
+        let mut out: std::collections::HashMap<u32, Vec<u16>> = std::collections::HashMap::new();
+        let mut main_id = 0u32;
+        let mut in_main = false;
+        let mut cur_blk = 0u32;
+        let mut i = 5usize;
+        while i < spv.len() {
+            let wc = (spv[i] >> 16) as usize;
+            let opc = (spv[i] & 0xffff) as u16;
+            if opc == op::ENTRY_POINT && wc >= 3 {
+                main_id = spv[i + 2];
+            } else if opc == op::FUNCTION && wc >= 3 {
+                in_main = spv[i + 2] == main_id;
+                cur_blk = 0;
+            } else if opc == op::FUNCTION_END {
+                in_main = false;
+            } else if in_main {
+                if opc == op::LABEL && wc >= 2 {
+                    cur_blk = spv[i + 1];
+                    out.entry(cur_blk).or_default();
+                } else if cur_blk != 0 {
+                    out.entry(cur_blk).or_default().push(opc);
+                }
+            }
+            i += wc;
+        }
+        out
+    }
+
+    #[test]
+    fn b5_licm_hoists_invariant_checked_bda_table_loads_to_preheader() {
+        let mut b = SpvBuilder::new(5);
+        b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        let u32_ty = b.ty_u32();
+        let bool_ty = b.ty_bool();
+        let wg_ptr = b.ty_ptr(storage::WORKGROUP, u32_ty);
+        let wg_out = b.add_global_var(wg_ptr, storage::WORKGROUP);
+
+        let entry = b.new_block();
+        let pre = b.new_block();
+        let hdr = b.new_block();
+        let body = b.new_block();
+        let cont = b.new_block();
+        let exit = b.new_block();
+
+        let c0 = b.const_u32(0);
+        let c1 = b.const_u32(1);
+        let c2 = b.const_u32(2);
+        let c5 = b.const_u32(5);
+        let c8 = b.const_u32(8);
+        let t_addr = b.const_u64(0x1000);
+        let t_size = b.const_u32(256);
+        let zero_va = b.const_u64(0x2000);
+
+        let desc_raw = b.emit_res(entry, op::LOAD, u32_ty, &[wg_out]);
+        b.terminate_branch(entry, pre);
+        b.terminate_branch(pre, hdr);
+
+        let i_phi = b.emit_phi(hdr, u32_ty);
+        let acc_phi = b.emit_phi(hdr, u32_ty);
+        let lp_cond = b.emit_res(hdr, op::U_LESS_THAN, bool_ty, &[i_phi, c8]);
+        b.terminate_loop_branch(hdr, exit, cont, Some((lp_cond, body, exit)), None);
+
+        let idx = b.emit_res(body, op::SHIFT_RIGHT_LOGICAL, u32_ty, &[desc_raw, c5]);
+        let byte_inv = b.emit_res(body, op::SHIFT_LEFT_LOGICAL, u32_ty, &[idx, c2]);
+        let inv_ld = b.call_bda_load_u32(body, t_addr, t_size, byte_inv, zero_va, true);
+        let byte_var = b.emit_res(body, op::SHIFT_LEFT_LOGICAL, u32_ty, &[i_phi, c2]);
+        let var_ld = b.call_bda_load_u32(body, t_addr, t_size, byte_var, zero_va, true);
+        let s1 = b.emit_res(body, op::I_ADD, u32_ty, &[inv_ld, var_ld]);
+        let acc_next = b.emit_res(body, op::I_ADD, u32_ty, &[acc_phi, s1]);
+        b.terminate_branch(body, cont);
+
+        let i_next = b.emit_res(cont, op::I_ADD, u32_ty, &[i_phi, c1]);
+        b.terminate_branch(cont, hdr);
+        b.set_phi_operands(hdr, i_phi, &[(c0, pre), (i_next, cont)]);
+        b.set_phi_operands(hdr, acc_phi, &[(c0, pre), (acc_next, cont)]);
+
+        b.emit(exit, op::STORE, &[wg_out, acc_phi]);
+        b.terminate_return(exit);
+
+        let (spv, _) = b.finish(&[entry, pre, hdr, body, cont, exit]);
+        let blk_ops = main_block_ops(&spv);
+        let pre_calls = blk_ops
+            .get(&entry)
+            .map_or(0, |ops| ops.iter().filter(|&&o| o == op::FUNCTION_CALL).count())
+            + blk_ops
+                .get(&pre)
+                .map_or(0, |ops| ops.iter().filter(|&&o| o == op::FUNCTION_CALL).count());
+        let body_calls = blk_ops
+            .get(&body)
+            .map_or(0, |ops| ops.iter().filter(|&&o| o == op::FUNCTION_CALL).count());
+        assert_eq!(pre_calls, 1, "invariant checked BDA table load must hoist to preheader");
+        assert_eq!(body_calls, 1, "loop-variant checked BDA load must remain in loop body");
+        assert_eq!(count_op(&spv, op::FUNCTION_CALL), 2);
+        validate_spirv(&spv).expect("self-validate licm spirv");
+        run_spirv_val(&spv);
+
+        let mut b2 = SpvBuilder::new(5);
+        b2.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        let u32_ty = b2.ty_u32();
+        let bool_ty = b2.ty_bool();
+        let wg_ptr = b2.ty_ptr(storage::WORKGROUP, u32_ty);
+        let wg2 = b2.add_global_var(wg_ptr, storage::WORKGROUP);
+        let e2 = b2.new_block();
+        let h2 = b2.new_block();
+        let bd2 = b2.new_block();
+        let ct2 = b2.new_block();
+        let ex2 = b2.new_block();
+        let aft2 = b2.new_block();
+        let z0 = b2.const_u32(0);
+        let z1 = b2.const_u32(1);
+        let z2 = b2.const_u32(2);
+        let z4 = b2.const_u32(4);
+        let a2 = b2.const_u64(0x1000);
+        let sz2 = b2.const_u32(64);
+        let zv2 = b2.const_u64(0x2000);
+        let raw2 = b2.emit_res(e2, op::LOAD, u32_ty, &[wg2]);
+        let enter_c = b2.emit_res(e2, op::I_NOT_EQUAL, bool_ty, &[raw2, z0]);
+        b2.terminate_selection(e2, enter_c, h2, aft2, aft2);
+        let ip2 = b2.emit_phi(h2, u32_ty);
+        let ap2 = b2.emit_phi(h2, u32_ty);
+        let lc2 = b2.emit_res(h2, op::U_LESS_THAN, bool_ty, &[ip2, z4]);
+        b2.terminate_loop_branch(h2, ex2, ct2, Some((lc2, bd2, ex2)), None);
+        let b2_off = b2.emit_res(bd2, op::SHIFT_LEFT_LOGICAL, u32_ty, &[raw2, z2]);
+        let ld2 = b2.call_bda_load_u32(bd2, a2, sz2, b2_off, zv2, true);
+        let an2 = b2.emit_res(bd2, op::I_ADD, u32_ty, &[ap2, ld2]);
+        b2.terminate_branch(bd2, ct2);
+        let in2 = b2.emit_res(ct2, op::I_ADD, u32_ty, &[ip2, z1]);
+        b2.terminate_branch(ct2, h2);
+        b2.set_phi_operands(h2, ip2, &[(z0, e2), (in2, ct2)]);
+        b2.set_phi_operands(h2, ap2, &[(z0, e2), (an2, ct2)]);
+        b2.emit(ex2, op::STORE, &[wg2, ap2]);
+        b2.terminate_branch(ex2, aft2);
+        b2.terminate_return(aft2);
+        let (spv2, _) = b2.finish(&[e2, h2, bd2, ct2, ex2, aft2]);
+        let ops2 = main_block_ops(&spv2);
+        assert_eq!(
+            ops2.get(&bd2)
+                .map_or(0, |ops| ops.iter().filter(|&&o| o == op::FUNCTION_CALL).count()),
+            0,
+            "conditional-entry loop must split a dedicated preheader and hoist checked BDA load"
+        );
+        assert_eq!(count_op(&spv2, op::FUNCTION_CALL), 1);
+        validate_spirv(&spv2).expect("self-validate split-preheader licm spirv");
+        run_spirv_val(&spv2);
+    }
+
+    #[test]
+    fn b5_licm_refuses_subgroup_mutable_bda_and_aliased_or_conditional_ssbo_loads() {
+        let mut b = SpvBuilder::new(5);
+        b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        b.require_cap(cap::GROUP_NON_UNIFORM);
+        b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
+        let u32_ty = b.ty_u32();
+        let bool_ty = b.ty_bool();
+        let sg_scope = b.const_u32(super::super::types::scope::SUBGROUP);
+
+        let rt_u32 = b.ty(TypeKey::RuntimeArray {
+            elem: u32_ty,
+            stride: Some(4),
+        });
+        let sb_blk = b.ty(TypeKey::Struct {
+            fields: vec![rt_u32],
+            block: true,
+            offsets: vec![0],
+        });
+        let sb_ptr = b.ty_ptr(storage::STORAGE_BUFFER, sb_blk);
+        let sb_u32_ptr = b.ty_ptr(storage::STORAGE_BUFFER, u32_ty);
+        let rw_sb = b.add_global_var(sb_ptr, storage::STORAGE_BUFFER);
+        b.decorate(rw_sb, dec::DESCRIPTOR_SET, &[0]);
+        b.decorate(rw_sb, dec::BINDING, &[0]);
+        let ro_sb = b.add_global_var(sb_ptr, storage::STORAGE_BUFFER);
+        b.decorate(ro_sb, dec::DESCRIPTOR_SET, &[0]);
+        b.decorate(ro_sb, dec::BINDING, &[1]);
+        b.decorate(ro_sb, dec::NON_WRITABLE, &[]);
+
+        let entry = b.new_block();
+        let hdr = b.new_block();
+        let body = b.new_block();
+        let cond_blk = b.new_block();
+        let cond_merge = b.new_block();
+        let cont = b.new_block();
+        let exit = b.new_block();
+
+        let c0 = b.const_u32(0);
+        let c1 = b.const_u32(1);
+        let c4 = b.const_u32(4);
+        let addr = b.const_u64(0x1000);
+        let size = b.const_u32(64);
+        let zero_va = b.const_u64(0x2000);
+        let sink_va = b.const_u64(0x3000);
+
+        let rw_el = b.emit_res(entry, op::ACCESS_CHAIN, sb_u32_ptr, &[rw_sb, c0, c0]);
+        let ro_el = b.emit_res(entry, op::ACCESS_CHAIN, sb_u32_ptr, &[ro_sb, c0, c0]);
+        let seed = b.emit_res(entry, op::LOAD, u32_ty, &[rw_el]);
+        b.terminate_branch(entry, hdr);
+
+        let i_phi = b.emit_phi(hdr, u32_ty);
+        let acc_phi = b.emit_phi(hdr, u32_ty);
+        let lp_cond = b.emit_res(hdr, op::U_LESS_THAN, bool_ty, &[i_phi, c4]);
+        b.terminate_loop_branch(hdr, exit, cont, Some((lp_cond, body, exit)), None);
+
+        let sg_val = b.emit_res(
+            body,
+            op::GROUP_NON_UNIFORM_BROADCAST_FIRST,
+            u32_ty,
+            &[sg_scope, seed],
+        );
+        let rw_bda = b.call_bda_load_u32(body, addr, size, c0, zero_va, false);
+        let aliased_ld = b.emit_res(body, op::LOAD, u32_ty, &[rw_el]);
+        let sum0 = b.emit_res(body, op::I_ADD, u32_ty, &[sg_val, rw_bda]);
+        let sum1 = b.emit_res(body, op::I_ADD, u32_ty, &[sum0, aliased_ld]);
+        b.emit(body, op::STORE, &[rw_el, sum1]);
+        b.call_bda_store_u32(body, addr, size, c0, sum1, sink_va);
+        let take_if = b.emit_res(body, op::I_NOT_EQUAL, bool_ty, &[i_phi, c0]);
+        b.terminate_selection(body, take_if, cond_blk, cond_merge, cond_merge);
+
+        let cond_ro_ld = b.emit_res(cond_blk, op::LOAD, u32_ty, &[ro_el]);
+        b.terminate_branch(cond_blk, cond_merge);
+
+        let picked = b.emit_phi(cond_merge, u32_ty);
+        b.set_phi_operands(cond_merge, picked, &[(cond_ro_ld, cond_blk), (c0, body)]);
+        let acc_next = b.emit_res(cond_merge, op::I_ADD, u32_ty, &[acc_phi, picked]);
+        b.terminate_branch(cond_merge, cont);
+
+        let i_next = b.emit_res(cont, op::I_ADD, u32_ty, &[i_phi, c1]);
+        b.terminate_branch(cont, hdr);
+        b.set_phi_operands(hdr, i_phi, &[(c0, entry), (i_next, cont)]);
+        b.set_phi_operands(hdr, acc_phi, &[(c0, entry), (acc_next, cont)]);
+
+        b.emit(exit, op::STORE, &[rw_el, acc_phi]);
+        b.terminate_return(exit);
+
+        let (spv, _) = b.finish(&[entry, hdr, body, cond_blk, cond_merge, cont, exit]);
+        let blk_ops = main_block_ops(&spv);
+        let entry_ops = blk_ops.get(&entry).expect("entry block");
+        assert!(
+            !entry_ops.contains(&op::GROUP_NON_UNIFORM_BROADCAST_FIRST),
+            "subgroup op must NEVER be hoisted out of loop"
+        );
+        assert!(
+            !entry_ops.contains(&op::FUNCTION_CALL),
+            "mutable RW BDA load must NEVER be hoisted out of loop"
+        );
+        assert_eq!(
+            entry_ops.iter().filter(|&&o| o == op::LOAD).count(),
+            1,
+            "only entry's original seed load may be in entry (neither aliased nor conditional SSBO load hoisted)"
+        );
+        let body_ops = blk_ops.get(&body).expect("body block");
+        assert!(body_ops.contains(&op::GROUP_NON_UNIFORM_BROADCAST_FIRST));
+        assert!(body_ops.contains(&op::LOAD));
+        assert_eq!(
+            body_ops.iter().filter(|&&o| o == op::FUNCTION_CALL).count(),
+            2
+        );
+        let cond_ops = blk_ops.get(&cond_blk).expect("cond block");
+        assert!(cond_ops.contains(&op::LOAD));
+        validate_spirv(&spv).expect("self-validate licm negative guards spirv");
+        run_spirv_val(&spv);
+    }
+
+    #[test]
+    fn b6_bda_dwordxn_helpers_single_range_check_partial_oob_and_cse() {
+        for count in [2u32, 3, 4] {
+            let mut b = SpvBuilder::new(5);
+            b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+            let u32_ty = b.ty_u32();
+            let vec_ty = b.ty_vec(ScalarTy::U32, count as u8);
+            let entry = b.new_block();
+            let addr = b.const_u64(0x1000);
+            let size = b.const_u32(12);
+            let off = b.const_u32(4);
+            let zero_va = b.const_u64(0x2000);
+            let sink_va = b.const_u64(0x3000);
+
+            let ro1 = b.call_bda_load_vec(entry, addr, size, off, zero_va, true, count);
+            let ro2 = b.call_bda_load_vec(entry, addr, size, off, zero_va, true, count);
+            let rw1 = b.call_bda_load_vec(entry, addr, size, off, zero_va, false, count);
+            let mut elems = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let a = b.emit_res(entry, op::COMPOSITE_EXTRACT, u32_ty, &[ro1, k]);
+                let c = b.emit_res(entry, op::COMPOSITE_EXTRACT, u32_ty, &[ro2, k]);
+                let d = b.emit_res(entry, op::COMPOSITE_EXTRACT, u32_ty, &[rw1, k]);
+                let s1 = b.emit_res(entry, op::I_ADD, u32_ty, &[a, c]);
+                let s2 = b.emit_res(entry, op::I_ADD, u32_ty, &[s1, d]);
+                elems.push(s2);
+            }
+            let out_v = b.emit_res(entry, op::COMPOSITE_CONSTRUCT, vec_ty, &elems);
+            b.call_bda_store_vec(entry, addr, size, off, out_v, sink_va, count);
+            b.terminate_return(entry);
+
+            let (spv, _) = b.finish(&[entry]);
+            let blk_ops = main_block_ops(&spv);
+            let main_calls = blk_ops
+                .get(&entry)
+                .map_or(0, |ops| ops.iter().filter(|&&o| o == op::FUNCTION_CALL).count());
+            assert_eq!(main_calls, 3, "count={count}: RO duplicate CSE'd, 1 RO + 1 RW + 1 store");
+            assert_eq!(
+                count_op(&spv, op::SELECTION_MERGE),
+                3,
+                "count={count}: 1 single-range-check fast/slow selection per helper (RO, RW, store)"
+            );
+            assert!(
+                count_op(&spv, op::SELECT) >= 3 * count as usize,
+                "count={count}: partial-OOB fallback must keep per-dword OpSelect to zero_va/sink_va"
+            );
+            validate_spirv(&spv).expect("self-validate dwordxN bda spirv");
+            run_spirv_val(&spv);
+        }
     }
 
     #[test]

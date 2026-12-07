@@ -489,6 +489,7 @@ fn emit_spirv_program(
     ctx.console_lanes = wave_plan.required_subgroup_size.is_some();
     ctx.split_lds = wave_plan.split_lds;
     ctx.lds_meet = wave_plan.lds_meet;
+    ctx.split_facts = wave_plan.split_facts;
     if wave_plan.split_wave64 && wave_plan.lds_exchange_bytes > 0 {
         let slot = ctx.lds_dwords;
         ctx.lds_dwords += wave_plan.lds_exchange_bytes.div_ceil(4);
@@ -539,8 +540,10 @@ fn emit_spirv_program(
 
     let mut data_phis: Vec<(SpvId, usize, usize, bool)> = Vec::new();
     let mut mask_phi_list: Vec<(SpvId, usize, usize)> = Vec::new();
+    let mut made_phi_list: Vec<(SpvId, usize, usize)> = Vec::new();
     let mut sm_data_phis: HashMap<usize, Vec<(SpvId, usize, bool)>> = HashMap::new();
     let mut sm_mask_phis: HashMap<usize, Vec<(SpvId, usize)>> = HashMap::new();
+    let mut sm_made_phis: HashMap<usize, Vec<(SpvId, usize)>> = HashMap::new();
     let bool_ty = ctx.b.ty_bool();
     let u32_ty = ctx.b.ty_u32();
     let ptr_bool = ctx.b.ty_ptr(storage::FUNCTION, bool_ty);
@@ -617,6 +620,19 @@ fn emit_spirv_program(
                 };
                 ctx.vals.insert(phi.value, SVal::U32(id));
             }
+            if ctx.split_facts.made_of.makes.contains(&phi.value) {
+                let id = if use_var {
+                    let v = ctx.b.add_local_var(ptr_u32);
+                    ctx.b.emit(ctx.entry, op::STORE, &[v, c_zero]);
+                    sm_made_phis.entry(ir_b).or_default().push((v, pi));
+                    ctx.b.emit_res(spv_b, op::LOAD, u32_ty, &[v])
+                } else {
+                    let id = ctx.b.emit_phi(spv_b, u32_ty);
+                    made_phi_list.push((id, ir_b, pi));
+                    id
+                };
+                ctx.made.insert(phi.value, id);
+            }
         }
     }
 
@@ -638,8 +654,17 @@ fn emit_spirv_program(
 
         lower_cfg::emit_loop_header_guard(&mut ctx, &cfg, ir_b);
         if ctx.lds_meet.as_ref().is_some_and(|(_, m)| m[ir_b].start) {
-            ctx.group_barrier(ctx.cur, false);
-            ctx.lds_meetings[0] += 1;
+            let left = ctx
+                .split_facts
+                .lds_left
+                .start
+                .get(ir_b)
+                .copied()
+                .unwrap_or(false);
+            ctx.lds_meetings[usize::from(left)] += 1;
+            if !left {
+                ctx.group_barrier(ctx.cur, false);
+            }
         }
 
         let mut i = 0usize;
@@ -699,8 +724,17 @@ fn emit_spirv_program(
             i += 1;
         }
         if ctx.lds_meet.as_ref().is_some_and(|(_, m)| m[ir_b].exit) {
-            ctx.group_barrier(ctx.cur, false);
-            ctx.lds_meetings[0] += 1;
+            let left = ctx
+                .split_facts
+                .lds_left
+                .exit
+                .get(ir_b)
+                .copied()
+                .unwrap_or(false);
+            ctx.lds_meetings[usize::from(left)] += 1;
+            if !left {
+                ctx.group_barrier(ctx.cur, false);
+            }
         }
         let end_off = p.blocks[ir_b]
             .insts
@@ -718,11 +752,19 @@ fn emit_spirv_program(
             &sm_edges,
             &sm_data_phis,
             &sm_mask_phis,
-        );
+            &sm_made_phis,
+        )?;
     }
     if cfg.dispatch.is_none() {
         let rpo = lower_cfg::linearize_rpo(&ctx.b, ctx.entry);
-        patch_phis(&mut ctx, &cfg, &rpo, &data_phis, &mask_phi_list);
+        patch_phis(
+            &mut ctx,
+            &cfg,
+            &rpo,
+            &data_phis,
+            &mask_phi_list,
+            &made_phi_list,
+        )?;
     }
 
     let rpo = lower_cfg::linearize_rpo(&ctx.b, ctx.entry);
@@ -873,13 +915,17 @@ fn lower_instruction(ctx: &mut LowerCtx<'_>, b: usize, i: usize) -> Result<(), S
             && !name.starts_with("ds_swizzle")
             && !name.contains("permute"));
 
-    let res: Result<(), &'static str> = (|| match &inst.fields {
+    let res: Result<(), &'static str> = if ctx.split_facts.made_of.evals.contains(&(b, i)) {
+        lower_made_instruction(ctx, b, i)
+    } else {
+        (|| match &inst.fields {
         Fields::Sopp { imm } if name == "s_sendmsg" && (imm & 0xF) == GS_ALLOC_REQ => {
             lower_mesh::lower_gs_alloc_req(ctx, inst)
         }
         Fields::Sopp { .. } if name == "s_barrier" && ctx.no_barrier.contains(&b) => Ok(()),
         Fields::Sopp { .. } if name == "s_barrier" => {
-            ctx.group_barrier(ctx.cur, ctx.writes_uavs);
+            let include_uav = ctx.writes_uavs || ctx.device_barrier;
+            ctx.group_barrier_scoped(ctx.cur, include_uav, ctx.device_barrier);
             Ok(())
         }
         Fields::Sopp { .. } => Ok(()),
@@ -977,7 +1023,8 @@ fn lower_instruction(ctx: &mut LowerCtx<'_>, b: usize, i: usize) -> Result<(), S
                 Err(name)
             }
         }
-    })();
+    })()
+    };
 
     match res {
         Ok(()) => Ok(()),
@@ -990,6 +1037,137 @@ fn lower_instruction(ctx: &mut LowerCtx<'_>, b: usize, i: usize) -> Result<(), S
             Ok(())
         }
     }
+}
+
+fn lower_made_instruction(
+    ctx: &mut LowerCtx<'_>,
+    b: usize,
+    i: usize,
+) -> Result<(), &'static str> {
+    let inst = &ctx.p.blocks[b].insts[i];
+    let name = inst.name();
+    let guard = ctx.guard(b, i);
+    let operands: Vec<u8> = match &inst.fields {
+        Fields::Valu(v) => v
+            .src
+            .iter()
+            .filter_map(|opnd| match *opnd {
+                crate::gfx10::Operand::Vector { reg, .. } => Some(reg),
+                _ => None,
+            })
+            .collect(),
+        Fields::Buffer {
+            addr: crate::gfx10::Operand::Vector { reg, dwords },
+            offen,
+            idxen,
+            ..
+        } if *offen || *idxen => (*reg..*reg + *dwords).collect(),
+        Fields::Image { addr, .. } => addr
+            .iter()
+            .flat_map(|opnd| match *opnd {
+                crate::gfx10::Operand::Vector { reg, dwords } => reg..reg + dwords,
+                _ => 0..0,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut own: Vec<(Value, Option<SVal>, Option<SpvId>)> = Vec::new();
+    for reg in operands {
+        if let Some(y) = inst.read(Reg::V(reg))
+            && let Some(&m) = ctx.made.get(&y)
+            && !own.iter().any(|o| o.0 == y)
+        {
+            ctx.made_read_vals.insert(y);
+            own.push((y, ctx.vals.insert(y, SVal::U32(m)), ctx.floats.remove(&y)));
+        }
+    }
+    ctx.unguarded = true;
+    let r = match &inst.fields {
+        Fields::Valu(_) => match lower_alu::lower_cvt_pack(ctx, inst) {
+            Ok(true) => Ok(()),
+            Ok(false) => match lower_alu::lower_valu(ctx, inst) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(name),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
+        Fields::Image { .. } => match lower_mem::lower_image(ctx, inst) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(name),
+            Err(e) => Err(e),
+        },
+        Fields::Buffer { .. } => match lower_mem::lower_buffer(ctx, inst) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(name),
+            Err(e) => Err(e),
+        },
+        _ => Err(name),
+    };
+    ctx.unguarded = false;
+    for (y, prev_val, prev_flt) in own {
+        match prev_val {
+            Some(v) => {
+                ctx.vals.insert(y, v);
+            }
+            None => {
+                ctx.vals.remove(&y);
+            }
+        }
+        match prev_flt {
+            Some(f) => {
+                ctx.floats.insert(y, f);
+            }
+            None => {
+                ctx.floats.remove(&y);
+            }
+        }
+    }
+    r?;
+    for &(reg, w) in &inst.writes {
+        let Some(SVal::U32(x)) = ctx.vals.get(&w).copied() else {
+            return Err("a value made of scalars without a number");
+        };
+        ctx.made.insert(w, x);
+        if let Some(g) = guard {
+            let o = inst.read(reg);
+            let was_read = o.is_some_and(|v| ctx.read_vals.contains(&v));
+            let old = o
+                .and_then(|v| ctx.u32_of(v).ok())
+                .unwrap_or_else(|| ctx.b.const_u32(0));
+            if let Some(v) = o.filter(|_| !was_read) {
+                ctx.read_vals.remove(&v);
+            }
+            let u32_ty = ctx.b.ty_u32();
+            let sel = ctx.b.emit_res(ctx.cur, op::SELECT, u32_ty, &[g, x, old]);
+            ctx.vals.insert(w, SVal::U32(sel));
+            ctx.floats.remove(&w);
+        }
+    }
+    Ok(())
+}
+
+fn compute_live_made_phis(ctx: &LowerCtx<'_>) -> HashSet<Value> {
+    let mut phi_args: HashMap<Value, &[Value]> = HashMap::new();
+    for blk in &ctx.p.blocks {
+        for phi in &blk.phis {
+            if ctx.split_facts.made_of.makes.contains(&phi.value) {
+                phi_args.insert(phi.value, &phi.args);
+            }
+        }
+    }
+    let mut live: HashSet<Value> = ctx.made_read_vals.clone();
+    let mut work: Vec<Value> = live.iter().copied().collect();
+    while let Some(v) = work.pop() {
+        if let Some(args) = phi_args.get(&v) {
+            for &a in *args {
+                if live.insert(a) {
+                    work.push(a);
+                }
+            }
+        }
+    }
+    live
 }
 
 fn lower_mask_salu(ctx: &mut LowerCtx<'_>, inst: &Inst) {
@@ -1062,7 +1240,8 @@ fn patch_phis(
     rpo: &[BlockId],
     data_phis: &[(SpvId, usize, usize, bool)],
     mask_phi_list: &[(SpvId, usize, usize)],
-) {
+    made_phi_list: &[(SpvId, usize, usize)],
+) -> Result<(), ShaderError> {
     let mut spv_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
     for &blk in rpo {
         for &succ in ctx.b.block_successors(blk) {
@@ -1121,6 +1300,45 @@ fn patch_phis(
             })
             .collect();
         ctx.b.set_phi_operands(spv_b, phi_id, &incoming);
+    }
+
+    if !made_phi_list.is_empty() {
+        let live_made = compute_live_made_phis(ctx);
+        for &(phi_id, ir_b, pi) in made_phi_list {
+            let spv_b = cfg.ir_block(ir_b).expect("reachable");
+            let phi = &ctx.p.blocks[ir_b].phis[pi];
+            let is_live = live_made.contains(&phi.value);
+            let mut by_pred: HashMap<BlockId, SpvId> = HashMap::new();
+            for (n, &q) in ctx.p.blocks[ir_b].preds.iter().enumerate() {
+                let Some(pred_blk) = imm_pred_for(ctx, q, ir_b, spv_b) else {
+                    continue;
+                };
+                let arg = phi.args[n];
+                let val = match ctx.made.get(&arg).copied() {
+                    Some(v) => v,
+                    None if !is_live => ctx.b.const_u32(0),
+                    None => {
+                        return Err(ShaderError::Unsupported {
+                            offset: ctx.p.blocks[ir_b].offset,
+                            what: "a join of values made of scalars without a number",
+                        });
+                    }
+                };
+                by_pred.entry(pred_blk).or_insert(val);
+            }
+            let actual_preds = spv_preds.get(&spv_b).cloned().unwrap_or_default();
+            let incoming: Vec<(SpvId, BlockId)> = actual_preds
+                .into_iter()
+                .map(|p_blk| {
+                    let val = by_pred
+                        .get(&p_blk)
+                        .copied()
+                        .unwrap_or_else(|| ctx.b.const_u32(0));
+                    (val, p_blk)
+                })
+                .collect();
+            ctx.b.set_phi_operands(spv_b, phi_id, &incoming);
+        }
     }
 
     let live_phis = compute_live_phis(ctx);
@@ -1190,6 +1408,7 @@ fn patch_phis(
             .collect();
         ctx.b.set_phi_operands(spv_b, phi_id, &incoming);
     }
+    Ok(())
 }
 
 fn patch_dispatch_edges(
@@ -1198,7 +1417,8 @@ fn patch_dispatch_edges(
     edges: &[lower_cfg::DispatchEdge],
     sm_data_phis: &HashMap<usize, Vec<(SpvId, usize, bool)>>,
     sm_mask_phis: &HashMap<usize, Vec<(SpvId, usize)>>,
-) {
+    sm_made_phis: &HashMap<usize, Vec<(SpvId, usize)>>,
+) -> Result<(), ShaderError> {
     for edge in edges {
         ctx.set_cur(edge.edge_block);
         let pred_idx = ctx.p.blocks[edge.to_ir]
@@ -1228,6 +1448,11 @@ fn patch_dispatch_edges(
         }
     }
 
+    let live_made = if sm_made_phis.is_empty() {
+        HashSet::new()
+    } else {
+        compute_live_made_phis(ctx)
+    };
     let live_phis = compute_live_phis(ctx);
     let mut pending_masks: Vec<Value> = Vec::new();
     for edge in edges {
@@ -1285,6 +1510,25 @@ fn patch_dispatch_edges(
                 stores.push((var, val));
             }
         }
+        if let Some(n) = pred_idx
+            && let Some(mphis) = sm_made_phis.get(&edge.to_ir)
+        {
+            for &(var, pi) in mphis {
+                let phi = &ctx.p.blocks[edge.to_ir].phis[pi];
+                let arg = phi.args[n];
+                let val = match ctx.made.get(&arg).copied() {
+                    Some(v) => v,
+                    None if !live_made.contains(&phi.value) => ctx.b.const_u32(0),
+                    None => {
+                        return Err(ShaderError::Unsupported {
+                            offset: ctx.p.blocks[edge.to_ir].offset,
+                            what: "a join of values made of scalars without a number",
+                        });
+                    }
+                };
+                stores.push((var, val));
+            }
+        }
         for (var, val) in stores {
             ctx.b.emit(ctx.cur, op::STORE, &[var, val]);
         }
@@ -1294,6 +1538,7 @@ fn patch_dispatch_edges(
         }
         ctx.b.terminate_branch(ctx.cur, edge.next_block);
     }
+    Ok(())
 }
 
 pub fn quad_mask_ps_spirv(first: &[u8]) -> Result<SpirvShader, ShaderError> {
@@ -1494,6 +1739,7 @@ pub(super) struct LowerCtx<'a> {
     pub rt_instances_mask: u8,
     pub ordered_views: bool,
     pub writes_uavs: bool,
+    pub device_barrier: bool,
     pub half_views: BTreeSet<(u8, u32)>,
     pub half_accesses: u32,
     pub constant_reads: BTreeMap<(u8, u32), (u32, u32)>,
@@ -1507,6 +1753,9 @@ pub(super) struct LowerCtx<'a> {
     pub console_lanes: bool,
     pub split_lds: bool,
     pub lds_meet: Option<(Vec<bool>, Vec<crate::emit::lower::Meetings>)>,
+    pub split_facts: lower_wave::SplitFacts,
+    pub made: HashMap<Value, SpvId>,
+    pub made_read_vals: HashSet<Value>,
     pub lds_meetings: [u32; 2],
     pub exchange: Option<(u32, bool, Vec<bool>)>,
     pub exchange_pairs: u32,
@@ -1534,7 +1783,6 @@ pub(super) struct LowerCtx<'a> {
     pub code_table: Option<(SpvId, u32, u32)>,
 }
 
-#[allow(dead_code)]
 fn program_writes_uavs(p: &Program) -> bool {
     p.blocks.iter().any(|blk| {
         blk.insts.iter().any(|inst| {
@@ -1550,6 +1798,55 @@ fn program_writes_uavs(p: &Program) -> bool {
                 || name.starts_with("flat_atomic")
         })
     })
+}
+
+fn program_needs_device_barrier(p: &Program, native: &NativeProgram) -> bool {
+    let mut has_barrier = false;
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            let name = inst.name();
+            if name == "s_barrier" {
+                has_barrier = true;
+            }
+            if name.starts_with("image_atomic")
+                || name.starts_with("buffer_atomic")
+                || name.starts_with("global_atomic")
+                || name.starts_with("flat_atomic")
+                || matches!(
+                    name,
+                    "buffer_gl0_inv"
+                        | "buffer_gl1_inv"
+                        | "s_gl1_inv"
+                        | "s_dcache_inv"
+                        | "s_dcache_wb"
+                        | "ds_gws_barrier"
+                )
+                || name.starts_with("s_dcache_discard")
+            {
+                return true;
+            }
+            let coherent = match &inst.fields {
+                Fields::Buffer { cache, .. }
+                | Fields::Image { cache, .. }
+                | Fields::Flat { cache, .. }
+                | Fields::Smem { cache, .. } => {
+                    cache.glc || cache.dlc || (cache.slc && name.contains("store"))
+                }
+                Fields::Ds { gds, .. } => *gds,
+                _ => false,
+            };
+            if coherent {
+                return true;
+            }
+        }
+    }
+    if has_barrier
+        && let Ok(raw) = crate::gfx10::decode(&native.code)
+        && raw.iter().any(|inst| inst.name() == Some("s_waitcnt_vscnt"))
+    {
+        return true;
+    }
+    false
 }
 
 impl<'a> LowerCtx<'a> {
@@ -1715,6 +2012,7 @@ impl<'a> LowerCtx<'a> {
             rt_instances_mask: 0,
             ordered_views: false,
             writes_uavs: program_writes_uavs(p),
+            device_barrier: program_needs_device_barrier(p, native),
             half_views: BTreeSet::new(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -1728,6 +2026,9 @@ impl<'a> LowerCtx<'a> {
             console_lanes: false,
             split_lds: false,
             lds_meet: None,
+            split_facts: lower_wave::SplitFacts::default(),
+            made: HashMap::new(),
+            made_read_vals: HashSet::new(),
             lds_meetings: [0; 2],
             exchange: None,
             exchange_pairs: 1,
@@ -2562,6 +2863,34 @@ impl<'a> LowerCtx<'a> {
             .call_bda_store_u32(self.cur, addr, size_bytes, byte_off, val, sink_va);
     }
 
+    pub fn load_bda_vec_checked(
+        &mut self,
+        addr: SpvId,
+        size_bytes: SpvId,
+        byte_off: SpvId,
+        read_only: bool,
+        count: u32,
+    ) -> SpvId {
+        let zero_va = self.ensure_zero_va();
+        self.b.call_bda_load_vec(
+            self.cur, addr, size_bytes, byte_off, zero_va, read_only, count,
+        )
+    }
+
+    pub fn store_bda_vec_checked(
+        &mut self,
+        addr: SpvId,
+        size_bytes: SpvId,
+        byte_off: SpvId,
+        val_vec: SpvId,
+        count: u32,
+    ) {
+        let sink_va = self.ensure_sink_va();
+        self.b.call_bda_store_vec(
+            self.cur, addr, size_bytes, byte_off, val_vec, sink_va, count,
+        );
+    }
+
     pub fn set0_var(
         &mut self,
         binding: u32,
@@ -2635,14 +2964,23 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub fn group_barrier(&mut self, block: BlockId, include_uav: bool) {
+        self.group_barrier_scoped(block, include_uav, false);
+    }
+
+    pub fn group_barrier_scoped(
+        &mut self,
+        block: BlockId,
+        include_uav: bool,
+        device_scope: bool,
+    ) {
         let exec_scope = self.b.const_u32(scope::WORKGROUP);
-        let mem_scope = self.b.const_u32(if include_uav {
+        let mem_scope = self.b.const_u32(if device_scope {
             scope::DEVICE
         } else {
             scope::WORKGROUP
         });
         let mut sem = mem_sem::ACQUIRE_RELEASE | mem_sem::WORKGROUP_MEMORY;
-        if include_uav {
+        if include_uav || device_scope {
             sem |= mem_sem::UNIFORM_MEMORY | mem_sem::IMAGE_MEMORY;
         }
         let sem_id = self.b.const_u32(sem);
@@ -4295,7 +4633,7 @@ mod tests {
     }
 
     #[test]
-    fn barrier_before_uav_store_in_rpo_emits_device_uav_memory_semantics() {
+    fn barrier_before_uav_store_in_rpo_emits_workgroup_uav_memory_semantics() {
         let dxbc = minimal_osg1_dxbc();
         let c = Container::parse(&dxbc).expect("parse minimal dxbc");
         let words: &[u32] = &[
@@ -4354,13 +4692,13 @@ mod tests {
                 let mem_scope = const_u32.get(&sh.spirv[i + 2]).copied();
                 let sem = const_u32.get(&sh.spirv[i + 3]).copied().unwrap_or(0);
                 let want_sem = types::mem_sem::UNIFORM_MEMORY | types::mem_sem::IMAGE_MEMORY;
-                if mem_scope == Some(types::scope::DEVICE) && (sem & want_sem) == want_sem {
+                if mem_scope == Some(types::scope::WORKGROUP) && (sem & want_sem) == want_sem {
                     found_uav_barrier = true;
                 }
             }
             i += wc;
         }
-        assert!(found_uav_barrier, "s_barrier before UAV store must emit DEVICE scope + UNIFORM_MEMORY | IMAGE_MEMORY");
+        assert!(found_uav_barrier, "s_barrier before non-coherent UAV store must emit WORKGROUP scope + UNIFORM_MEMORY | IMAGE_MEMORY");
         validate_spirv(&sh.spirv).expect("self-validate barrier spirv");
         run_spirv_val(&sh.spirv);
     }
@@ -4458,6 +4796,547 @@ mod tests {
         assert!(depth_imgs > 0, "image_sample_c_lz must emit OpTypeImage with Depth=1");
         validate_spirv(&sh.spirv).expect("self-validate sample_c spirv");
         run_spirv_val(&sh.spirv);
+    }
+
+    fn with_host_wave32<R>(wave32: bool, f: impl FnOnce() -> R) -> R {
+        let was = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let r = f();
+        crate::emit::lower::TEST_HOST_WAVE32.set(was);
+        r
+    }
+
+    fn count_spv_op(words: &[u32], target_op: u16) -> usize {
+        let mut n = 0usize;
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let opc = (words[i] & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            if opc == target_op {
+                n += 1;
+            }
+            i += wc;
+        }
+        n
+    }
+
+    fn count_spv_op_in_entry(words: &[u32], target_op: u16) -> usize {
+        let mut entry_fn = None;
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let opc = (words[i] & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            if opc == op::ENTRY_POINT && wc >= 3 {
+                entry_fn = Some(words[i + 2]);
+                break;
+            }
+            i += wc;
+        }
+        let Some(entry_fn) = entry_fn else {
+            return 0;
+        };
+        let mut in_entry = false;
+        let mut n = 0usize;
+        i = 5;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let opc = (words[i] & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            if opc == op::FUNCTION && wc >= 3 {
+                in_entry = words[i + 2] == entry_fn;
+            } else if opc == op::FUNCTION_END {
+                in_entry = false;
+            } else if in_entry && opc == target_op {
+                n += 1;
+            }
+            i += wc;
+        }
+        n
+    }
+
+    fn collect_barriers(words: &[u32]) -> Vec<(Option<u32>, Option<u32>, Option<u32>)> {
+        let mut const_u32: HashMap<u32, u32> = HashMap::new();
+        let mut out = Vec::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let opc = (words[i] & 0xffff) as u16;
+            if wc == 0 || i + wc > words.len() {
+                break;
+            }
+            if opc == op::CONSTANT && wc >= 4 {
+                const_u32.insert(words[i + 2], words[i + 3]);
+            } else if opc == op::CONTROL_BARRIER && wc >= 4 {
+                out.push((
+                    const_u32.get(&words[i + 1]).copied(),
+                    const_u32.get(&words[i + 2]).copied(),
+                    const_u32.get(&words[i + 3]).copied(),
+                ));
+            }
+            i += wc;
+        }
+        out
+    }
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        code
+    }
+
+    #[test]
+    fn b1_wave32_readfirstlane_elision_scalar_made_uniform_and_divergent() {
+        let dxbc = minimal_osg1_dxbc();
+        let c = Container::parse(&dxbc).expect("parse minimal dxbc");
+        let build_cs = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                crate::RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                },
+            ],
+            used: vec![crate::native::UsedResource {
+                kind: crate::native::ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(crate::native::ComputeIo {
+                threads: [64, 1, 1],
+                rsrc2: 0,
+            }),
+            code: words_to_bytes(words),
+        };
+
+        let store_v2: [u32; 2] = [
+            (0x37 << 26) | (0x1c << 18) | (2 << 14),
+            (4 << 16) | (2 << 8),
+        ];
+        let made_unguarded: &[u32] = &[
+            0x7e02_0200,
+            0x7e0c_0501,
+            0x4a04_0006,
+            store_v2[0],
+            store_v2[1],
+            0xbf81_0000,
+        ];
+        let made_guarded: &[u32] = &[
+            (0x35 << 26) | (0x0d2 << 16),
+            (128 << 9) | 256,
+            (0x35 << 26) | (0x103 << 16) | 1,
+            (1 << 9),
+            0x7e0c_0501,
+            0x4a04_0006,
+            store_v2[0],
+            store_v2[1],
+            0xbf81_0000,
+        ];
+        let uniform_non_plain: &[u32] = &[
+            (0x35 << 26) | (0x157 << 16) | 1,
+            (2 << 18) | (1 << 9),
+            0x7e0c_0501,
+            0x4a04_0006,
+            store_v2[0],
+            store_v2[1],
+            0xbf81_0000,
+        ];
+        let divergent: &[u32] = &[
+            0x7e0c_0500,
+            0x4a04_0006,
+            store_v2[0],
+            store_v2[1],
+            0xbf81_0000,
+        ];
+
+        with_host_wave32(true, || {
+            let nat = build_cs(made_unguarded);
+            let p = crate::spill::build(&nat).expect("build made unguarded");
+            let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                .expect("translate made unguarded wave32");
+            assert_eq!(sh.required_subgroup_size, Some(32));
+            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
+            assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 0);
+            validate_spirv(&sh.spirv).expect("self-validate made unguarded wave32");
+            run_spirv_val(&sh.spirv);
+
+            let nat = build_cs(made_guarded);
+            let p = crate::spill::build(&nat).expect("build made guarded");
+            let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                .expect("translate made guarded wave32");
+            assert_eq!(sh.required_subgroup_size, Some(32));
+            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
+            assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 0);
+            validate_spirv(&sh.spirv).expect("self-validate made guarded wave32");
+            run_spirv_val(&sh.spirv);
+
+            let nat = build_cs(uniform_non_plain);
+            let p = crate::spill::build(&nat).expect("build uniform non-plain");
+            let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                .expect("translate uniform non-plain wave32");
+            assert_eq!(sh.required_subgroup_size, Some(32));
+            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
+            assert_eq!(count_spv_op(&sh.spirv, op::GROUP_NON_UNIFORM_BROADCAST_FIRST), 1);
+            validate_spirv(&sh.spirv).expect("self-validate uniform non-plain wave32");
+            run_spirv_val(&sh.spirv);
+
+            let nat = build_cs(divergent);
+            let p = crate::spill::build(&nat).expect("build divergent");
+            let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                .expect("translate divergent wave32");
+            assert_eq!(sh.required_subgroup_size, Some(32));
+            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 2);
+            validate_spirv(&sh.spirv).expect("self-validate divergent wave32");
+            run_spirv_val(&sh.spirv);
+        });
+
+        with_host_wave32(false, || {
+            for words in [made_unguarded, made_guarded, uniform_non_plain, divergent] {
+                let nat = build_cs(words);
+                let p = crate::spill::build(&nat).expect("build wave64 case");
+                let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                    .expect("translate wave64 case");
+                assert_eq!(sh.required_subgroup_size, Some(64));
+                assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
+                validate_spirv(&sh.spirv).expect("self-validate wave64 case");
+                run_spirv_val(&sh.spirv);
+            }
+        });
+    }
+
+    #[test]
+    fn b2_wave32_lds_left_elides_consecutive_read_barriers_and_keeps_hazards() {
+        let dxbc = minimal_osg1_dxbc();
+        let c = Container::parse(&dxbc).expect("parse minimal dxbc");
+        let build_lds_cs = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(crate::native::ComputeIo {
+                threads: [64, 1, 1],
+                rsrc2: 1 << 15,
+            }),
+            code: words_to_bytes(words),
+        };
+        let multi_read: &[u32] = &[
+            0xd828_0000,
+            0x0000_0200,
+            0xd8d8_0000,
+            0x0300_0000,
+            0xd8d8_0000,
+            0x0400_0000,
+            0xd8d8_0000,
+            0x0500_0000,
+            0xbf81_0000,
+        ];
+        let alternating: &[u32] = &[
+            0xd834_0000,
+            0x0000_0200,
+            0xd8d8_0000,
+            0x0300_0000,
+            0xd834_0000,
+            0x0000_0300,
+            0xd8d8_0000,
+            0x0400_0000,
+            0xbf81_0000,
+        ];
+
+        with_host_wave32(true, || {
+            let nat = build_lds_cs(multi_read);
+            let p = crate::spill::build(&nat).expect("build lds multi_read");
+            let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                .expect("translate lds multi_read wave32");
+            assert_eq!(sh.required_subgroup_size, Some(32));
+            assert_eq!(sh.lds_meetings, [2, 2]);
+            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 2);
+            validate_spirv(&sh.spirv).expect("self-validate lds multi_read wave32");
+            run_spirv_val(&sh.spirv);
+
+            let nat = build_lds_cs(alternating);
+            let p = crate::spill::build(&nat).expect("build lds alternating");
+            let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                .expect("translate lds alternating wave32");
+            assert_eq!(sh.required_subgroup_size, Some(32));
+            assert_eq!(sh.lds_meetings, [4, 0]);
+            assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 4);
+            validate_spirv(&sh.spirv).expect("self-validate lds alternating wave32");
+            run_spirv_val(&sh.spirv);
+        });
+
+        with_host_wave32(false, || {
+            for words in [multi_read, alternating] {
+                let nat = build_lds_cs(words);
+                let p = crate::spill::build(&nat).expect("build lds wave64");
+                let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                    .expect("translate lds wave64");
+                assert_eq!(sh.required_subgroup_size, Some(64));
+                assert_eq!(sh.lds_meetings, [0, 0]);
+                assert_eq!(count_spv_op(&sh.spirv, op::CONTROL_BARRIER), 0);
+                validate_spirv(&sh.spirv).expect("self-validate lds wave64");
+                run_spirv_val(&sh.spirv);
+            }
+        });
+    }
+
+    #[test]
+    fn b3_s_barrier_narrows_to_workgroup_and_keeps_device_for_cross_group_ops() {
+        let dxbc = minimal_osg1_dxbc();
+        let c = Container::parse(&dxbc).expect("parse minimal dxbc");
+        let uav_mem = types::mem_sem::UNIFORM_MEMORY | types::mem_sem::IMAGE_MEMORY;
+
+        let pure_lds_words: &[u32] = &[
+            0xd834_0000,
+            0x0000_0200,
+            0xbf8a_0000,
+            0xd8d8_0000,
+            0x0300_0000,
+            0xbf81_0000,
+        ];
+        for wave32 in [true, false] {
+            with_host_wave32(wave32, || {
+                let nat = NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: false,
+                    vgprs: 8,
+                    layout: Vec::new(),
+                    used: Vec::new(),
+                    io: StageIo::Cs(crate::native::ComputeIo {
+                        threads: [32, 1, 1],
+                        rsrc2: 1 << 15,
+                    }),
+                    code: words_to_bytes(pure_lds_words),
+                };
+                let p = crate::spill::build(&nat).expect("build pure lds barrier");
+                let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                    .expect("translate pure lds barrier");
+                let bars = collect_barriers(&sh.spirv);
+                assert_eq!(bars.len(), 1);
+                let (exec, mem, sem) = bars[0];
+                assert_eq!(exec, Some(types::scope::WORKGROUP));
+                assert_eq!(mem, Some(types::scope::WORKGROUP));
+                assert_eq!(
+                    sem,
+                    Some(types::mem_sem::ACQUIRE_RELEASE | types::mem_sem::WORKGROUP_MEMORY)
+                );
+                validate_spirv(&sh.spirv).expect("self-validate pure lds barrier");
+                run_spirv_val(&sh.spirv);
+            });
+        }
+
+        let uav_prelude: &[u32] = &[0xbe81_0380, 0xf408_0100, 0xfa00_0000];
+        let build_uav_cs = |tail: &[u32]| {
+            let mut words = uav_prelude.to_vec();
+            words.extend_from_slice(tail);
+            words.push(0xbf81_0000);
+            NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![crate::RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(crate::native::ComputeIo {
+                    threads: [32, 1, 1],
+                    rsrc2: 0,
+                }),
+                code: words_to_bytes(&words),
+            }
+        };
+
+        let atomic_tail: &[u32] = &[
+            (0x38 << 26) | (0x32 << 18),
+            (0x80 << 24) | (1 << 16) | (1 << 8),
+            0xbf8a_0000,
+        ];
+        let glc_store_tail: &[u32] = &[
+            (0x38 << 26) | (0x1c << 18) | (1 << 14),
+            (0x80 << 24) | (1 << 16) | (1 << 8),
+            0xbf8a_0000,
+        ];
+        let gl0_inv_tail: &[u32] = &[
+            (0x38 << 26) | (0x1c << 18),
+            (0x80 << 24) | (1 << 16) | (1 << 8),
+            (0x38 << 26) | (0x71 << 18),
+            (0x80 << 24) | (1 << 16),
+            0xbf8a_0000,
+        ];
+        let vscnt_tail: &[u32] = &[
+            (0x38 << 26) | (0x1c << 18),
+            (0x80 << 24) | (1 << 16) | (1 << 8),
+            (0xB << 28) | (0x17 << 23) | (0x7d << 16),
+            0xbf8a_0000,
+        ];
+
+        for (label, tail) in [
+            ("buffer_atomic_add", atomic_tail),
+            ("glc_store", glc_store_tail),
+            ("buffer_gl0_inv", gl0_inv_tail),
+            ("s_waitcnt_vscnt", vscnt_tail),
+        ] {
+            for wave32 in [true, false] {
+                with_host_wave32(wave32, || {
+                    let nat = build_uav_cs(tail);
+                    let p = crate::spill::build(&nat).expect(label);
+                    let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                        .expect(label);
+                    let bars = collect_barriers(&sh.spirv);
+                    assert!(
+                        bars.iter().any(|&(exec, mem, sem)| {
+                            exec == Some(types::scope::WORKGROUP)
+                                && mem == Some(types::scope::DEVICE)
+                                && sem.is_some_and(|s| (s & uav_mem) == uav_mem)
+                        }),
+                        "{label} (wave32={wave32}) must keep DEVICE memory scope: {bars:?}"
+                    );
+                    validate_spirv(&sh.spirv).expect(label);
+                    run_spirv_val(&sh.spirv);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn b6_dwordxn_root_bda_emits_single_helper_call_per_vector_op_wave32_and_wave64() {
+        let dxbc = minimal_osg1_dxbc();
+        let c = Container::parse(&dxbc).expect("parse minimal dxbc");
+        let words: &[u32] = &[
+            0xbe84_0300,
+            0xbe85_0301,
+            0xbe86_03c1,
+            0xbe87_03ff,
+            0x0002_7000,
+            (0x3d << 26) | (0x0a << 18) | (8 << 6) | (4 >> 1),
+            125 << 25,
+            (0x38 << 26) | (0x0e << 18),
+            (0x80 << 24) | ((4 >> 2) << 16) | (10 << 8),
+            (0x37 << 26) | (0x0d << 18) | (2 << 14),
+            (1 << 24),
+            (0x37 << 26) | (0x0f << 18) | (2 << 14) | 16,
+            (3 << 24),
+            (0x37 << 26) | (0x0e << 18) | (2 << 14) | 32,
+            (6 << 24),
+            (0x25 << 25) | (6 << 17) | (6 << 9) | 8,
+            (0x25 << 25) | (7 << 17) | (7 << 9) | (256 + 10),
+            (0x25 << 25) | (8 << 17) | (8 << 9) | (256 + 3),
+            (0x25 << 25) | (9 << 17) | (9 << 9) | (256 + 5),
+            (0x37 << 26) | (0x1d << 18) | (2 << 14),
+            (2 << 16) | (1 << 8),
+            (0x37 << 26) | (0x1f << 18) | (2 << 14) | 16,
+            (2 << 16) | (3 << 8),
+            (0x37 << 26) | (0x1e << 18) | (2 << 14) | 32,
+            (2 << 16) | (6 << 8),
+            0xbf81_0000,
+        ];
+        for wave32 in [true, false] {
+            with_host_wave32(wave32, || {
+                let nat = NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 16,
+                    layout: vec![
+                        crate::RootParam {
+                            root: RootType::Descriptor,
+                            table_offset_dwords: 0,
+                            sgprs: 2,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        crate::RootParam {
+                            root: RootType::Descriptor,
+                            table_offset_dwords: 0,
+                            sgprs: 2,
+                            base_register: 0,
+                            user_data: 2,
+                            slot: 0,
+                        },
+                    ],
+                    used: vec![
+                        crate::native::UsedResource {
+                            kind: crate::native::ResourceType::Srv,
+                            root: RootType::Descriptor,
+                            table_offset_dwords: 0,
+                            lower_bound: 0,
+                            stride: 0,
+                            dwords: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        crate::native::UsedResource {
+                            kind: crate::native::ResourceType::Uav,
+                            root: RootType::Descriptor,
+                            table_offset_dwords: 0,
+                            lower_bound: 0,
+                            stride: 0,
+                            dwords: 0,
+                            user_data: 2,
+                            slot: 0,
+                        },
+                    ],
+                    io: StageIo::Cs(crate::native::ComputeIo {
+                        threads: [64, 1, 1],
+                        rsrc2: 0,
+                    }),
+                    code: words_to_bytes(words),
+                };
+                let p = crate::spill::build(&nat).expect("build b6 dwordxn ir");
+                let sh = translate_spirv_built(&c, &nat, &p, &SpirvOptions::default())
+                    .expect("translate b6 dwordxn shader");
+                let calls = count_spv_op_in_entry(&sh.spirv, op::FUNCTION_CALL);
+                assert_eq!(
+                    calls, 7,
+                    "expected 7 vector helper calls (5 loads + 3 stores with RO CSE deduping identical x4 load, vs 26 scalar calls), got {calls}"
+                );
+                let helper_fns = count_spv_op(&sh.spirv, op::FUNCTION) - 1;
+                assert_eq!(helper_fns, 6, "expected 3 RO load + 3 store vector helpers");
+                validate_spirv(&sh.spirv).expect("self-validate b6 dwordxn spirv");
+                run_spirv_val(&sh.spirv);
+            });
+        }
     }
 
     #[test]

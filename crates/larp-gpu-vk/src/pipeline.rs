@@ -752,7 +752,10 @@ impl PipelineManager {
     }
 
     pub fn pipeline_cache_uuid_hex(&self) -> String {
-        uuid_hex(&self.device.instance.pipeline_cache_uuid)
+        pipeline_cache_key(
+            &self.device.instance.pipeline_cache_uuid,
+            self.device.has_maintenance8,
+        )
     }
 
     pub fn pipeline_cache_set_dir(&self, dir: &Path) {
@@ -760,23 +763,13 @@ impl PipelineManager {
             return;
         }
         let _ = std::fs::create_dir_all(dir);
-        let uuid_str = self.pipeline_cache_uuid_hex();
-        let path = dir.join(format!("vk-pipeline-cache-{uuid_str}.bin"));
-        let legacy_path = dir.join("vk-pipeline-cache.bin");
-        let initial = read_valid_pipeline_cache(
-            &path,
+        let (path, initial) = load_initial_pipeline_cache(
+            dir,
             self.device.instance.vendor_id,
             self.device.instance.device_id,
             &self.device.instance.pipeline_cache_uuid,
-        )
-        .or_else(|| {
-            read_valid_pipeline_cache(
-                &legacy_path,
-                self.device.instance.vendor_id,
-                self.device.instance.device_id,
-                &self.device.instance.pipeline_cache_uuid,
-            )
-        });
+            self.device.has_maintenance8,
+        );
 
         let loaded_bytes = initial.as_ref().map_or(0, Vec::len);
         let create_info = match initial.as_deref() {
@@ -805,6 +798,7 @@ impl PipelineManager {
                 tracing::info!(
                     path = %path.display(),
                     bytes = loaded_bytes,
+                    maintenance8 = self.device.has_maintenance8,
                     "Vulkan pipeline cache ready"
                 );
             }
@@ -2068,6 +2062,38 @@ fn uuid_hex(uuid: &[u8; 16]) -> String {
     s
 }
 
+fn pipeline_cache_key(uuid: &[u8; 16], has_maintenance8: bool) -> String {
+    let hex = uuid_hex(uuid);
+    if has_maintenance8 {
+        format!("{hex}-maint8")
+    } else {
+        hex
+    }
+}
+
+fn pipeline_cache_path(dir: &Path, uuid: &[u8; 16], has_maintenance8: bool) -> PathBuf {
+    let key = pipeline_cache_key(uuid, has_maintenance8);
+    dir.join(format!("vk-pipeline-cache-{key}.bin"))
+}
+
+fn load_initial_pipeline_cache(
+    dir: &Path,
+    vendor_id: u32,
+    device_id: u32,
+    uuid: &[u8; 16],
+    has_maintenance8: bool,
+) -> (PathBuf, Option<Vec<u8>>) {
+    let path = pipeline_cache_path(dir, uuid, has_maintenance8);
+    let legacy_path = dir.join("vk-pipeline-cache.bin");
+    let initial = read_valid_pipeline_cache(&path, vendor_id, device_id, uuid).or_else(|| {
+        if has_maintenance8 {
+            return None;
+        }
+        read_valid_pipeline_cache(&legacy_path, vendor_id, device_id, uuid)
+    });
+    (path, initial)
+}
+
 fn should_skip_cache_shrink(loaded_bytes: u64, disk_bytes: u64, new_bytes: u64) -> bool {
     loaded_bytes > 0 && disk_bytes > 0 && new_bytes < loaded_bytes.max(disk_bytes)
 }
@@ -2082,8 +2108,8 @@ fn vk_err(op: &str, err: vk::Result) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::{
-        FxHashMap, PipelineId, make_pipeline_id, pipeline_id_parts, should_skip_cache_shrink,
-        vk_cache_header_valid,
+        FxHashMap, PipelineId, load_initial_pipeline_cache, make_pipeline_id,
+        pipeline_cache_path, pipeline_id_parts, should_skip_cache_shrink, vk_cache_header_valid,
     };
 
     fn make_cache_header(
@@ -2159,5 +2185,45 @@ mod tests {
         let removed = make_pipeline_id(7, 1);
         assert_eq!(map.remove(&removed), Some(70));
         assert_eq!(map.get(&removed), None);
+    }
+
+    #[test]
+    fn pipeline_cache_maint8_isolates_filename_and_blocks_legacy_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-vk-maint8-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let uuid = [0x10u8, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01];
+        let path_m0 = pipeline_cache_path(&dir, &uuid, false);
+        let path_m1 = pipeline_cache_path(&dir, &uuid, true);
+        assert_ne!(path_m0, path_m1);
+        assert!(path_m1.file_name().unwrap().to_str().unwrap().contains("maint8"));
+        assert!(!path_m0.file_name().unwrap().to_str().unwrap().contains("maint8"));
+
+        let mut legacy_blob = make_cache_header(32, 1, 0x10DE, 0x2684, uuid).to_vec();
+        legacy_blob.extend_from_slice(b"legacy-non-maint8");
+        std::fs::write(dir.join("vk-pipeline-cache.bin"), &legacy_blob).unwrap();
+
+        let (got_path_m1, got_data_m1) =
+            load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, true);
+        assert_eq!(got_path_m1, path_m1);
+        assert!(got_data_m1.is_none());
+
+        let (got_path_m0, got_data_m0) =
+            load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, false);
+        assert_eq!(got_path_m0, path_m0);
+        assert_eq!(got_data_m0.as_deref(), Some(legacy_blob.as_slice()));
+
+        let mut maint8_blob = make_cache_header(32, 1, 0x10DE, 0x2684, uuid).to_vec();
+        maint8_blob.extend_from_slice(b"maint8-cache");
+        std::fs::write(&path_m1, &maint8_blob).unwrap();
+
+        let (_, loaded_m1) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, true);
+        assert_eq!(loaded_m1.as_deref(), Some(maint8_blob.as_slice()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

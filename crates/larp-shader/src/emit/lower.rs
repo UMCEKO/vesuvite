@@ -1099,7 +1099,7 @@ pub(crate) fn need(block: usize) {
 /// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+pub(crate) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut same: HashSet<Value> = HashSet::new();
     for b in crate::ir::reverse_postorder(&p.blocks) {
@@ -1149,14 +1149,14 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
 }
 
 /// VGPR values made of scalars ([`scalar_made`]).
-#[derive(Default)]
-struct Made {
+#[derive(Clone, Default)]
+pub(crate) struct Made {
     /// The instructions and VGPR joins that make such a value.
-    makes: HashSet<Value>,
+    pub(crate) makes: HashSet<Value>,
     /// The instructions among them, by site: evaluated once more in every lane, whatever EXEC.
-    evals: HashSet<(usize, usize)>,
+    pub(crate) evals: HashSet<(usize, usize)>,
     /// `v_readfirstlane_b32` sites that read one where the lanes in EXEC hold it.
-    reads: HashSet<(usize, usize)>,
+    pub(crate) reads: HashSet<(usize, usize)>,
 }
 
 /// The compiler computes with scalars in VGPRs (a float operation has no scalar form) and
@@ -1178,7 +1178,7 @@ struct Made {
 // shortcut: with no lane in EXEC the console's first-lane read gives lane 0's register, which
 // such a lane does not hold as made; the made number is given all the same. The compiler reads
 // a first lane only for values it uses under that EXEC.
-fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -> Made {
+pub(crate) fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -> Made {
     const PLAIN: &[&str] = &[
         "v_mov_b32", "v_add_f32", "v_sub_f32", "v_subrev_f32", "v_mul_f32", "v_mul_legacy_f32",
         "v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32", "v_max_f32", "v_min_f32",
@@ -1860,7 +1860,7 @@ pub(crate) struct Meetings {
 
 /// The LDS meetings of a split program ([`Lower::split_lds`]) that are left out
 /// ([`lds_left_out`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LdsLeft {
     /// LDS reads in blocks every lane runs, by (IR block, instruction).
     pub(crate) reads: HashSet<(usize, usize)>,
@@ -2099,7 +2099,7 @@ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
-    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane

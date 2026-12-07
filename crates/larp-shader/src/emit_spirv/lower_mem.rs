@@ -163,18 +163,25 @@ pub(super) fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, Wh
     if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
         let (target, shift) = resolve_raw_target_and_shift(ctx, src, false, false, None)?;
         let prepared = prepare_raw_read(ctx, target, false);
-        for k in 0..count {
-            let a = if k == 0 {
-                addr
-            } else {
-                emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
-            };
-            let a = match shift {
-                Some(sh) => shifted_offset(ctx, a, sh),
-                None => a,
-            };
-            let x = load_prepared_raw_u32(ctx, prepared, a);
-            ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
+        if shift.is_none() && count >= 2 {
+            let xs = load_prepared_raw_vec(ctx, prepared, addr, count);
+            for (k, x) in xs.into_iter().enumerate() {
+                ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
+            }
+        } else {
+            for k in 0..count {
+                let a = if k == 0 {
+                    addr
+                } else {
+                    emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
+                };
+                let a = match shift {
+                    Some(sh) => shifted_offset(ctx, a, sh),
+                    None => a,
+                };
+                let x = load_prepared_raw_u32(ctx, prepared, a);
+                ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
+            }
         }
         return Ok(true);
     }
@@ -197,14 +204,8 @@ pub(super) fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, Wh
     }
     let target = resolve_raw_target(ctx, src, false, true)?;
     let prepared = prepare_raw_read(ctx, target, false);
-    for k in 0..count {
-        let a = if k == 0 {
-            addr
-        } else {
-            emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
-        };
-        let a = emit_u32_bin_c(ctx, op::BITWISE_AND, a, !3);
-        let x = load_prepared_raw_u32(ctx, prepared, a);
+    let xs = load_prepared_raw_vec(ctx, prepared, addr, count);
+    for (k, x) in xs.into_iter().enumerate() {
         ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
     }
     Ok(true)
@@ -353,19 +354,26 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
             None => (resolve_raw_target(ctx, src, false, true)?, None),
         };
         let prepared = prepare_raw_read(ctx, target, false);
-        for k in 0..count {
-            let a = if k == 0 {
-                byte
-            } else {
-                emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * k)
-            };
-            let a = emit_u32_bin_c(ctx, op::BITWISE_AND, a, !3);
-            let a = match base_at {
-                Some(at) => emit_u32_bin(ctx, op::I_ADD, at, a),
-                None => a,
-            };
-            let x = load_prepared_raw_u32(ctx, prepared, a);
-            ctx.write_guarded(inst, Reg::V(reg + k as u8), x, guard);
+        if base_at.is_none() && count >= 2 {
+            let xs = load_prepared_raw_vec(ctx, prepared, byte, count);
+            for (k, x) in xs.into_iter().enumerate() {
+                ctx.write_guarded(inst, Reg::V(reg + k as u8), x, guard);
+            }
+        } else {
+            for k in 0..count {
+                let a = if k == 0 {
+                    byte
+                } else {
+                    emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * k)
+                };
+                let a = emit_u32_bin_c(ctx, op::BITWISE_AND, a, !3);
+                let a = match base_at {
+                    Some(at) => emit_u32_bin(ctx, op::I_ADD, at, a),
+                    None => a,
+                };
+                let x = load_prepared_raw_u32(ctx, prepared, a);
+                ctx.write_guarded(inst, Reg::V(reg + k as u8), x, guard);
+            }
         }
         return Ok(true);
     }
@@ -481,10 +489,7 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
         let target = resolve_raw_target(ctx, src, true, false)?;
         let guarded_blk = guard.map(|g| ctx.begin_guarded(g));
         let rov = begin_rov(ctx, true);
-        for (k, val) in vals.into_iter().enumerate() {
-            let at = emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k as u32);
-            store_raw_u32(ctx, target, at, val);
-        }
+        store_raw_vec(ctx, target, off, &vals);
         end_rov(ctx, rov);
         if let Some((_, merge)) = guarded_blk {
             ctx.end_guarded(merge);
@@ -564,16 +569,7 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
         };
         let rov = begin_rov(ctx, uav);
         let prepared = prepare_raw_read(ctx, target, uav);
-        let xs: Vec<SpvId> = (0..count)
-            .map(|k| {
-                let at = if k == 0 {
-                    off
-                } else {
-                    emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k)
-                };
-                load_prepared_raw_u32(ctx, prepared, at)
-            })
-            .collect();
+        let xs = load_prepared_raw_vec(ctx, prepared, off, count);
         end_rov(ctx, rov);
         xs
     };
@@ -908,10 +904,7 @@ pub(super) fn lower_flat_memory(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<b
         let vals = vgprs_u32(ctx, inst, data.as_ref().ok_or("global store data")?, n)?;
         let guarded_blk = guard.map(|g| ctx.begin_guarded(g));
         let rov = begin_rov(ctx, true);
-        for (k, val) in vals.into_iter().enumerate() {
-            let at = emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k as u32);
-            store_raw_u32(ctx, target, at, val);
-        }
+        store_raw_vec(ctx, target, off, &vals);
         end_rov(ctx, rov);
         if let Some((_, merge)) = guarded_blk {
             ctx.end_guarded(merge);
@@ -949,6 +942,16 @@ pub(super) fn lower_flat_memory(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<b
         Some(resolve_raw_target(ctx, &src, false, false)?)
     };
     let prepared = target.map(|t| prepare_raw_read(ctx, t, false));
+    if sub.is_none()
+        && let Some(p) = prepared
+        && n >= 2
+    {
+        let xs = load_prepared_raw_vec(ctx, p, off, n);
+        for (k, x) in xs.into_iter().enumerate() {
+            ctx.write_guarded(inst, Reg::V(reg + k as u8), x, guard);
+        }
+        return Ok(true);
+    }
     for k in 0..n {
         let x = match sub {
             None => {
@@ -1024,8 +1027,15 @@ pub(super) fn lower_lds(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, Why
             .as_ref()
             .is_none_or(|(all, _)| all.get(ctx.cur_ir).copied().unwrap_or(false))
     {
-        ctx.group_barrier(ctx.cur, false);
-        ctx.lds_meetings[0] += 1;
+        let left = ctx
+            .split_facts
+            .lds_left
+            .reads
+            .contains(&(ctx.cur_ir, ctx.cur_inst));
+        ctx.lds_meetings[usize::from(left)] += 1;
+        if !left {
+            ctx.group_barrier(ctx.cur, false);
+        }
     }
     let site = (ctx.cur_ir, ctx.cur_inst);
     let guard = ctx.guard(site.0, site.1);
@@ -1553,6 +1563,139 @@ fn load_prepared_raw_u32(
                 decorate_non_uniform(ctx, elem_ptr);
             }
             ctx.b.emit_res(ctx.cur, op::LOAD, u32_ty, &[elem_ptr])
+        }
+    }
+}
+
+fn load_prepared_raw_vec(
+    ctx: &mut LowerCtx<'_>,
+    prepared: PreparedRawRead,
+    byte_off: SpvId,
+    count: u32,
+) -> Vec<SpvId> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![load_prepared_raw_u32(ctx, prepared, byte_off)];
+    }
+    if count > 4 {
+        let mut out = Vec::with_capacity(count as usize);
+        let mut done = 0u32;
+        while done < count {
+            let chunk = (count - done).min(4);
+            let at = if done == 0 {
+                byte_off
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, byte_off, 4 * done)
+            };
+            out.extend(load_prepared_raw_vec(ctx, prepared, at, chunk));
+            done += chunk;
+        }
+        return out;
+    }
+    let clamped = emit_umin_u32_c(ctx, byte_off, RAW_OFFSET_CLAMP);
+    match prepared {
+        PreparedRawRead::Bda {
+            addr,
+            size,
+            read_only,
+        } => {
+            let vec = ctx.load_bda_vec_checked(addr, size, clamped, read_only, count);
+            let u32_ty = ctx.b.ty_u32();
+            (0..count)
+                .map(|k| {
+                    ctx.b
+                        .emit_res(ctx.cur, op::COMPOSITE_EXTRACT, u32_ty, &[vec, k])
+                })
+                .collect()
+        }
+        PreparedRawRead::Set0 {
+            buf_ptr,
+            non_uniform,
+        } => {
+            let u32_ty = ctx.b.ty_u32();
+            let dword_idx = emit_u32_bin_c(ctx, op::SHIFT_RIGHT_LOGICAL, clamped, 2);
+            let ptr_u32 = ctx.b.ty_ptr(storage::STORAGE_BUFFER, u32_ty);
+            let c0 = ctx.b.const_u32(0);
+            (0..count)
+                .map(|k| {
+                    let idx = if k == 0 {
+                        dword_idx
+                    } else {
+                        emit_u32_bin_c(ctx, op::I_ADD, dword_idx, k)
+                    };
+                    let elem_ptr = ctx.b.emit_res(
+                        ctx.cur,
+                        op::ACCESS_CHAIN,
+                        ptr_u32,
+                        &[buf_ptr, c0, idx],
+                    );
+                    if non_uniform {
+                        decorate_non_uniform(ctx, elem_ptr);
+                    }
+                    ctx.b.emit_res(ctx.cur, op::LOAD, u32_ty, &[elem_ptr])
+                })
+                .collect()
+        }
+    }
+}
+
+fn store_raw_vec(ctx: &mut LowerCtx<'_>, target: RawTarget, byte_off: SpvId, vals: &[SpvId]) {
+    if vals.is_empty() {
+        return;
+    }
+    if vals.len() == 1 {
+        store_raw_u32(ctx, target, byte_off, vals[0]);
+        return;
+    }
+    if vals.len() > 4 {
+        let mut done = 0usize;
+        while done < vals.len() {
+            let chunk = (vals.len() - done).min(4);
+            let at = if done == 0 {
+                byte_off
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, byte_off, 4 * done as u32)
+            };
+            store_raw_vec(ctx, target, at, &vals[done..done + chunk]);
+            done += chunk;
+        }
+        return;
+    }
+    let clamped = emit_umin_u32_c(ctx, byte_off, RAW_OFFSET_CLAMP);
+    match target {
+        RawTarget::Bda { addr, size, .. } => {
+            let n = vals.len() as u32;
+            let vec_ty = ctx.b.ty_vec(ScalarTy::U32, n as u8);
+            let vec = ctx
+                .b
+                .emit_res(ctx.cur, op::COMPOSITE_CONSTRUCT, vec_ty, vals);
+            ctx.store_bda_vec_checked(addr, size, clamped, vec, n);
+        }
+        RawTarget::Set0 { slot, non_uniform } => {
+            let buf_ptr = set0_storage_buf_ptr(ctx, slot, non_uniform, true);
+            let u32_ty = ctx.b.ty_u32();
+            let dword_idx = emit_u32_bin_c(ctx, op::SHIFT_RIGHT_LOGICAL, clamped, 2);
+            let ptr_u32 = ctx.b.ty_ptr(storage::STORAGE_BUFFER, u32_ty);
+            let c0 = ctx.b.const_u32(0);
+            for (k, &val) in vals.iter().enumerate() {
+                let idx = if k == 0 {
+                    dword_idx
+                } else {
+                    emit_u32_bin_c(ctx, op::I_ADD, dword_idx, k as u32)
+                };
+                let elem_ptr = ctx.b.emit_res(
+                    ctx.cur,
+                    op::ACCESS_CHAIN,
+                    ptr_u32,
+                    &[buf_ptr, c0, idx],
+                );
+                if non_uniform {
+                    decorate_non_uniform(ctx, elem_ptr);
+                }
+                ctx.b.emit(ctx.cur, op::STORE, &[elem_ptr, val]);
+            }
         }
     }
 }

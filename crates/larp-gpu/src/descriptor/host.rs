@@ -5134,6 +5134,7 @@ mod linux {
 
     const PORTABLE_VIEWS: u32 = larp_gpu_abi::MAX_VIEW_SLOTS_PORTABLE;
     const SINGLES: u32 = 1 << 17;
+    const COMPACT_SINGLES: u32 = 1 << 15;
     const STAGED: u32 = 1 << 18;
     const SAMPLERS: u32 = larp_gpu_abi::MAX_SAMPLER_SLOTS;
     const REMADE_AWAY: u64 = u32::MAX as u64;
@@ -5239,7 +5240,7 @@ mod linux {
         if size >= 1_000_000 {
             (SINGLES, STAGED)
         } else {
-            let singles = (size / 4).clamp(16_384, SINGLES);
+            let singles = (size / 4).clamp(16_384, COMPACT_SINGLES);
             let staged = (size / 16).min(4_096);
             (singles, staged)
         }
@@ -5268,9 +5269,16 @@ mod linux {
                 .filter(|&v| v > 32_768)
                 .unwrap_or(PORTABLE_VIEWS);
             larp_shader::emit::set_view_heap_limit(views - 1);
+            let (singles, staged) = region_sizes(views);
             let end = title_end(views);
             larp_shader::emit::set_view_title_limit(end);
-            tracing::info!(views, title_slots = end, "host view heaps: limit configured from HostBackend");
+            tracing::info!(
+                views,
+                title_slots = end,
+                singles,
+                staged,
+                "host view heaps: limit configured from HostBackend"
+            );
         });
     }
 
@@ -7471,6 +7479,30 @@ mod linux {
             let empty_record = [0u32; 8];
             assert!(heap.mirror_if_needed(3, empty_record.as_ptr() as u64).is_none());
             assert!(heap.buffer_slots().is_empty());
+        }
+
+        #[test]
+        fn compact_vulkan_view_heap_layout_lifts_title_end_without_overlap() {
+            let view_slots = 524_288u32;
+            assert!(view_slots <= 524_288);
+            let (singles, staged) = region_sizes(view_slots);
+            let end = title_end(view_slots);
+            assert_eq!(singles, COMPACT_SINGLES);
+            assert_eq!(singles, 32_768);
+            assert_eq!(staged, 4_096);
+            assert_eq!(end, 487_422);
+            assert!(end >= 480_000);
+            let title_null = end;
+            let dynamic_base = end + 1;
+            let staged_base = dynamic_base + singles;
+            let slots_end = staged_base + staged;
+            let limit = view_slots - 1;
+            assert!(title_null < dynamic_base);
+            assert_eq!(dynamic_base + singles, staged_base);
+            assert_eq!(slots_end, limit);
+            assert!(limit < view_slots);
+            assert_eq!(end + 1 + singles + staged + 1, view_slots);
+            assert_eq!(title_end(PORTABLE_VIEWS), 606_782);
         }
     }
 } // mod linux

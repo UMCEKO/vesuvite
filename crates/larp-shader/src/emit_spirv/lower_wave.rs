@@ -15,6 +15,15 @@ use super::types::{
 const EXCHANGE_BATCH_MAX: u32 = 16;
 const MAX_LDS_DWORDS: u32 = 8192;
 
+#[derive(Clone, Default)]
+pub(crate) struct SplitFacts {
+    pub(crate) uniform: HashSet<Value>,
+    pub(crate) own_alike: HashSet<Value>,
+    pub(crate) own_totals: HashSet<Value>,
+    pub(crate) made_of: dxil_lower::Made,
+    pub(crate) lds_left: dxil_lower::LdsLeft,
+}
+
 #[derive(Clone)]
 #[allow(dead_code)]
 pub(super) struct WavePlan {
@@ -28,6 +37,7 @@ pub(super) struct WavePlan {
     pub lds_exchange_bytes: u32,
     pub exchange_pairs: u32,
     pub all_lanes: Vec<bool>,
+    pub split_facts: SplitFacts,
 }
 
 pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
@@ -50,6 +60,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
             lds_exchange_bytes: 0,
             exchange_pairs: 0,
             all_lanes: Vec::new(),
+            split_facts: SplitFacts::default(),
         },
         StageIo::Cs(cs) => {
             let t = cs.threads;
@@ -80,6 +91,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
             let mut exchange_dwords = 0u32;
             let mut exchange_pairs = 0u32;
             let mut all_lanes = vec![true; ctx.p.blocks.len()];
+            let mut split_facts = SplitFacts::default();
             if wave == 64
                 && crate::emit::host_uses_wave32()
                 && (console_lanes || one_wave && lds_dwords > 0)
@@ -151,6 +163,14 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
                                 split_wave64 = true;
                                 split_lds = split && !own_barriers;
                                 all_lanes = all;
+                                if split_lds {
+                                    let (blocks, meet) = match &lds_meet {
+                                        Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
+                                        None => (&all_lanes[..], None),
+                                    };
+                                    split_facts.lds_left =
+                                        dxil_lower::lds_left_out(ctx.p, ctx.st, blocks, meet);
+                                }
                                 if crosses {
                                     let console_waves = group.div_ceil(64).max(1);
                                     let avail = MAX_LDS_DWORDS.saturating_sub(ctx.lds_dwords);
@@ -161,6 +181,24 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
                                     };
                                     exchange_dwords += 2 * pairs * console_waves;
                                     exchange_pairs = pairs;
+                                    if group > 32 {
+                                        split_facts.uniform =
+                                            dxil_lower::lane_uniform(ctx.p, ctx.st, &all_lanes);
+                                        let own_bits = crate::emit::own_bits::find(ctx.p, ctx.st);
+                                        let mut per_lane = ctx.res.waterfall.reads.clone();
+                                        per_lane.extend(
+                                            own_bits.totals.iter().chain(&own_bits.alike).copied(),
+                                        );
+                                        let made = dxil_lower::scalar_made(
+                                            ctx.p,
+                                            ctx.st,
+                                            &all_lanes,
+                                            &per_lane,
+                                        );
+                                        split_facts.own_alike = own_bits.alike;
+                                        split_facts.own_totals = own_bits.totals;
+                                        split_facts.made_of = prune_made(ctx.p, made);
+                                    }
                                 }
                             }
                         }
@@ -183,6 +221,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
                 lds_exchange_bytes: exchange_dwords * 4,
                 exchange_pairs,
                 all_lanes,
+                split_facts,
             }
         }
         _ => WavePlan {
@@ -196,6 +235,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
             lds_exchange_bytes: 0,
             exchange_pairs: 0,
             all_lanes: Vec::new(),
+            split_facts: SplitFacts::default(),
         },
     }
 }
@@ -434,7 +474,8 @@ pub(super) fn lower_wave_sections(
     }
     if !is_split_exchange(ctx) || ctx.exchange_pairs < 2 {
         for (v, shape) in entries {
-            let val = lower_shape(ctx, shape)?;
+            let own = ctx.split_facts.own_totals.contains(&v);
+            let val = lower_shape(ctx, shape, own)?;
             ctx.write_placed(v, SVal::U32(val));
         }
         return Ok(true);
@@ -519,6 +560,12 @@ pub(super) fn lower_wave_sections(
                     } else {
                         ctx.write_placed(v, SVal::U32(mine));
                     }
+                } else if ctx.split_facts.own_totals.contains(&v)
+                    && wave_op == Op::Or
+                    && !all_lanes(ctx, ctx.cur_ir)
+                {
+                    let (r, _, _, _) = emit_subgroup_shape(ctx, wave_op, masked, None);
+                    ctx.write_placed(v, SVal::U32(r));
                 } else {
                     if !all_lanes(ctx, ctx.cur_ir) {
                         dxil_lower::need(ctx.cur_ir);
@@ -982,8 +1029,35 @@ fn lower_readfirstlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), &'stat
         ctx.write(inst, Reg::S(code), SVal::U32(a));
         return Ok(());
     }
+    if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+        if inst.read(Reg::V(reg)).is_some_and(|x| ctx.split_facts.own_alike.contains(&x)))
+    {
+        let a = read_operand(ctx, inst, v.src.first().ok_or("a readfirstlane source")?)?;
+        ctx.write(inst, Reg::S(code), SVal::U32(a));
+        return Ok(());
+    }
+    if ctx
+        .split_facts
+        .made_of
+        .reads
+        .contains(&(ctx.cur_ir, ctx.cur_inst))
+        && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+        && let Some(src_v) = inst.read(Reg::V(reg))
+        && let Some(&m) = ctx.made.get(&src_v)
+    {
+        ctx.made_read_vals.insert(src_v);
+        ctx.write(inst, Reg::S(code), SVal::U32(m));
+        return Ok(());
+    }
+    let alike = match v.src.first() {
+        Some(&Operand::Vector { reg, .. }) => inst
+            .read(Reg::V(reg))
+            .is_some_and(|x| ctx.split_facts.uniform.contains(&x)),
+        _ => true,
+    };
     let is_ps = ctx.native.stage == HwStage::Ps;
-    if is_split_exchange(ctx) && all_lanes(ctx, ctx.cur_ir) && !is_ps && ctx.in_guard == 0 {
+    if is_split_exchange(ctx) && !alike && all_lanes(ctx, ctx.cur_ir) && !is_ps && ctx.in_guard == 0
+    {
         if let Some(&cached) = ctx.lane_batch.get(&(ctx.cur_ir, ctx.cur_inst)) {
             ctx.write(inst, Reg::S(code), SVal::U32(cached));
             return Ok(());
@@ -1015,6 +1089,7 @@ fn lower_readfirstlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), &'stat
                         .first()
                         .is_some_and(|w| ctx.res.waterfall.reads.contains(&w.1))
                     || ctx.lane_batch.contains_key(&(cur_ir, j))
+                    || readfirstlane_elided(ctx, cur_ir, j, q)
                 {
                     continue;
                 }
@@ -1096,7 +1171,7 @@ fn lower_readfirstlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), &'stat
     let a = read_operand(ctx, inst, v.src.first().ok_or("a readfirstlane source")?)?;
     let guard = cur_guard(ctx);
     let (mine, any, helper) = first_lane(ctx, a, guard, is_ps);
-    let mut r = if is_split_exchange(ctx) && all_lanes(ctx, ctx.cur_ir) {
+    let mut r = if is_split_exchange(ctx) && !alike && all_lanes(ctx, ctx.cur_ir) {
         let mut c = ctx.cur;
         if guard.is_none() {
             let (lo, _) = exchange_halves(ctx, &mut c, mine);
@@ -1414,7 +1489,7 @@ fn emit_subgroup_shape(
     (r, ty, is_float, is_signed)
 }
 
-fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape) -> Result<SpvId, &'static str> {
+fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape, own: bool) -> Result<SpvId, &'static str> {
     let (wave_op, src, mask, ident, prefix) = match shape {
         Shape::K(k) => return Ok(ctx.b.const_u32(k)),
         Shape::Value(v) => return ctx.u32_of(v),
@@ -1443,7 +1518,9 @@ fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape) -> Result<SpvId, &'static s
         return lower_half_sum(ctx, masked);
     }
     let (mut r, ty, is_float, is_signed) = emit_subgroup_shape(ctx, wave_op, masked, prefix);
-    if is_split_exchange(ctx) {
+    if is_split_exchange(ctx)
+        && !(own && prefix.is_none() && wave_op == Op::Or && !all_lanes(ctx, ctx.cur_ir))
+    {
         if !all_lanes(ctx, ctx.cur_ir) {
             dxil_lower::need(ctx.cur_ir);
             return Err("a wave reduction where not every lane runs");
@@ -2192,6 +2269,108 @@ fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     })
 }
 
+fn readfirstlane_elided(ctx: &LowerCtx<'_>, ir_b: usize, inst_idx: usize, inst: &Inst) -> bool {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    match v.src.first() {
+        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| {
+            ctx.split_facts.own_alike.contains(&x)
+                || ctx.split_facts.uniform.contains(&x)
+                || (ctx.split_facts.made_of.reads.contains(&(ir_b, inst_idx))
+                    && ctx.made.contains_key(&x))
+        }),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn prune_made(p: &crate::ir::Program, mut made: dxil_lower::Made) -> dxil_lower::Made {
+    if made.reads.is_empty() {
+        return dxil_lower::Made::default();
+    }
+    let mut def_inst: std::collections::HashMap<Value, (usize, usize)> =
+        std::collections::HashMap::new();
+    for &(b, i) in &made.evals {
+        for &(_, w) in &p.blocks[b].insts[i].writes {
+            def_inst.insert(w, (b, i));
+        }
+    }
+    let mut def_phi: std::collections::HashMap<Value, &[Value]> = std::collections::HashMap::new();
+    for blk in &p.blocks {
+        for phi in &blk.phis {
+            if made.makes.contains(&phi.value) {
+                def_phi.insert(phi.value, &phi.args);
+            }
+        }
+    }
+    let mut needed: HashSet<Value> = HashSet::new();
+    let mut work: Vec<Value> = Vec::new();
+    for &(b, i) in &made.reads {
+        let inst = &p.blocks[b].insts[i];
+        if let Fields::Valu(v) = &inst.fields
+            && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+            && let Some(x) = inst.read(Reg::V(reg))
+            && made.makes.contains(&x)
+            && needed.insert(x)
+        {
+            work.push(x);
+        }
+    }
+    while let Some(v) = work.pop() {
+        if let Some(args) = def_phi.get(&v) {
+            for &a in *args {
+                if made.makes.contains(&a) && needed.insert(a) {
+                    work.push(a);
+                }
+            }
+        }
+        if let Some(&(b, i)) = def_inst.get(&v) {
+            let inst = &p.blocks[b].insts[i];
+            let regs: Vec<u8> = match &inst.fields {
+                Fields::Valu(va) => va
+                    .src
+                    .iter()
+                    .filter_map(|opnd| match *opnd {
+                        Operand::Vector { reg, .. } => Some(reg),
+                        _ => None,
+                    })
+                    .collect(),
+                Fields::Buffer {
+                    addr: Operand::Vector { reg, dwords },
+                    offen,
+                    idxen,
+                    ..
+                } if *offen || *idxen => (*reg..*reg + *dwords).collect(),
+                Fields::Image { addr, .. } => addr
+                    .iter()
+                    .flat_map(|opnd| match *opnd {
+                        Operand::Vector { reg, dwords } => reg..reg + dwords,
+                        _ => 0..0,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for reg in regs {
+                if let Some(y) = inst.read(Reg::V(reg))
+                    && made.makes.contains(&y)
+                    && needed.insert(y)
+                {
+                    work.push(y);
+                }
+            }
+        }
+    }
+    made.makes.retain(|v| needed.contains(v));
+    made.evals
+        .retain(|&(b, i)| p.blocks[b].insts[i].writes.iter().any(|(_, w)| needed.contains(w)));
+    made.reads.retain(|&(b, i)| {
+        let inst = &p.blocks[b].insts[i];
+        matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Vector { reg, .. }) if inst.read(Reg::V(reg)).is_some_and(|x| needed.contains(&x))))
+    });
+    made
+}
+
 fn lane_constant_masks(st: &Structured) -> bool {
     let whens = st.exits.iter().filter_map(|e| match *e {
         LaneExit::Branch { when, .. } => Some(when),
@@ -2223,4 +2402,107 @@ fn lane_constant_masks(st: &Structured) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit_spirv::SpirvOptions;
+    use crate::native::{ComputeIo, NativeProgram};
+
+    fn with_host_wave32<R>(wave32: bool, f: impl FnOnce() -> R) -> R {
+        let was = dxil_lower::TEST_HOST_WAVE32.replace(Some(wave32));
+        let r = f();
+        dxil_lower::TEST_HOST_WAVE32.set(was);
+        r
+    }
+
+    fn plan_cs(words: &[u32], wave64: bool, threads: [u32; 3], rsrc2: u32) -> (crate::ir::Program, WavePlan) {
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { threads, rsrc2 }),
+            code,
+        };
+        let p = crate::spill::build(&native).expect("build cs ir");
+        let st = crate::structure::structure(&p).expect("structure cs");
+        let io = crate::io::raise(&p, &native).expect("raise cs io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("track cs resources");
+        let ctx = LowerCtx::new(
+            &native,
+            &p,
+            &st,
+            &io,
+            &res,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            0,
+            SpirvOptions::default(),
+            by_hash::Rules::default(),
+        );
+        let plan = plan_wave(&ctx);
+        (p, plan)
+    }
+
+    #[test]
+    fn split_facts_populated_for_wave32_split_and_empty_for_wave64() {
+        let words: &[u32] = &[0x7e02_0200, 0x7e02_0501, 0xbf81_0000];
+        with_host_wave32(false, || {
+            let (_, plan) = plan_cs(words, true, [64, 1, 1], 0);
+            assert!(!plan.split_wave64);
+            assert_eq!(plan.required_subgroup_size, Some(64));
+            assert!(plan.split_facts.uniform.is_empty());
+            assert!(plan.split_facts.own_alike.is_empty());
+            assert!(plan.split_facts.lds_left.reads.is_empty());
+        });
+        with_host_wave32(true, || {
+            let (_, small) = plan_cs(words, true, [32, 1, 1], 0);
+            assert!(small.split_wave64);
+            assert!(small.split_facts.uniform.is_empty());
+            assert!(small.split_facts.own_alike.is_empty());
+            let (p, plan) = plan_cs(words, true, [64, 1, 1], 0);
+            assert!(plan.split_wave64);
+            assert_eq!(plan.required_subgroup_size, Some(32));
+            let v1 = p.blocks[0].insts[0].write(Reg::V(1)).expect("v_mov_b32 writes v1");
+            assert!(plan.split_facts.uniform.contains(&v1));
+            let st = crate::structure::structure(&p).expect("structure");
+            let made = dxil_lower::scalar_made(&p, &st, &plan.all_lanes, &[]);
+            assert!(made.makes.contains(&v1));
+            assert!(made.reads.contains(&(0, 1)));
+        });
+    }
+
+    #[test]
+    fn split_facts_computes_lds_left_only_when_split_lds() {
+        let words: &[u32] = &[
+            0xd828_0000,
+            0x0000_0200,
+            0xd8d8_0000,
+            0x0300_0000,
+            0xd8d8_0000,
+            0x0400_0000,
+            0xbf81_0000,
+        ];
+        with_host_wave32(false, || {
+            let (_, plan) = plan_cs(words, true, [64, 1, 1], 1 << 15);
+            assert!(!plan.split_lds);
+            assert!(plan.split_facts.lds_left.reads.is_empty());
+        });
+        with_host_wave32(true, || {
+            let (_, plan) = plan_cs(words, true, [64, 1, 1], 1 << 15);
+            assert!(plan.split_lds);
+            assert!(plan.split_facts.uniform.is_empty());
+            assert!(!plan.split_facts.lds_left.reads.contains(&(0, 1)));
+            assert!(plan.split_facts.lds_left.reads.contains(&(0, 2)));
+        });
+    }
 }

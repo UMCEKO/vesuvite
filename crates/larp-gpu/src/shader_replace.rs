@@ -52,10 +52,14 @@ use larp_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, Stat
 use larp_shader::{Container, DxilProgram, FourCC};
 use larp_shader::{HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(feature = "diagnostics")))]
 const FOLDER_NAME: &str = "shader-replace-spv";
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+const FOLDER_NAME: &str = "shader-replace-spv-diag";
+#[cfg(all(not(target_os = "linux"), not(feature = "diagnostics")))]
 const FOLDER_NAME: &str = "shader-replace";
+#[cfg(all(not(target_os = "linux"), feature = "diagnostics"))]
+const FOLDER_NAME: &str = "shader-replace-diag";
 
 #[cfg(target_os = "linux")]
 const SHADER_EXT: &str = ".spv";
@@ -1279,9 +1283,9 @@ mod tests {
             (4 << 16) | 43, 2, 8, 606_783,
             (4 << 16) | 43, 3, 9, 999_999,
         ];
-        let patched = super::patch_replaced_spirv_heap_limits(&words, 389_119, 389_118, 524_287);
-        assert_eq!(patched[19], 389_119);
-        assert_eq!(patched[23], 389_118);
+        let patched = super::patch_replaced_spirv_heap_limits(&words, 487_423, 487_422, 524_287);
+        assert_eq!(patched[19], 487_423);
+        assert_eq!(patched[23], 487_422);
         assert_eq!(patched[27], 524_287);
         assert_eq!(patched[31], 123_456);
         assert_eq!(patched[35], 606_783);
@@ -1311,6 +1315,18 @@ mod tests {
         // two levels up, as before.
         let explicit = target.join("x86_64-pc-windows-msvc").join("release");
         assert_eq!(super::candidates(&explicit)[2], target.join(super::FOLDER_NAME));
+    }
+
+    #[test]
+    fn folder_name_separates_diagnostics_and_release_builds() {
+        #[cfg(all(target_os = "linux", not(feature = "diagnostics")))]
+        assert_eq!(super::FOLDER_NAME, "shader-replace-spv");
+        #[cfg(all(target_os = "linux", feature = "diagnostics"))]
+        assert_eq!(super::FOLDER_NAME, "shader-replace-spv-diag");
+        #[cfg(all(not(target_os = "linux"), not(feature = "diagnostics")))]
+        assert_eq!(super::FOLDER_NAME, "shader-replace");
+        #[cfg(all(not(target_os = "linux"), feature = "diagnostics"))]
+        assert_eq!(super::FOLDER_NAME, "shader-replace-diag");
     }
 
     #[test]

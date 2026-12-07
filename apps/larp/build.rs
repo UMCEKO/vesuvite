@@ -105,6 +105,10 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
+fn diagnostics_enabled() -> bool {
+    std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some()
+}
+
 fn compile(
     dxc: &Path,
     from: &Path,
@@ -112,6 +116,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    diagnostics: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -120,6 +125,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if diagnostics {
+        command.arg("-DLARP_DIAGNOSTICS=1");
     }
     let run = command
         .arg(from)
@@ -146,7 +154,8 @@ fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
+    let diagnostics = diagnostics_enabled();
+    let out = repo.join("target").join(if diagnostics { "shader-replace-diag" } else { "shader-replace" });
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -215,7 +224,7 @@ fn replacements() {
             .into_iter()
             .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
         for (from, to, profile, heap_size, opt_flag) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
+            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag, diagnostics) {
                 failed.push(e);
             }
         }
@@ -231,7 +240,7 @@ fn replacements() {
                             let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
                                 break;
                             };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, diagnostics) {
                                 compile_failed.lock().unwrap().push((index, e));
                             }
                         }
@@ -262,7 +271,14 @@ fn find_linux_dxc() -> Option<PathBuf> {
         .map(|_| candidate)
 }
 
-fn compile_spirv(dxc: &Path, from: &Path, to: &Path, profile: &str, include_dir: &Path) -> Result<(), String> {
+fn compile_spirv(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    include_dir: &Path,
+    diagnostics: bool,
+) -> Result<(), String> {
     let part = to.with_extension("spv.part");
     let mut temp_src: Option<PathBuf> = None;
     let src_path = if let Ok(text) = std::fs::read_to_string(from)
@@ -315,6 +331,9 @@ fn compile_spirv(dxc: &Path, from: &Path, to: &Path, profile: &str, include_dir:
         if unknown_fmt {
             cmd.arg("-fspv-use-unknown-image-format");
         }
+        if diagnostics {
+            cmd.arg("-DLARP_DIAGNOSTICS=1");
+        }
         if profile.starts_with("ps_") {
             cmd.arg("-fvk-use-dx-position-w");
         } else if profile.starts_with("vs_") {
@@ -350,7 +369,8 @@ fn replacements_spirv() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace-spv");
+    let diagnostics = diagnostics_enabled();
+    let out = repo.join("target").join(if diagnostics { "shader-replace-spv-diag" } else { "shader-replace-spv" });
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
@@ -406,7 +426,7 @@ fn replacements_spirv() {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((from, to, prof)) = jobs.get(i) else { break };
-                    if let Err(e) = compile_spirv(&compiler, from, to, prof, &sources) {
+                    if let Err(e) = compile_spirv(&compiler, from, to, prof, &sources, diagnostics) {
                         errs.lock().unwrap().push(e);
                     }
                 });
