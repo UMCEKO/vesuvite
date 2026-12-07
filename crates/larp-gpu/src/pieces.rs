@@ -114,9 +114,21 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{BufferId, MemoryKind, MemoryPool};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
+
+#[cfg(windows)]
+type CardBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type CardBuffer = BufferId;
+#[cfg(windows)]
+type HostBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostBuffer = crate::host::OwnedBuffer;
 
 /// A large buffer's bytes, and a slot of the address range.
 pub(crate) const LARGE: u64 = 256 << 20;
@@ -245,7 +257,7 @@ impl Piece {
 
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
-    resource: ID3D12Resource,
+    resource: CardBuffer,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
@@ -253,6 +265,19 @@ struct Buffer {
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.sparse.is_none() {
+            if let Some(h) = crate::host::host() {
+                h.retire_buffer(self.resource);
+            } else if let Some(b) = crate::backend::backend() {
+                b.destroy_buffer(self.resource);
+            }
+        }
+    }
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -265,7 +290,7 @@ enum Rest {
 }
 
 struct Upload {
-    buffer: ID3D12Resource,
+    buffer: HostBuffer,
     data: *mut u8,
     used: u64,
 }
@@ -391,29 +416,51 @@ impl State {
             said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
             return None;
         };
-        let host = crate::host::host()?;
-        // A large buffer is a reserved one where the host can (module
-        // comment): in the common state, as a committed one is.
-        let sparse = if large {
-            let sparse = crate::sparse::Sparse::new(
-                size,
-                CHUNK,
-                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                crate::sparse::Class::Geometry,
-            );
-            if sparse.is_none() {
-                crate::sparse::whole(crate::sparse::Class::Geometry);
-            }
-            sparse
-        } else {
-            None
+        #[cfg(windows)]
+        let (sparse, resource) = {
+            let host = crate::host::host()?;
+            // A large buffer is a reserved one where the host can (module
+            // comment): in the common state, as a committed one is.
+            let sparse = if large {
+                let sparse = crate::sparse::Sparse::new(
+                    size,
+                    CHUNK,
+                    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                    crate::sparse::Class::Geometry,
+                );
+                if sparse.is_none() {
+                    crate::sparse::whole(crate::sparse::Class::Geometry);
+                }
+                sparse
+            } else {
+                None
+            };
+            let resource = match &sparse {
+                Some(s) => {
+                    crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
+                    Some(s.resource().clone())
+                }
+                None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+            };
+            (sparse, resource)
         };
-        let resource = match &sparse {
-            Some(s) => {
-                crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
-                Some(s.resource().clone())
-            }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+        #[cfg(target_os = "linux")]
+        let (sparse, resource) = {
+            let backend = crate::backend::backend()?;
+            let sparse = if large {
+                let sparse = crate::sparse::Sparse::new(size, CHUNK, 0, crate::sparse::Class::Geometry);
+                if sparse.is_none() {
+                    crate::sparse::whole(crate::sparse::Class::Geometry);
+                }
+                sparse
+            } else {
+                None
+            };
+            let resource = match &sparse {
+                Some(s) => Some(s.resource()),
+                None => backend.create_buffer(MemoryKind::Card, MemoryPool::Geometry, size, true, false).ok(),
+            };
+            (sparse, resource)
         };
         let Some(resource) = resource else {
             add(NO_BUFFER, 1);
@@ -421,9 +468,17 @@ impl State {
             return None;
         };
         let start = slot_address(slot);
+        #[cfg(windows)]
         crate::host::name(&resource, || {
             format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
         });
+        #[cfg(target_os = "linux")]
+        if let Some(backend) = crate::backend::backend() {
+            backend.set_buffer_debug_name(
+                resource,
+                &format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" }),
+            );
+        }
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
             let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
@@ -554,16 +609,17 @@ enum Want {
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
-    Own(ID3D12Resource, *mut u8),
+    Own(HostBuffer, *mut u8),
     Upload(Upload),
 }
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (HostBuffer, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
+#[cfg(windows)]
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
@@ -575,6 +631,30 @@ fn make_upload(want: Want) -> Option<Made> {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn make_upload(want: Want) -> Option<Made> {
+    let backend = crate::backend::backend()?;
+    Some(match want {
+        Want::Own(len) => {
+            let buffer = backend.create_buffer(MemoryKind::Upload, MemoryPool::Upload, len, false, false).ok()?;
+            let Some(data) = backend.buffer_mapped_ptr(buffer) else {
+                backend.destroy_buffer(buffer);
+                return None;
+            };
+            Made::Own(crate::host::OwnedBuffer::new(buffer), data)
+        }
+        Want::Upload => {
+            let buffer = backend.create_buffer(MemoryKind::Upload, MemoryPool::Upload, UPLOAD, false, false).ok()?;
+            let Some(data) = backend.buffer_mapped_ptr(buffer) else {
+                backend.destroy_buffer(buffer);
+                return None;
+            };
+            backend.set_buffer_debug_name(buffer, "the pieces' upload memory");
+            Made::Upload(Upload { buffer: crate::host::OwnedBuffer::new(buffer), data, used: 0 })
         }
     })
 }

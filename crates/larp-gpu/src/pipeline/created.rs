@@ -44,9 +44,16 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::PCSTR;
+use larp_gpu_abi::{DxgiFormat, InputElementDesc};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct InputLayoutDesc {
+    elements: *const InputElementDesc,
+    num_elements: u32,
+}
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<InputLayoutDesc>() == 16);
 
 use super::Shader;
 use super::host::GraphicsState;
@@ -101,23 +108,23 @@ impl Record {
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
             unsafe {
-                let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
-                if layout.pInputElementDescs.is_null() {
+                let layout = at.add(8).cast::<InputLayoutDesc>().read_unaligned();
+                if layout.elements.is_null() {
                     return;
                 }
-                let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
-                data.extend_from_slice(&layout.NumElements.to_le_bytes());
+                let elements = std::slice::from_raw_parts(layout.elements, layout.num_elements as usize);
+                data.extend_from_slice(&layout.num_elements.to_le_bytes());
                 for e in elements {
-                    let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
+                    let name = CStr::from_ptr(e.semantic_name.cast()).to_bytes();
                     data.extend_from_slice(&(name.len() as u32).to_le_bytes());
                     data.extend_from_slice(name);
                     for field in [
-                        e.SemanticIndex,
-                        e.Format.0 as u32,
-                        e.InputSlot,
-                        e.AlignedByteOffset,
-                        e.InputSlotClass.0 as u32,
-                        e.InstanceDataStepRate,
+                        e.semantic_index,
+                        e.format.0,
+                        e.input_slot,
+                        e.aligned_byte_offset,
+                        e.input_slot_class,
+                        e.instance_data_step_rate,
                     ] {
                         data.extend_from_slice(&field.to_le_bytes());
                     }
@@ -372,15 +379,11 @@ impl Listed {
         for (kind, data) in self.state.as_ref()? {
             if *kind == INPUT_LAYOUT {
                 let Some((names, elements)) = input_layout(data) else { continue };
-                let layout =
-                    D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
+                let layout = InputLayoutDesc { elements: elements.as_ptr(), num_elements: elements.len() as u32 };
                 let mut subobject = [0u64; 3];
                 subobject[0] = u64::from(*kind);
-                // SAFETY: the layout fits at +8 of the 24 bytes; the state
-                // copies the elements and their names (`names` and
-                // `elements` live until after the call).
                 unsafe {
-                    subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
+                    subobject.as_mut_ptr().cast::<u8>().add(8).cast::<InputLayoutDesc>().write_unaligned(layout);
                     graphics.read(*kind, subobject.as_ptr().cast());
                 }
                 drop(names);
@@ -406,7 +409,7 @@ impl Listed {
 }
 
 /// An input layout's names and elements from a record's data.
-fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<D3D12_INPUT_ELEMENT_DESC>)> {
+fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<InputElementDesc>)> {
     let mut at = Reader(data);
     let count = at.u32()?;
     let mut names = Vec::new();
@@ -419,14 +422,14 @@ fn input_layout(data: &[u8]) -> Option<(Vec<CString>, Vec<D3D12_INPUT_ELEMENT_DE
     let elements = names
         .iter()
         .zip(fields)
-        .map(|(name, f)| D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(name.as_ptr().cast()),
-            SemanticIndex: f[0],
-            Format: DXGI_FORMAT(f[1] as i32),
-            InputSlot: f[2],
-            AlignedByteOffset: f[3],
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
-            InstanceDataStepRate: f[5],
+        .map(|(name, f)| InputElementDesc {
+            semantic_name: name.as_ptr().cast(),
+            semantic_index: f[0],
+            format: DxgiFormat(f[1]),
+            input_slot: f[2],
+            aligned_byte_offset: f[3],
+            input_slot_class: f[4],
+            instance_data_step_rate: f[5],
         })
         .collect();
     Some((names, elements))

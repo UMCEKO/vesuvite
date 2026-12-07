@@ -261,43 +261,7 @@ impl Source for Scripted {
 
 /// When the process was created; the script's seconds count from it.
 fn process_start() -> Instant {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: our own process and four valid out pointers.
-    let ok = unsafe {
-        GetProcessTimes(
-            GetCurrentProcess(),
-            &mut created,
-            &mut exited,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    let now = Instant::now();
-    // FILETIME: 100 ns units since 1601, 11,644,473,600 s before 1970.
-    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    let created = Duration::from_nanos(created.saturating_mul(100));
-    let since_1601 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        + Duration::from_secs(11_644_473_600);
-    let start = since_1601
-        .checked_sub(created)
-        .filter(|_| ok != 0 && created != Duration::ZERO)
-        .and_then(|age| now.checked_sub(age));
-    match start {
-        Some(start) => start,
-        None => {
-            tracing::warn!("input script: no process start time; seconds count from now");
-            now
-        }
-    }
+    crate::os::sys::process_start_instant()
 }
 
 /// The host's input, with the script `LARP_INPUT_SCRIPT` names played on

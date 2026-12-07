@@ -8,14 +8,27 @@
 
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOLDER
-        .get_or_init(|| std::env::var_os("LARP_CAPTURE").map(PathBuf::from))
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                std::env::var_os("LARP_CAPTURE")
+                    .or_else(|| std::env::var_os("LARP_CAPTURE_DIR"))
+                    .map(PathBuf::from)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                std::env::var_os("LARP_CAPTURE").map(PathBuf::from)
+            }
+        })
         .as_ref()
 }
 
@@ -216,22 +229,31 @@ fn world_on() -> bool {
 
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
 static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static WORLD_FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn world_first() -> Option<u64> {
+    let f = WORLD_FIRST.load(std::sync::atomic::Ordering::Relaxed);
+    (f != u64::MAX).then_some(f)
+}
 
 /// At the present of `frame`: the draws run on the host so far.
 pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
-    if world_on()
-        && drawn.saturating_sub(before) >= 500
-        && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
-    {
-        tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
-        #[cfg(feature = "diagnostics")]
-        if let Some(folder) = folder() {
-            let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
-            let _ = std::fs::write(folder.join("before-world-ops.txt"), lines.join("
-"));
+    if drawn.saturating_sub(before) >= 500 {
+        let cur = crate::frame::current().max(frame);
+        if WORLD_FIRST.compare_exchange(u64::MAX, cur, Relaxed, Relaxed).is_ok() {
+            tracing::info!(frame, current = cur, "capture: first 3D world frame detected");
+        }
+        if world_on() && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok() {
+            tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
+            #[cfg(feature = "diagnostics")]
+            if let Some(folder) = folder() {
+                let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
+                let _ = std::fs::write(folder.join("before-world-ops.txt"), lines.join("\n"));
+            }
         }
     }
 }
@@ -327,6 +349,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 /// Records a copy of `texture` (in the copy-source state) into a
 /// readback buffer.
+#[cfg(windows)]
 pub(crate) fn read_back(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
@@ -335,8 +358,7 @@ pub(crate) fn read_back(
     read_back_of(device, list, texture, 0)
 }
 
-/// As [`read_back`], of subresource `sub` (the stencil plane of a
-/// one-level, one-slice depth-stencil texture is subresource 1).
+#[cfg(windows)]
 fn read_back_of(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
@@ -411,6 +433,7 @@ fn read_back_of(
 }
 
 /// Saves a frame read back by [`read_back`] (8-bit color only).
+#[cfg(windows)]
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
@@ -437,6 +460,817 @@ pub(crate) fn save_read_back(
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_back(
+    cmd: larp_gpu_abi::CmdListHandle,
+    image: larp_gpu_abi::ImageId,
+) -> Option<(larp_gpu_abi::BufferId, larp_gpu_abi::PlacedSubresourceFootprint)> {
+    read_back_of(cmd, image, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn read_back_of(
+    cmd: larp_gpu_abi::CmdListHandle,
+    image: larp_gpu_abi::ImageId,
+    sub: u32,
+) -> Option<(larp_gpu_abi::BufferId, larp_gpu_abi::PlacedSubresourceFootprint)> {
+    use larp_gpu_abi::{MemoryKind, MemoryPool, PlacedSubresourceFootprint, TextureCopyLocation};
+    let backend = crate::backend::backend()?;
+    let desc = backend.image_desc(image);
+    let mut footprint = PlacedSubresourceFootprint::default();
+    let total = backend.copyable_footprints(&desc, sub, 1, 0, std::slice::from_mut(&mut footprint));
+    if total == 0 {
+        return None;
+    }
+    let buffer = backend.create_buffer(MemoryKind::ReadBack, MemoryPool::Diagnostics, total, false, false).ok()?;
+    backend.cmd_copy_texture_region(
+        cmd,
+        &TextureCopyLocation::PlacedFootprint { buffer, footprint },
+        [0, 0, 0],
+        &TextureCopyLocation::SubresourceIndex { image, subresource: sub },
+        None,
+    );
+    Some((buffer, footprint))
+}
+
+#[cfg(target_os = "linux")]
+fn f16_to_f32(h: u16) -> f32 {
+    let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
+    let v = match exp {
+        0 => man * 2f32.powi(-24),
+        31 if man == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+#[cfg(target_os = "linux")]
+fn ufloat_to_f32(bits: u32, mantissa_bits: u32) -> f32 {
+    let mant_mask = (1u32 << mantissa_bits) - 1;
+    let exp = ((bits >> mantissa_bits) & 0x1f) as i32;
+    let man = (bits & mant_mask) as f32;
+    let scale = (1u32 << mantissa_bits) as f32;
+    match exp {
+        0 => (man / scale) * 2f32.powi(-14),
+        31 if man == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        e => (1.0 + man / scale) * 2f32.powi(e - 15),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rgb9e5_to_f32(v: u32) -> [f32; 3] {
+    let r = (v & 0x1ff) as f32;
+    let g = ((v >> 9) & 0x1ff) as f32;
+    let b = ((v >> 18) & 0x1ff) as f32;
+    let exp = ((v >> 27) & 0x1f) as i32;
+    let scale = 2.0f32.powi(exp - 15 - 9);
+    [r * scale, g * scale, b * scale]
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn format_bpp(format: larp_gpu_abi::DxgiFormat) -> Option<u32> {
+    use larp_gpu_abi::DxgiFormat;
+    match format {
+        DxgiFormat::R8_UNORM => Some(1),
+        DxgiFormat::R16_FLOAT => Some(2),
+        DxgiFormat::R8G8B8A8_TYPELESS
+        | DxgiFormat::R8G8B8A8_UNORM
+        | DxgiFormat::R8G8B8A8_UNORM_SRGB
+        | DxgiFormat::B8G8R8A8_UNORM
+        | DxgiFormat::B8G8R8A8_TYPELESS
+        | DxgiFormat::B8G8R8A8_UNORM_SRGB
+        | DxgiFormat::R10G10B10A2_TYPELESS
+        | DxgiFormat::R10G10B10A2_UNORM
+        | DxgiFormat::R10G10B10A2_UINT
+        | DxgiFormat::R11G11B10_FLOAT
+        | DxgiFormat::R16G16_FLOAT
+        | DxgiFormat::R32_FLOAT
+        | DxgiFormat::R32_UINT
+        | DxgiFormat::R9G9B9E5_SHAREDEXP => Some(4),
+        DxgiFormat::R16G16B16A16_TYPELESS | DxgiFormat::R16G16B16A16_FLOAT => Some(8),
+        DxgiFormat::R32G32B32A32_TYPELESS | DxgiFormat::R32G32B32A32_FLOAT => Some(16),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rows_to_rgba8(
+    format: larp_gpu_abi::DxgiFormat,
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    rows: &[u8],
+) -> Option<Vec<u8>> {
+    use larp_gpu_abi::DxgiFormat;
+    let (w, h) = (width as usize, height as usize);
+    let mut rgba = Vec::with_capacity(w.saturating_mul(h).saturating_mul(4));
+    match format {
+        DxgiFormat::R8_UNORM => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w];
+                for &v in row {
+                    rgba.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+        }
+        DxgiFormat::R16_FLOAT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 2];
+                for p in row.chunks_exact(2) {
+                    let f = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+                    let v = if f.is_finite() { (f.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+                    rgba.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+        }
+        DxgiFormat::R8G8B8A8_TYPELESS | DxgiFormat::R8G8B8A8_UNORM | DxgiFormat::R8G8B8A8_UNORM_SRGB => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                rgba.extend_from_slice(row);
+            }
+        }
+        DxgiFormat::B8G8R8A8_UNORM | DxgiFormat::B8G8R8A8_TYPELESS | DxgiFormat::B8G8R8A8_UNORM_SRGB => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                for p in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+                }
+            }
+        }
+        DxgiFormat::R10G10B10A2_TYPELESS | DxgiFormat::R10G10B10A2_UNORM | DxgiFormat::R10G10B10A2_UINT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let r = (((v & 0x3ff) * 255) / 1023) as u8;
+                    let g = ((((v >> 10) & 0x3ff) * 255) / 1023) as u8;
+                    let b = ((((v >> 20) & 0x3ff) * 255) / 1023) as u8;
+                    let a = ((((v >> 30) & 0x3) * 255) / 3) as u8;
+                    rgba.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+        }
+        DxgiFormat::R11G11B10_FLOAT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let r = ufloat_to_f32(v & 0x7ff, 6);
+                    let g = ufloat_to_f32((v >> 11) & 0x7ff, 6);
+                    let b = ufloat_to_f32((v >> 22) & 0x3ff, 5);
+                    let to_u8 = |f: f32| if f.is_finite() { (f.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+                    rgba.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), 255]);
+                }
+            }
+        }
+        DxgiFormat::R9G9B9E5_SHAREDEXP => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let [r, g, b] = rgb9e5_to_f32(v);
+                    let to_u8 = |f: f32| if f.is_finite() { (f.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+                    rgba.extend_from_slice(&[to_u8(r), to_u8(g), to_u8(b), 255]);
+                }
+            }
+        }
+        DxgiFormat::R16G16_FLOAT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                for p in row.chunks_exact(4) {
+                    let r = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+                    let g = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
+                    let to_u8 = |f: f32| if f.is_finite() { (f.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+                    rgba.extend_from_slice(&[to_u8(r), to_u8(g), 0, 255]);
+                }
+            }
+        }
+        DxgiFormat::R32_FLOAT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                for p in row.chunks_exact(4) {
+                    let f = f32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    let v = if f.is_finite() { (f.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 };
+                    rgba.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+        }
+        DxgiFormat::R32_UINT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 4];
+                for p in row.chunks_exact(4) {
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    if v == 0 {
+                        rgba.extend_from_slice(&[0, 0, 0, 255]);
+                    } else {
+                        let r = ((v.wrapping_mul(73) & 0xff) as u8).max(64);
+                        let g = ((v.wrapping_mul(151) >> 4) & 0xff) as u8;
+                        let b = ((v.wrapping_mul(233) >> 8) & 0xff) as u8;
+                        rgba.extend_from_slice(&[r, g, b, 255]);
+                    }
+                }
+            }
+        }
+        DxgiFormat::R16G16B16A16_TYPELESS | DxgiFormat::R16G16B16A16_FLOAT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 8];
+                for p in row.chunks_exact(8) {
+                    let c = [0, 2, 4, 6].map(|i| {
+                        let f = f16_to_f32(u16::from_le_bytes([p[i], p[i + 1]]));
+                        if f.is_finite() { (f.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 }
+                    });
+                    rgba.extend_from_slice(&c);
+                }
+            }
+        }
+        DxgiFormat::R32G32B32A32_TYPELESS | DxgiFormat::R32G32B32A32_FLOAT => {
+            for y in 0..h {
+                let row = &rows[y * row_pitch..y * row_pitch + w * 16];
+                for p in row.chunks_exact(16) {
+                    let c = [0, 4, 8, 12].map(|i| {
+                        let f = f32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
+                        if f.is_finite() { (f.clamp(0.0, 1.0) * 255.0).round() as u8 } else { 0 }
+                    });
+                    rgba.extend_from_slice(&c);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(rgba)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn save_read_back(
+    frame: u64,
+    buffer: larp_gpu_abi::BufferId,
+    footprint: &larp_gpu_abi::PlacedSubresourceFootprint,
+) {
+    let f = footprint.footprint;
+    let Some(backend) = crate::backend::backend() else { return };
+    let Some(data) = backend.buffer_mapped_ptr(buffer) else { return };
+    let len = f.row_pitch as usize * f.height as usize;
+    // SAFETY: the copy finished before save_read_back and the readback buffer holds len bytes.
+    let rows = unsafe { std::slice::from_raw_parts(data, len) };
+    let Some(rgba) = rows_to_rgba8(f.format, f.width, f.height, f.row_pitch as usize, rows) else {
+        tracing::warn!(format = f.format.0, "capture: picture not saved; unsupported format");
+        return;
+    };
+    save(frame, f.width, f.height, f.width as usize * 4, false, &rgba);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_image(
+    host: &crate::host::Host,
+    image: larp_gpu_abi::ImageId,
+    width: u32,
+    height: u32,
+    format: larp_gpu_abi::DxgiFormat,
+    frame: u64,
+) -> Option<bool> {
+    use larp_gpu_abi::{
+        BarrierAccess, BarrierLayout, BarrierSync, MemoryKind, MemoryPool, PlacedSubresourceFootprint,
+        QueueKind, SubresourceFootprint, TextureBarrier, TextureCopyLocation,
+    };
+    let folder = folder()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let Some(bpp) = format_bpp(format) else {
+        tracing::warn!(frame, format = format.0, "capture: unsupported swapchain format");
+        return None;
+    };
+    let backend = host.backend();
+    let row_pitch = width.saturating_mul(bpp).saturating_add(255) & !255;
+    let size = u64::from(row_pitch).saturating_mul(u64::from(height));
+    let buffer = backend
+        .create_buffer(MemoryKind::ReadBack, MemoryPool::Diagnostics, size, false, false)
+        .ok()?;
+    let Ok(cmd) = backend.create_cmd_list(QueueKind::Graphics, true) else {
+        backend.destroy_buffer(buffer);
+        return None;
+    };
+    let to_copy = TextureBarrier {
+        sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+        access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_SOURCE.0],
+        layout: [BarrierLayout::COMMON.0, BarrierLayout::COPY_SOURCE.0],
+        image,
+        sub: [0; 6],
+        discard: false,
+    };
+    let to_present = TextureBarrier {
+        sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+        access: [BarrierAccess::COPY_SOURCE.0, BarrierAccess::COMMON.0],
+        layout: [BarrierLayout::COPY_SOURCE.0, BarrierLayout::PRESENT.0],
+        image,
+        sub: [0; 6],
+        discard: false,
+    };
+    let footprint = PlacedSubresourceFootprint {
+        offset: 0,
+        footprint: SubresourceFootprint { format, width, height, depth: 1, row_pitch },
+    };
+    backend.cmd_barrier(cmd, &[], &[to_copy], &[]);
+    backend.cmd_copy_texture_region(
+        cmd,
+        &TextureCopyLocation::PlacedFootprint { buffer, footprint },
+        [0, 0, 0],
+        &TextureCopyLocation::SubresourceIndex { image, subresource: 0 },
+        None,
+    );
+    backend.cmd_barrier(cmd, &[], &[to_present], &[]);
+    let _ = backend.close_cmd_list(cmd);
+    let submitted = host.submit(QueueKind::Graphics, &[cmd]);
+    if let Ok(v) = submitted {
+        host.wait_fence(v);
+    }
+    backend.destroy_cmd_list(cmd);
+    if let Err(e) = submitted {
+        tracing::warn!(frame, error = %e, "capture: readback submit failed");
+        backend.destroy_buffer(buffer);
+        return None;
+    }
+    let Some(ptr) = backend.buffer_mapped_ptr(buffer) else {
+        backend.destroy_buffer(buffer);
+        return None;
+    };
+    // SAFETY: graphics queue fence completed and buffer holds size bytes.
+    let rows = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
+    let rgba = rows_to_rgba8(format, width, height, row_pitch as usize, rows);
+    backend.destroy_buffer(buffer);
+    let rgba = rgba?;
+    let total = (width as usize).saturating_mul(height as usize);
+    let non_black = rgba.chunks_exact(4).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
+    let non_black_ratio = non_black as f64 / total.max(1) as f64;
+    let _ = std::fs::create_dir_all(folder);
+    let path = folder.join(format!("frame-{frame}.png"));
+    save(frame, width, height, width as usize * 4, false, &rgba);
+    tracing::info!(
+        frame,
+        width,
+        height,
+        format = format.0,
+        non_black,
+        total,
+        non_black_ratio,
+        path = %path.display(),
+        "capture: frame read back"
+    );
+    Some(non_black == 0)
+}
+
+#[cfg(target_os = "linux")]
+fn explicit_dump_frame() -> Option<u64> {
+    static FRAME: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FRAME.get_or_init(|| std::env::var("LARP_DUMP_FRAME").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dump_world_offset() -> Option<u64> {
+    static OFFSET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| std::env::var("LARP_DUMP_WORLD_OFFSET").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+#[cfg(target_os = "linux")]
+fn world_dump_frame() -> Option<u64> {
+    let offset = dump_world_offset()?;
+    world_first().map(|f0| f0.saturating_add(offset))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dump_frame() -> Option<u64> {
+    let cur = crate::frame::current();
+    let explicit = explicit_dump_frame();
+    let world = world_dump_frame();
+    if explicit == Some(cur) || world == Some(cur) {
+        return Some(cur);
+    }
+    explicit.or(world)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dump_frame_active_at(frame: u64) -> bool {
+    explicit_dump_frame() == Some(frame) || world_dump_frame() == Some(frame)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dump_frame_active() -> bool {
+    dump_frame_active_at(crate::frame::current())
+}
+
+#[cfg(target_os = "linux")]
+static DUMPING_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static DUMPING_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(target_os = "linux")]
+static PASS_TRACE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn is_dumping_now() -> bool {
+    DUMPING_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn begin_dump_frame(frame: u64) {
+    use std::sync::atomic::Ordering;
+    if DUMPING_FRAME.swap(frame, Ordering::Relaxed) != frame {
+        PASS_TRACE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::draw::reset_dump_cpu_stats();
+        DUMPING_NOW.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_pass(line: String) {
+    let mut guard = PASS_TRACE.lock().unwrap_or_else(|e| e.into_inner());
+    let n = guard.len();
+    guard.push(format!("op={n} {line}"));
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn flush_dump_frame() {
+    use std::sync::atomic::Ordering;
+    if !DUMPING_NOW.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let frame = DUMPING_FRAME.load(Ordering::Relaxed);
+    let lines = std::mem::take(&mut *PASS_TRACE.lock().unwrap_or_else(|e| e.into_inner()));
+    let count = lines.len();
+    let dir = dump_dir(frame);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("passes.txt");
+    match std::fs::write(&path, lines.join("\n")) {
+        Ok(()) => tracing::info!(frame, passes = count, path = %path.display(), "capture: dumped frame pass trace"),
+        Err(e) => tracing::warn!(error = %e, frame, passes = count, path = %path.display(), "capture: failed to write passes.txt"),
+    }
+    crate::draw::log_dump_cpu_stats(frame);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dump_dir(frame: u64) -> PathBuf {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if let Some(dir) = DIR.get_or_init(|| std::env::var_os("LARP_DUMP_DIR").map(PathBuf::from)) {
+        if !dir.starts_with("/projects/gta-larp") {
+            return dir.clone();
+        }
+        tracing::warn!(path = %dir.display(), "capture: refusing LARP_DUMP_DIR inside repo, using default");
+    }
+    PathBuf::from(format!("/projects/.hz-tmp/larp-vk/dump-f{frame}"))
+}
+
+#[cfg(target_os = "linux")]
+fn write_rgba_png(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        for p in row.chunks_exact(4) {
+            raw.extend_from_slice(&p[..3]);
+        }
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    if let Err(e) = std::fs::write(path, png) {
+        tracing::warn!(error = %e, path = %path.display(), "capture: target dump not saved");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn float_target_stats(
+    format: larp_gpu_abi::DxgiFormat,
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    rows: &[u8],
+) -> Option<(f32, f32, f32, f32, f32, f32, f32)> {
+    if !matches!(format.0, 10 | 26 | 34 | 41 | 54 | 61 | 67) {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let mut sampled = 0usize;
+    let mut zero = 0usize;
+    let mut nan = 0usize;
+    let mut inf = 0usize;
+    let mut neg = 0usize;
+    let mut min_pos = f32::INFINITY;
+    let mut max_lin = f32::NEG_INFINITY;
+    let mut sum_lin = 0.0f64;
+    let mut finite_ch = 0usize;
+    let mut vals = [0.0f32; 3];
+    for y in (0..h).step_by(2) {
+        let row = &rows[y * row_pitch..];
+        for x in (0..w).step_by(2) {
+            let nch = match format.0 {
+                10 => {
+                    let p = &row[x * 8..x * 8 + 6];
+                    vals[0] = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+                    vals[1] = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
+                    vals[2] = f16_to_f32(u16::from_le_bytes([p[4], p[5]]));
+                    3
+                }
+                26 => {
+                    let p = &row[x * 4..x * 4 + 4];
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    vals[0] = ufloat_to_f32(v & 0x7ff, 6);
+                    vals[1] = ufloat_to_f32((v >> 11) & 0x7ff, 6);
+                    vals[2] = ufloat_to_f32((v >> 22) & 0x3ff, 5);
+                    3
+                }
+                34 => {
+                    let p = &row[x * 4..x * 4 + 4];
+                    vals[0] = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+                    vals[1] = f16_to_f32(u16::from_le_bytes([p[2], p[3]]));
+                    2
+                }
+                41 => {
+                    let p = &row[x * 4..x * 4 + 4];
+                    vals[0] = f32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    1
+                }
+                54 => {
+                    let p = &row[x * 2..x * 2 + 2];
+                    vals[0] = f16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+                    1
+                }
+                67 => {
+                    let p = &row[x * 4..x * 4 + 4];
+                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                    vals = rgb9e5_to_f32(v);
+                    3
+                }
+                _ => {
+                    vals[0] = f32::from(row[x]) / 255.0;
+                    1
+                }
+            };
+            let rgb = &vals[..nch];
+            sampled += 1;
+            if rgb.iter().any(|c| c.is_nan()) {
+                nan += 1;
+            }
+            if rgb.iter().any(|c| c.is_infinite()) {
+                inf += 1;
+            }
+            if rgb.iter().any(|c| c.is_finite() && *c < 0.0) {
+                neg += 1;
+            }
+            if rgb.iter().all(|&c| c == 0.0) {
+                zero += 1;
+            }
+            for &c in rgb {
+                if c.is_finite() {
+                    if c > 0.0 {
+                        min_pos = min_pos.min(c);
+                    }
+                    max_lin = max_lin.max(c);
+                    sum_lin += f64::from(c);
+                    finite_ch += 1;
+                }
+            }
+        }
+    }
+    let denom = sampled.max(1) as f32;
+    Some((
+        zero as f32 * 100.0 / denom,
+        nan as f32 * 100.0 / denom,
+        inf as f32 * 100.0 / denom,
+        neg as f32 * 100.0 / denom,
+        if min_pos.is_finite() { min_pos } else { 0.0 },
+        if finite_ch > 0 { (sum_lin / finite_ch as f64) as f32 } else { 0.0 },
+        if max_lin.is_finite() { max_lin } else { 0.0 },
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_image_to_path(
+    host: &crate::host::Host,
+    image: larp_gpu_abi::ImageId,
+    width: u32,
+    height: u32,
+    format: larp_gpu_abi::DxgiFormat,
+    label: &str,
+    path: &std::path::Path,
+) -> bool {
+    use larp_gpu_abi::{
+        BarrierAccess, BarrierLayout, BarrierSync, MemoryKind, MemoryPool, PlacedSubresourceFootprint,
+        QueueKind, SubresourceFootprint, TextureBarrier, TextureCopyLocation,
+    };
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(bpp) = format_bpp(format) else {
+        tracing::debug!(label, format = format.0, "capture: skipping unsupported dump target format");
+        return false;
+    };
+    let backend = host.backend();
+    let row_pitch = width.saturating_mul(bpp).saturating_add(255) & !255;
+    let size = u64::from(row_pitch).saturating_mul(u64::from(height));
+    let Ok(buffer) = backend.create_buffer(MemoryKind::ReadBack, MemoryPool::Diagnostics, size, false, false) else {
+        return false;
+    };
+    let Ok(cmd) = backend.create_cmd_list(QueueKind::Graphics, true) else {
+        backend.destroy_buffer(buffer);
+        return false;
+    };
+    let to_copy = TextureBarrier {
+        sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+        access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_SOURCE.0],
+        layout: [BarrierLayout::COMMON.0, BarrierLayout::COPY_SOURCE.0],
+        image,
+        sub: [0; 6],
+        discard: false,
+    };
+    let to_common = TextureBarrier {
+        sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+        access: [BarrierAccess::COPY_SOURCE.0, BarrierAccess::COMMON.0],
+        layout: [BarrierLayout::COPY_SOURCE.0, BarrierLayout::COMMON.0],
+        image,
+        sub: [0; 6],
+        discard: false,
+    };
+    let footprint = PlacedSubresourceFootprint {
+        offset: 0,
+        footprint: SubresourceFootprint { format, width, height, depth: 1, row_pitch },
+    };
+    backend.cmd_barrier(cmd, &[], &[to_copy], &[]);
+    backend.cmd_copy_texture_region(
+        cmd,
+        &TextureCopyLocation::PlacedFootprint { buffer, footprint },
+        [0, 0, 0],
+        &TextureCopyLocation::SubresourceIndex { image, subresource: 0 },
+        None,
+    );
+    backend.cmd_barrier(cmd, &[], &[to_common], &[]);
+    let _ = backend.close_cmd_list(cmd);
+    let submitted = host.submit(QueueKind::Graphics, &[cmd]);
+    if let Ok(v) = submitted {
+        host.wait_fence(v);
+    }
+    backend.destroy_cmd_list(cmd);
+    if let Err(e) = submitted {
+        tracing::warn!(label, error = %e, "capture: target dump submit failed");
+        backend.destroy_buffer(buffer);
+        return false;
+    }
+    let Some(ptr) = backend.buffer_mapped_ptr(buffer) else {
+        backend.destroy_buffer(buffer);
+        return false;
+    };
+    // SAFETY: graphics queue fence completed and buffer holds size bytes.
+    let rows = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
+    if width <= 4 && height <= 4 && format.0 == 2 {
+        for y in 0..height as usize {
+            let row = &rows[y * row_pitch as usize..];
+            for x in 0..width as usize {
+                let p = &row[x * 16..x * 16 + 16];
+                let rgba = [0, 4, 8, 12].map(|i| f32::from_le_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]));
+                tracing::info!(label, width, height, x, y, format = format.0, ?rgba, "capture: small float4 target");
+            }
+        }
+    }
+    let float_stats = float_target_stats(format, width, height, row_pitch as usize, rows);
+    let uint_stats = if format == larp_gpu_abi::DxgiFormat::R32_UINT {
+        let mut nonzero = 0usize;
+        let mut min_v = u32::MAX;
+        let mut max_v = 0u32;
+        let total = (width as usize).saturating_mul(height as usize);
+        for y in 0..height as usize {
+            let row = &rows[y * row_pitch as usize..y * row_pitch as usize + (width as usize) * 4];
+            for p in row.chunks_exact(4) {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                if v != 0 {
+                    nonzero += 1;
+                }
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+        }
+        let nonzero_pct = (nonzero as f64) * 100.0 / (total.max(1) as f64);
+        Some((nonzero_pct, if total == 0 { 0 } else { min_v }, max_v))
+    } else {
+        None
+    };
+    let rgba = rows_to_rgba8(format, width, height, row_pitch as usize, rows);
+    backend.destroy_buffer(buffer);
+    let Some(rgba) = rgba else {
+        return false;
+    };
+    write_rgba_png(path, width, height, &rgba);
+    if let Some((zero_pct, nan_pct, inf_pct, neg_pct, min_pos, mean_lin, max_lin)) = float_stats {
+        tracing::info!(
+            label,
+            width,
+            height,
+            format = format.0,
+            zero_pct,
+            nan_pct,
+            inf_pct,
+            neg_pct,
+            min_pos,
+            mean_lin,
+            max_lin,
+            path = %path.display(),
+            "capture: target dumped"
+        );
+    } else if let Some((nonzero_pct, min_val, max_val)) = uint_stats {
+        tracing::info!(
+            label,
+            width,
+            height,
+            format = format.0,
+            nonzero_pct,
+            min = min_val,
+            max = max_val,
+            path = %path.display(),
+            "capture: target dumped"
+        );
+    } else {
+        tracing::info!(label, width, height, format = format.0, path = %path.display(), "capture: target dumped");
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_buffer_probe(
+    host: &crate::host::Host,
+    label: &str,
+    title_addr: u64,
+    size: u32,
+    gpu_src: Option<(larp_gpu_abi::BufferId, u64)>,
+    cpu_bytes: &[u8],
+) {
+    use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier, MemoryKind, MemoryPool, QueueKind};
+    let read_len = usize::min(size as usize, 256).max(cpu_bytes.len().min(256));
+    let mut gpu_bytes = Vec::new();
+    if let Some((src_buf, src_off)) = gpu_src
+        && read_len > 0
+    {
+        let backend = host.backend();
+        let copy_len = (read_len as u64).min(256);
+        if let Ok(rb) = backend.create_buffer(MemoryKind::ReadBack, MemoryPool::Diagnostics, 256, false, false) {
+            if let Ok(cmd) = backend.create_cmd_list(QueueKind::Graphics, true) {
+                let pre = GlobalBarrier {
+                    sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                    access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_SOURCE.0],
+                };
+                backend.cmd_barrier(cmd, &[pre], &[], &[]);
+                backend.cmd_copy_buffer_region(cmd, rb, 0, src_buf, src_off, copy_len);
+                let _ = backend.close_cmd_list(cmd);
+                let submitted = host.submit(QueueKind::Graphics, &[cmd]);
+                if let Ok(v) = submitted {
+                    host.wait_fence(v);
+                    if let Some(ptr) = backend.buffer_mapped_ptr(rb) {
+                        // SAFETY: graphics queue fence completed and rb holds 256 bytes.
+                        gpu_bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, copy_len as usize) });
+                    }
+                }
+                backend.destroy_cmd_list(cmd);
+            }
+            backend.destroy_buffer(rb);
+        }
+    }
+    let to_hex = |bytes: &[u8]| -> Vec<String> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| format!("{:#010x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .collect()
+    };
+    let to_f32 = |bytes: &[u8]| -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+    let gpu_hex = to_hex(&gpu_bytes);
+    let gpu_f32 = to_f32(&gpu_bytes);
+    let cpu_hex = to_hex(cpu_bytes);
+    let cpu_f32 = to_f32(cpu_bytes);
+    tracing::info!(
+        label,
+        title_addr = format_args!("{title_addr:#x}"),
+        size,
+        gpu_buf = ?gpu_src.map(|(b, off)| (b.index(), off)),
+        gpu_u32 = ?gpu_hex,
+        gpu_f32 = ?gpu_f32,
+        cpu_u32 = ?cpu_hex,
+        cpu_f32 = ?cpu_f32,
+        "pbr_probe: buffer readback"
+    );
 }
 
 #[cfg(feature = "diagnostics")]
@@ -479,7 +1313,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -493,9 +1327,14 @@ pub(crate) fn dump_targets(frame: u64) {
         }
         dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
     }
-    #[cfg(feature = "diagnostics")]
     dump_cells(frame);
-    #[cfg(feature = "diagnostics")]
+    dump_bytes(frame);
+}
+
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn dump_targets(frame: u64) {
+    let _targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    dump_cells(frame);
     dump_bytes(frame);
 }
 
@@ -695,7 +1534,10 @@ pub(crate) struct ByteView {
     pub(crate) address: u64,
     pub(crate) len: u64,
     pub(crate) note: String,
+    #[cfg(windows)]
     pub(crate) host: Result<(ID3D12Resource, u64, String, u64), String>,
+    #[cfg(target_os = "linux")]
+    pub(crate) host: Result<(larp_gpu_abi::BufferId, u64, String, u64), String>,
 }
 
 /// A view as read: the title's bytes (none: unreadable), and the host's
@@ -713,7 +1555,10 @@ struct ByteRead {
 /// The draws of the named programs in the dumped frames.
 #[cfg(feature = "diagnostics")]
 struct Bytes {
+    #[cfg(windows)]
     buffer: ID3D12Resource,
+    #[cfg(target_os = "linux")]
+    buffer: larp_gpu_abi::BufferId,
     /// Slots handed out.
     next: u64,
     /// Per draw: frame, its line in the frame's operations, the stage,
@@ -731,7 +1576,7 @@ static BYTE_READS: std::sync::Mutex<Option<Bytes>> = std::sync::Mutex::new(None)
 /// records on `list` copies of the host's bytes into the readback buffer,
 /// for `frame-<n>-bytes.txt` ([`dump_bytes`]). `notes`: lines to print
 /// with the draw.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn draw_bytes(
     list: &crate::host::HostList,
     op: u64,
@@ -815,7 +1660,7 @@ pub(crate) fn draw_bytes(
 /// `frame-<n>-bytes.txt`, per draw [`draw_bytes`] noted (by its line in
 /// `frame-<n>-ops.txt`) each view's bytes in title memory and in the host's
 /// copy, marked where the two differ, and logs the counts.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 fn dump_bytes(frame: u64) {
     use std::fmt::Write as _;
     use std::io::Write as _;
@@ -942,6 +1787,171 @@ fn dump_bytes(frame: u64) {
     let _ = file.write_all(text.as_bytes());
 }
 
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn draw_bytes(
+    cmd: larp_gpu_abi::CmdListHandle,
+    op: u64,
+    stage: String,
+    notes: Vec<String>,
+    views: Vec<ByteView>,
+) {
+    use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier, MemoryKind, MemoryPool};
+    let Some(backend) = crate::backend::backend() else { return };
+    let window = crate::queue::presented() + 1;
+    let frame = recorded(window).unwrap_or(window);
+    let mut guard = BYTE_READS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let Ok(buffer) = backend.create_buffer(
+            MemoryKind::ReadBack,
+            MemoryPool::Diagnostics,
+            BYTES_SLOT * BYTES_SLOTS,
+            false,
+            false,
+        ) else {
+            tracing::warn!("LARP_DUMP_DRAW_BYTES: the readback buffer could not be made");
+            return;
+        };
+        *guard = Some(Bytes { buffer, next: 0, draws: Vec::new(), full: 0 });
+    }
+    let Some(bytes) = guard.as_mut() else { return };
+    let mut barrier = false;
+    let mut reads = Vec::with_capacity(views.len());
+    for v in views {
+        let len = v.len.min(BYTES_SLOT);
+        let mut title = vec![0u8; len as usize];
+        let title = (v.address != 0 && crate::host::read_title(v.address as *const u8, &mut title)).then_some(title);
+        let host = v.host.and_then(|(buffer, offset, what, held)| {
+            let width = backend.buffer_desc(buffer).width;
+            let n = len.min(width.saturating_sub(offset)).min(held);
+            if n == 0 {
+                return Err(format!("{what}: offset {offset:#x} past its end ({width:#x}), or nothing held there"));
+            }
+            if bytes.next >= BYTES_SLOTS {
+                bytes.full += 1;
+                return Err(format!("{what}: no room left in the readback buffer"));
+            }
+            let slot = bytes.next;
+            bytes.next += 1;
+            if !barrier {
+                let gb = GlobalBarrier {
+                    sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                    access: [BarrierAccess::UNORDERED_ACCESS.0, BarrierAccess::COPY_SOURCE.0],
+                };
+                backend.cmd_barrier(cmd, &[gb], &[], &[]);
+                barrier = true;
+            }
+            backend.cmd_copy_buffer_region(cmd, bytes.buffer, slot * BYTES_SLOT, buffer, offset, n);
+            Ok((slot, n, format!("{what}+{offset:#x}")))
+        });
+        reads.push(ByteRead { label: v.label, address: v.address, len, note: v.note, title, host });
+    }
+    bytes.draws.push((frame, op, stage, notes, reads));
+}
+
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+fn dump_bytes(frame: u64) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let Some(backend) = crate::backend::backend() else { return };
+    let mut guard = BYTE_READS.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(bytes), Some(folder)) = (guard.as_mut(), folder()) else { return };
+    let (mut mine, later): (Vec<_>, Vec<_>) = bytes.draws.drain(..).partition(|d| d.0 <= frame);
+    bytes.draws = later;
+    let full = std::mem::take(&mut bytes.full);
+    let used = bytes.next;
+    if bytes.draws.is_empty() {
+        bytes.next = 0;
+    }
+    if mine.is_empty() {
+        return;
+    }
+    mine.sort_by_key(|d| d.1);
+    let Some(data) = backend.buffer_mapped_ptr(bytes.buffer) else {
+        tracing::warn!(frame, "LARP_DUMP_DRAW_BYTES: the readback buffer could not be mapped");
+        return;
+    };
+    // SAFETY: copies finished before present and mapped buffer covers BYTES_SLOT * used bytes.
+    let host: &[u8] = unsafe { std::slice::from_raw_parts(data, (BYTES_SLOT * used) as usize) };
+    let words = |b: &[u8]| {
+        let mut s = String::new();
+        for w in b.chunks(4) {
+            match <[u8; 4]>::try_from(w) {
+                Ok(w) => {
+                    let _ = write!(s, " {:08x}", u32::from_le_bytes(w));
+                }
+                Err(_) => {
+                    s.push(' ');
+                    for byte in w {
+                        let _ = write!(s, "{byte:02x}");
+                    }
+                }
+            }
+        }
+        s
+    };
+    let (mut views, mut unread, mut untitled, mut differ) = (0u64, 0u64, 0u64, 0u64);
+    let mut text = String::new();
+    for (_, op, stage, notes, reads) in &mine {
+        let _ = writeln!(text, "op {op} stage {stage}");
+        for n in notes {
+            let _ = writeln!(text, "  {n}");
+        }
+        for r in reads {
+            views += 1;
+            let ours = r.host.as_ref().ok().map(|&(slot, n, _)| {
+                let at = (slot * BYTES_SLOT) as usize;
+                &host[at..at + n as usize]
+            });
+            let _ = write!(text, "  {} {:#x} {} bytes", r.label, r.address, r.len);
+            if !r.note.is_empty() {
+                let _ = write!(text, " ({})", r.note);
+            }
+            match (&r.title, ours, &r.host) {
+                (Some(title), Some(ours), Ok((_, _, what))) => {
+                    let common = title.len().min(ours.len());
+                    let different = (0..common).filter(|&i| title[i] != ours[i]).count();
+                    if different == 0 {
+                        let cut = if ours.len() < title.len() { " (host cut at the end of what it holds)" } else { "" };
+                        let _ = writeln!(text, " host {what}: same{cut}\n    both {}", words(title));
+                    } else {
+                        differ += 1;
+                        let _ = writeln!(
+                            text,
+                            " host {what}: DIFFERS ({different} of {common} bytes)\n    title{}\n    host {}",
+                            words(title),
+                            words(ours)
+                        );
+                    }
+                }
+                (title, ours, host) => {
+                    let host_what = match host {
+                        Ok((_, _, what)) => format!("host {what}"),
+                        Err(why) => {
+                            unread += 1;
+                            format!("host not read: {why}")
+                        }
+                    };
+                    if title.is_none() {
+                        untitled += 1;
+                    }
+                    let _ = writeln!(text, " {host_what}; title {}", if title.is_some() { "read" } else { "unreadable" });
+                    if let Some(title) = title {
+                        let _ = writeln!(text, "    title{}", words(title));
+                    }
+                    if let Some(ours) = ours {
+                        let _ = writeln!(text, "    host {}", words(ours));
+                    }
+                }
+            }
+        }
+    }
+    let draws = mine.len();
+    tracing::debug!(frame, draws, views, host_not_read = unread, title_unreadable = untitled, differ, no_room = full, "draw bytes (LARP_DUMP_DRAW_BYTES)");
+    let Ok(mut file) = std::fs::File::create(folder.join(format!("frame-{frame}-bytes.txt"))) else { return };
+    let _ = writeln!(file, "{draws} draws, {views} views, {unread} host not read, {untitled} title unreadable, {differ} differ, {full} not read for want of room");
+    let _ = file.write_all(text.as_bytes());
+}
+
 /// The grid [`probe_cells`] reads: cells across and down. Cell `i` is the
 /// pixel at ((2 (i mod 8) + 1) width / 16, (2 (i / 8) + 1) height / 12).
 #[cfg(feature = "diagnostics")]
@@ -954,7 +1964,10 @@ const CELL_SLOTS: u64 = 1 << 20;
 /// first target.
 #[cfg(feature = "diagnostics")]
 struct Cells {
+    #[cfg(windows)]
     buffer: ID3D12Resource,
+    #[cfg(target_os = "linux")]
+    buffer: larp_gpu_abi::BufferId,
     /// Slots handed out.
     next: u64,
     /// Per draw: frame, its line in the frame's operations, the target,
@@ -973,7 +1986,7 @@ static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None)
 /// and after a draw, the two say which of the grid's pixels the draw
 /// changed ([`cells_of_draw`]): the draw that put something where nothing
 /// should be is then named in `frame-<n>-cells.txt`.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<u64> {
     if !dumped(crate::queue::presented() + 1) {
         return None;
@@ -1084,7 +2097,7 @@ pub(crate) fn cells_of_draw(op: u64, target: usize, before: u64, after: u64) {
 /// `frame-<n>-cells.txt`, one line per draw that changed a pixel of the
 /// grid (its line in `frame-<n>-ops.txt`, the target, each changed cell as
 /// `cell:before>after`, bytes in memory order).
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 fn dump_cells(frame: u64) {
     use std::io::Write;
     let mut guard = CELL_READS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1132,7 +2145,123 @@ fn dump_cells(frame: u64) {
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn probe_cells(cmd: larp_gpu_abi::CmdListHandle, image: larp_gpu_abi::ImageId) -> Option<u64> {
+    use larp_gpu_abi::{
+        BarrierAccess, BarrierLayout, BarrierSync, Box3d, MemoryKind, MemoryPool, PlacedSubresourceFootprint,
+        SubresourceFootprint, TextureBarrier, TextureCopyLocation,
+    };
+    if !dumped(crate::queue::presented() + 1) {
+        return None;
+    }
+    let backend = crate::backend::backend()?;
+    let d = backend.image_desc(image);
+    if !matches!(d.format.0, 27..=29 | 87 | 90 | 91)
+        || d.sample_desc.count != 1
+        || d.dimension != 3
+        || d.width < 64
+        || d.height < 64
+    {
+        return None;
+    }
+    let n = u64::from(CELLS.0 * CELLS.1);
+    let (buffer, base) = {
+        let mut cells = CELL_READS.lock().unwrap_or_else(|e| e.into_inner());
+        if cells.is_none() {
+            let buffer = backend
+                .create_buffer(MemoryKind::ReadBack, MemoryPool::Diagnostics, SLOT * CELL_SLOTS, false, false)
+                .ok()?;
+            *cells = Some(Cells { buffer, next: 0, draws: Vec::new(), full: 0 });
+        }
+        let cells = cells.as_mut()?;
+        if cells.next + n > CELL_SLOTS {
+            cells.full += 1;
+            return None;
+        }
+        cells.next += n;
+        (cells.buffer, cells.next - n)
+    };
+    let read = TextureBarrier {
+        sync: [BarrierSync::RENDER_TARGET.0, BarrierSync::COPY.0],
+        access: [BarrierAccess::RENDER_TARGET.0, BarrierAccess::COPY_SOURCE.0],
+        layout: [BarrierLayout::RENDER_TARGET.0, BarrierLayout::COPY_SOURCE.0],
+        image,
+        sub: [0; 6],
+        discard: false,
+    };
+    let back = TextureBarrier {
+        sync: [BarrierSync::COPY.0, BarrierSync::RENDER_TARGET.0],
+        access: [BarrierAccess::COPY_SOURCE.0, BarrierAccess::RENDER_TARGET.0],
+        layout: [BarrierLayout::COPY_SOURCE.0, BarrierLayout::RENDER_TARGET.0],
+        image,
+        sub: [0; 6],
+        discard: false,
+    };
+    backend.cmd_barrier(cmd, &[], &[read], &[]);
+    for i in 0..CELLS.0 * CELLS.1 {
+        let (x, y) = (
+            (2 * (i % CELLS.0) + 1) * d.width as u32 / (2 * CELLS.0),
+            (2 * (i / CELLS.0) + 1) * d.height / (2 * CELLS.1),
+        );
+        let to = TextureCopyLocation::PlacedFootprint {
+            buffer,
+            footprint: PlacedSubresourceFootprint {
+                offset: SLOT * (base + u64::from(i)),
+                footprint: SubresourceFootprint { format: d.format, width: 1, height: 1, depth: 1, row_pitch: 256 },
+            },
+        };
+        let from = TextureCopyLocation::SubresourceIndex { image, subresource: 0 };
+        let pixel = Box3d { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
+        backend.cmd_copy_texture_region(cmd, &to, [0, 0, 0], &from, Some(pixel));
+    }
+    backend.cmd_barrier(cmd, &[], &[back], &[]);
+    Some(base)
+}
+
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+fn dump_cells(frame: u64) {
+    use std::io::Write;
+    let Some(backend) = crate::backend::backend() else { return };
+    let mut guard = CELL_READS.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(cells), Some(folder)) = (guard.as_mut(), folder()) else { return };
+    let (mine, later): (Vec<_>, Vec<_>) = cells.draws.drain(..).partition(|d| d.0 <= frame);
+    cells.draws = later;
+    let full = std::mem::take(&mut cells.full);
+    let used = cells.next;
+    if cells.draws.is_empty() {
+        cells.next = 0;
+    }
+    if mine.is_empty() {
+        return;
+    }
+    let Ok(mut file) = std::fs::File::create(folder.join(format!("frame-{frame}-cells.txt"))) else { return };
+    let Some(data) = backend.buffer_mapped_ptr(cells.buffer) else { return };
+    // SAFETY: copies finished before present and mapped buffer covers SLOT * used bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data, (SLOT * used) as usize) };
+    let at = |slot: u64| {
+        let o = (SLOT * slot) as usize;
+        u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+    };
+    let _ = writeln!(
+        file,
+        "grid {}x{} of each draw's first target; {} draws read, {} not for want of slots",
+        CELLS.0,
+        CELLS.1,
+        mine.len(),
+        full
+    );
+    for &(_, op, target, before, after) in &mine {
+        let changed: Vec<String> = (0..u64::from(CELLS.0 * CELLS.1))
+            .filter(|&i| at(before + i) != at(after + i))
+            .map(|i| format!("{i}:{:08x}>{:08x}", at(before + i), at(after + i)))
+            .collect();
+        if !changed.is_empty() {
+            let _ = writeln!(file, "{op} {target:#x} {}", changed.join(" "));
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
 fn dump_one(
     host: &crate::host::Host,
     copy: &crate::resource::HostTexture,
@@ -1210,7 +2339,9 @@ fn dump_one(
     }
 }
 
-#[cfg(feature = "diagnostics")]
+
+
+#[cfg(all(windows, feature = "diagnostics"))]
 /// Logs which values a stencil plane read back by [`read_back_of`] holds
 /// (the most common first), how many texels have each of its bits, and the
 /// box of the texels with bit 3 (0x08).
@@ -1271,6 +2402,8 @@ fn stencil_values(
         buffer.Unmap(0, None);
     }
 }
+
+
 
 #[cfg(feature = "diagnostics")]
 fn half(h: u16) -> f32 {
@@ -1482,7 +2615,7 @@ const GRID: u32 = 4;
 /// alignment).
 const SLOT: u64 = 512;
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -1569,7 +2702,7 @@ pub(crate) fn probe(
     }
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 /// Whether every pixel [`probe`] read is (near) black.
 pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
     let mut data = std::ptr::null_mut();
@@ -1593,6 +2726,57 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
         levels.push_back(level);
         level < 8
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn probe(cmd: larp_gpu_abi::CmdListHandle, image: larp_gpu_abi::ImageId) -> Option<larp_gpu_abi::BufferId> {
+    use larp_gpu_abi::{
+        Box3d, MemoryKind, MemoryPool, PlacedSubresourceFootprint, SubresourceFootprint, TextureCopyLocation,
+    };
+    let backend = crate::backend::backend()?;
+    let d = backend.image_desc(image);
+    if !matches!(d.format.0, 27..=29 | 87 | 90 | 91) {
+        return None;
+    }
+    let buffer = backend
+        .create_buffer(MemoryKind::ReadBack, MemoryPool::Diagnostics, SLOT * u64::from(GRID * GRID), false, false)
+        .ok()?;
+    for i in 0..GRID * GRID {
+        let (x, y) = (
+            (2 * (i % GRID) + 1) * d.width as u32 / (2 * GRID),
+            (2 * (i / GRID) + 1) * d.height / (2 * GRID),
+        );
+        let to = TextureCopyLocation::PlacedFootprint {
+            buffer,
+            footprint: PlacedSubresourceFootprint {
+                offset: SLOT * u64::from(i),
+                footprint: SubresourceFootprint { format: d.format, width: 1, height: 1, depth: 1, row_pitch: 256 },
+            },
+        };
+        let from = TextureCopyLocation::SubresourceIndex { image, subresource: 0 };
+        let pixel = Box3d { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
+        backend.cmd_copy_texture_region(cmd, &to, [0, 0, 0], &from, Some(pixel));
+    }
+    Some(buffer)
+}
+
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn black(buffer: larp_gpu_abi::BufferId) -> bool {
+    let Some(backend) = crate::backend::backend() else { return false };
+    let Some(data) = backend.buffer_mapped_ptr(buffer) else { return false };
+    // SAFETY: probe copies finished and mapped buffer holds SLOT * GRID * GRID bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data, (SLOT * u64::from(GRID * GRID)) as usize) };
+    let level = bytes
+        .chunks(SLOT as usize)
+        .flat_map(|pixel| pixel[..3].iter().copied())
+        .max()
+        .unwrap_or(0);
+    let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    if levels.len() == 12 {
+        levels.pop_front();
+    }
+    levels.push_back(level);
+    level < 8
 }
 
 #[cfg(feature = "diagnostics")]

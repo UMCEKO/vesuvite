@@ -43,12 +43,17 @@
 //! nothing else. The counts are atomics, read without a lock of the
 //! layer's by the panel four times a second ([`now`]).
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// What memory is for.
@@ -137,6 +142,25 @@ impl Pool {
         };
         larp_core::i18n::lookup(key).unwrap_or(fallback)
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn to_abi(self) -> larp_gpu_abi::MemoryPool {
+        match self {
+            Pool::Streamed => larp_gpu_abi::MemoryPool::Streamed,
+            Pool::Textures => larp_gpu_abi::MemoryPool::Textures,
+            Pool::Copies => larp_gpu_abi::MemoryPool::Copies,
+            Pool::FedHeap => larp_gpu_abi::MemoryPool::FedHeap,
+            Pool::Geometry => larp_gpu_abi::MemoryPool::Geometry,
+            Pool::RayTracing => larp_gpu_abi::MemoryPool::RayTracing,
+            Pool::Bind => larp_gpu_abi::MemoryPool::Bind,
+            Pool::FrameGen => larp_gpu_abi::MemoryPool::FrameGen,
+            Pool::Sharpen => larp_gpu_abi::MemoryPool::Sharpen,
+            Pool::Upload => larp_gpu_abi::MemoryPool::Upload,
+            Pool::ReadBack => larp_gpu_abi::MemoryPool::ReadBack,
+            Pool::Diagnostics => larp_gpu_abi::MemoryPool::Diagnostics,
+            Pool::AliasPool => larp_gpu_abi::MemoryPool::AliasPool,
+        }
+    }
 }
 
 /// Where memory lies.
@@ -150,10 +174,19 @@ pub(crate) enum Place {
 }
 
 /// Where a heap of `heap`'s properties lies.
+#[cfg(windows)]
 pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
     match heap.Type {
         D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => Place::Card,
         D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => Place::Card,
+        _ => Place::Pc,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn place_of_kind(kind: larp_gpu_abi::MemoryKind) -> Place {
+    match kind {
+        larp_gpu_abi::MemoryKind::Card | larp_gpu_abi::MemoryKind::CardMapped => Place::Card,
         _ => Place::Pc,
     }
 }
@@ -168,16 +201,17 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
-fn add(pool: Pool, place: Place, bytes: u64) {
+pub(crate) fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
 
-fn sub(pool: usize, place: usize, bytes: u64) {
+pub(crate) fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
+#[cfg(windows)]
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
@@ -193,6 +227,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
 /// the host destroys it.
+#[cfg(windows)]
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
@@ -224,6 +259,7 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
+#[cfg(windows)]
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
     let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
     // SAFETY: a COM object of ours, its first field its method table; the
@@ -244,6 +280,7 @@ fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
 /// A counted object's pool, place and bytes: private data of the object, a
 /// minimal COM object (its first field the table of `IUnknown`'s three
 /// methods) whose last release takes the bytes out.
+#[cfg(windows)]
 #[repr(C)]
 struct Tag {
     methods: &'static Methods,
@@ -253,20 +290,24 @@ struct Tag {
     bytes: u64,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct Methods {
-    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    query: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut c_void) -> u32,
 }
 
+#[cfg(windows)]
 static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, release: Tag::release };
 
 /// The key of a [`Tag`] in an object's private data.
+#[cfg(windows)]
 const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
 
+#[cfg(windows)]
 impl Tag {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe extern "win64" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_POINTER;
         }
@@ -282,12 +323,12 @@ impl Tag {
         windows::Win32::Foundation::E_NOINTERFACE
     }
 
-    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
         // SAFETY: a live `Tag`.
         unsafe { &*this.cast::<Tag>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    unsafe extern "win64" fn release(this: *mut c_void) -> u32 {
         // SAFETY: a live `Tag`.
         let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
@@ -335,7 +376,12 @@ pub(crate) fn now() -> Account {
     }
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
+    #[cfg(windows)]
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let [heaps, taken] = crate::backend::backend()
+        .and_then(|b| b.streamed_allocator_stats())
+        .map_or([0, 0], |s| [s.heaps_bytes, s.taken_bytes]);
     let streamed_free = heaps.saturating_sub(taken);
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
@@ -383,7 +429,15 @@ pub(crate) fn second() {
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
+    #[cfg(windows)]
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    #[cfg(target_os = "linux")]
+    let groups = crate::backend::backend().and_then(|b| b.video_memory_info()).map(|v| {
+        [
+            [v.local_budget, v.local_usage, v.local_avail_res, v.local_cur_res],
+            [v.non_local_budget, v.non_local_usage, v.non_local_avail_res, v.non_local_cur_res],
+        ]
+    });
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;

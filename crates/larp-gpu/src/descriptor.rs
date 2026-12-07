@@ -111,6 +111,11 @@ impl Heap {
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -290,12 +295,24 @@ pub(crate) fn structure_address(view: &View) -> Option<u64> {
 /// texture whose memory the title released, at the end of the slot's
 /// linger (`crate::texevents::lingered`), and the linger is still over
 /// (`host::HostHeap::unmake_shown`). True if it did.
+#[cfg(windows)]
 pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
         return false;
     };
     match heap.host.get() {
         Some(Some(host)) => host.unmake_shown(index, handle, texture),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unmake_shown(handle: u64, image: larp_gpu_abi::ImageId) -> bool {
+    let Some((heap, index)) = shader_slot(handle) else {
+        return false;
+    };
+    match heap.host.get() {
+        Some(Some(host)) => host.unmake_shown(index, handle, image),
         _ => false,
     }
 }
@@ -326,7 +343,7 @@ fn increment(kind: u32) -> Option<u32> {
 }
 
 /// Device method.
-pub(crate) extern "system" fn increment_size(_: This, kind: u32) -> u32 {
+pub(crate) extern "win64" fn increment_size(_: This, kind: u32) -> u32 {
     increment(kind).unwrap_or(0)
 }
 
@@ -348,7 +365,7 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
-    /// The view description in the host's type (the same layout).
+    #[cfg(windows)]
     pub(crate) fn desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
@@ -356,7 +373,30 @@ impl RtvRecord {
         self.host_desc(TEXTURE_2D)
     }
 
-    /// The depth view description in the host's type (the same layout).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn desc(&self) -> Option<larp_gpu_abi::RtvDesc> {
+        const TEXTURE_2D: u32 = 4;
+        let words = self.host_words(TEXTURE_2D)?;
+        let (mip_slice, first_array_slice, array_size, plane_slice) = match words[1] {
+            2 => (words[2], 0, 1, 0),
+            3 | 8 => (words[2], words[3], words[4], 0),
+            4 => (words[2], 0, 1, words[3]),
+            5 => (words[2], words[3], words[4], words[5]),
+            6 => (0, 0, 1, 0),
+            7 => (0, words[2], words[3], 0),
+            _ => (words[2], words[3], words[4].max(1), words[5]),
+        };
+        Some(larp_gpu_abi::RtvDesc {
+            format: larp_gpu_abi::DxgiFormat(words[0]),
+            dimension: words[1],
+            mip_slice,
+            first_array_slice,
+            array_size,
+            plane_slice,
+        })
+    }
+
+    #[cfg(windows)]
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
@@ -364,9 +404,42 @@ impl RtvRecord {
         self.host_desc(TEXTURE_2D)
     }
 
-    /// The description words as a host type, the format as the host has it.
-    /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn depth_desc(&self) -> Option<larp_gpu_abi::DsvDesc> {
+        const TEXTURE_2D: u32 = 3;
+        let words = self.host_words(TEXTURE_2D)?;
+        let (mip_slice, first_array_slice, array_size) = match words[1] {
+            1 | 3 => (words[3], 0, 1),
+            2 | 4 => (words[3], words[4], words[5]),
+            5 => (0, 0, 1),
+            6 => (0, words[3], words[4]),
+            _ => (words[3], words[4], words[5].max(1)),
+        };
+        Some(larp_gpu_abi::DsvDesc {
+            format: larp_gpu_abi::DxgiFormat(words[0]),
+            dimension: words[1],
+            flags: words[2],
+            mip_slice,
+            first_array_slice,
+            array_size,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_words(&self, dimension: u32) -> Option<[u32; 6]> {
+        let mut words = if self.described != 0 {
+            self.desc
+        } else {
+            [crate::resource::view_format(self.resource)?, dimension, 0, 0, 0, 0]
+        };
+        words[0] = crate::resource::pc_format(words[0]);
+        if dimension == 4 {
+            words[0] = crate::resource::target_format(words[0]);
+        }
+        Some(words)
+    }
+
+    #[cfg(windows)]
     fn host_desc<T>(&self, dimension: u32) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
         let mut words = if self.described != 0 {
@@ -389,7 +462,7 @@ impl RtvRecord {
 }
 
 /// Device method: records the view at `handle` (descriptor memory).
-pub(crate) extern "system" fn create_rtv(
+pub(crate) extern "win64" fn create_rtv(
     _: This,
     resource: This,
     desc: *const [u32; 6],
@@ -411,7 +484,7 @@ pub(crate) extern "system" fn create_rtv(
 }
 
 /// Device method: a depth view, recorded as render target views are.
-pub(crate) extern "system" fn create_dsv(
+pub(crate) extern "win64" fn create_dsv(
     this: This,
     resource: This,
     desc: *const [u32; 6],
@@ -510,7 +583,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     shapes: 0,
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -1326,14 +1399,19 @@ pub(crate) fn named(handle: u64) -> Named {
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
+    view_with_key(handle).1
+}
+
+pub(crate) fn view_with_key(handle: u64) -> (u64, Option<View>) {
     if handle == 0 {
-        return None;
+        return (0, None);
     }
     let [tag, i, generation] = read_record::<3>(handle);
     if tag != VIEW_TAG {
-        return None;
+        return (0, None);
     }
-    view_at(i, generation)
+    let key = (u64::from(generation) << 32) | u64::from(i);
+    (key, view_at(i, generation))
 }
 
 /// The address in the record words `i` and `generation`, if they name a
@@ -1375,7 +1453,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
@@ -1384,7 +1462,7 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_srv(
+pub(crate) extern "win64" fn create_srv(
     _: This,
     resource: This,
     desc: *const [u32; 10],
@@ -1395,7 +1473,7 @@ pub(crate) extern "system" fn create_srv(
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_uav(
+pub(crate) extern "win64" fn create_uav(
     _: This,
     resource: This,
     counter: This,
@@ -1410,7 +1488,7 @@ pub(crate) extern "system" fn create_uav(
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
-pub(crate) extern "system" fn create_placed_srv(
+pub(crate) extern "win64" fn create_placed_srv(
     _: This,
     resource: *const [u32; 14],
     desc: *const [u32; 16],
@@ -1498,7 +1576,7 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
     }
 }
 
-pub(crate) extern "system" fn create_placed_uav(
+pub(crate) extern "win64" fn create_placed_uav(
     _: This,
     resource: *const [u32; 14],
     desc: *const [u32; 16],
@@ -1526,21 +1604,21 @@ fn placed_record(handle: u64, view: View) {
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
 }
 
 /// Device method 0x1e8.
-pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+pub(crate) extern "win64" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
 }
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
-pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
@@ -1568,7 +1646,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
 /// Device method: ranges of descriptors (start and count each) gathered
 /// from the sources and scattered to the destinations, in order.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
-pub(crate) extern "system" fn copy(
+pub(crate) extern "win64" fn copy(
     _: This,
     dst_ranges: u32,
     dst_starts: *const u64,
@@ -1627,6 +1705,20 @@ pub(crate) fn dsv_record(handle: u64) -> Option<RtvRecord> {
     tagged_record(handle, DSV_TAG)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn host_rtv(handle: u64) -> Option<(larp_gpu_abi::ImageId, larp_gpu_abi::RtvDesc)> {
+    let record = rtv_record(handle)?;
+    let image = crate::resource::host_resource(record.resource)?;
+    Some((image, record.desc()?))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_dsv(handle: u64) -> Option<(larp_gpu_abi::ImageId, larp_gpu_abi::DsvDesc)> {
+    let record = dsv_record(handle)?;
+    let image = crate::resource::host_resource(record.resource)?;
+    Some((image, record.depth_desc()?))
+}
+
 fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
     if handle == 0 {
         return None;
@@ -1637,7 +1729,7 @@ fn tagged_record(handle: u64, tag: u32) -> Option<RtvRecord> {
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_heap(
+pub(crate) extern "win64" fn create_heap(
     _: This,
     desc_ptr: *const HeapDesc,
     iid: *const Iid,
@@ -1684,21 +1776,21 @@ pub(crate) extern "system" fn create_heap(
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
-extern "system" fn desc(this: This, out: *mut HeapDesc) {
+extern "win64" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(heap(this).desc) };
     }
 }
 /// The same address for the CPU and the GPU start.
-extern "system" fn start(this: This) -> u64 {
+extern "win64" fn start(this: This) -> u64 {
     heap(this).start
 }
 

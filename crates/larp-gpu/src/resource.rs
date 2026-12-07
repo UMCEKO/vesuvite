@@ -284,28 +284,37 @@ pub(crate) fn target_format(format: u32) -> u32 {
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
-    use windows::Win32::Graphics::Direct3D12::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
         STAND_INS.map(|(f, stand_in)| {
-            let Some(host) = crate::host::host() else {
-                return false;
+            #[cfg(windows)]
+            let refused = {
+                use windows::Win32::Graphics::Direct3D12::*;
+                let Some(host) = crate::host::host() else {
+                    return false;
+                };
+                let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
+                    ..Default::default()
+                };
+                let asked = unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_FORMAT_SUPPORT,
+                        (&raw mut support).cast(),
+                        size_of_val(&support) as u32,
+                    )
+                };
+                let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+                    | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+                asked.is_err() || support.Support1.0 & both != both
             };
-            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32),
-                ..Default::default()
+            #[cfg(target_os = "linux")]
+            let refused = {
+                let Some(backend) = crate::backend::backend() else {
+                    return false;
+                };
+                !backend.format_supports_rt_uav(larp_gpu_abi::DxgiFormat(f))
             };
-            // SAFETY: a plain query into our own structure.
-            let asked = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&raw mut support).cast(),
-                    size_of_val(&support) as u32,
-                )
-            };
-            let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
-                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            let refused = asked.is_err() || support.Support1.0 & both != both;
             if refused {
                 tracing::debug!(
                     format = f,
@@ -322,17 +331,25 @@ pub(crate) fn target_format(format: u32) -> u32 {
     format
 }
 
-/// Whether the host copy of the title texture `this` is in a stand-in
-/// format ([`target_format`]): its texels are not laid out as the title's.
 pub(crate) fn stands_in(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let own = pc_format(resource(this).desc.format);
-    target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+    if target_format(own) == own {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        host_resource(this).is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(backend) = crate::backend::backend() else {
+            return false;
+        };
+        host_resource(this).is_some_and(|image| backend.image_desc(image).format.0 == target_format(own))
+    }
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -365,24 +382,16 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
 /// (`HostList::twin_out`). Unordered access views of a multisampled
 /// texture stay null.
 pub(crate) struct Twin {
-    /// The colour texture.
     pub(crate) colour: std::sync::Arc<HostTexture>,
-    /// For a depth texture with a stencil plane, `colour` is the twin of
-    /// that plane (8 bits a texel) and this the buffer the two are copied
-    /// through: no colour format shares a family with a depth-stencil
-    /// format, but the host copies between a buffer and one plane.
+    #[cfg(windows)]
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
-    /// For a depth texture with a stencil plane: the twin of its depth
-    /// plane, 16 bits a texel for the console's 16-bit depth-stencil
-    /// formats and a 32-bit float otherwise. No host colour format holds
-    /// the bits of a 24-bit depth plane, so the two are not copied: a pass
-    /// draws the twin into the plane.
+    #[cfg(target_os = "linux")]
+    pub(crate) through: Option<larp_gpu_abi::BufferId>,
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
-    /// Diagnostics: `colour` and `plane` were handed out for an unordered
-    /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
-    /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
+    #[allow(dead_code)]
+    pub(crate) colour_written: std::sync::atomic::AtomicBool,
+    #[allow(dead_code)]
+    pub(crate) plane_written: std::sync::atomic::AtomicBool,
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
 }
@@ -390,6 +399,10 @@ pub(crate) struct Twin {
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if let (Some(buf), Some(host)) = (self.through.take(), crate::host::host()) {
+            host.retire_buffer(buf);
+        }
     }
 }
 
@@ -406,6 +419,7 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The twin's texture, for the unordered access views of `this`.
+#[cfg(windows)]
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -417,13 +431,23 @@ pub(crate) fn twin_resource<'a>(
     if let Some(t) = &twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
-/// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
+#[cfg(target_os = "linux")]
+pub(crate) fn twin_resource(this: This) -> Option<larp_gpu_abi::ImageId> {
+    if this.is_null() {
+        return None;
+    }
+    let (_, twin) = hosted(this, true)?;
+    #[cfg(feature = "diagnostics")]
+    if let Some(t) = &twin {
+        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    twin.map(|t| t.colour.image)
+}
+
+#[cfg(windows)]
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -436,20 +460,40 @@ pub(crate) fn twin_plane_resource<'a>(
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
         .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
-/// The colour twin for a texture described by `desc` whose host copy is
-/// `depth`, if the title asks for depth and unordered access both and the
-/// host can copy between the two: the same size, mips and slices in the
-/// depth format's typeless family (R16 for 16-bit depth, R32 for 32-bit),
-/// or R8 for the stencil plane of a format that has one, with unordered
-/// access only. A format with a stencil plane gets a twin for its depth
-/// plane too, R16 for the console's 16-bit depth-stencil formats and R32
-/// otherwise. Without a twin such views stay null.
+#[cfg(target_os = "linux")]
+pub(crate) fn twin_plane_resource(this: This) -> Option<larp_gpu_abi::ImageId> {
+    if this.is_null() {
+        return None;
+    }
+    let (_, twin) = hosted(this, true)?;
+    let twin = twin?;
+    #[cfg(feature = "diagnostics")]
+    if twin.plane.is_some() {
+        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    twin.plane.as_ref().map(|p| p.image)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn mark_twin_written(this: This, plane: bool) {
+    if this.is_null() {
+        return;
+    }
+    if let Some((_, Some(twin))) = hosted(this, true) {
+        if plane {
+            twin.plane_written.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            twin.colour_written.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
@@ -577,6 +621,117 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
+        colour_written: std::sync::atomic::AtomicBool::new(false),
+        plane_written: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(feature = "diagnostics")]
+        asked: Default::default(),
+    }))
+}
+
+#[cfg(target_os = "linux")]
+fn to_abi_desc(d: &ResourceDesc) -> larp_gpu_abi::ResourceDesc {
+    larp_gpu_abi::ResourceDesc {
+        dimension: d.dimension,
+        alignment: d.alignment,
+        width: d.width,
+        height: d.height,
+        depth_or_array_size: d.depth_or_array_size,
+        mip_levels: d.mip_levels,
+        format: larp_gpu_abi::DxgiFormat(d.format),
+        sample_desc: larp_gpu_abi::SampleDesc {
+            count: d.sample_count,
+            quality: d.sample_quality,
+        },
+        layout: d.layout,
+        flags: d.flags,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn twin_texture(desc: &ResourceDesc, depth: larp_gpu_abi::ImageId) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    const UNORDERED: u32 = 4;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const ONE_PLANE: [u32; 2] = [39, 53];
+    const WITH_STENCIL: [u32; 2] = [19, 44];
+    const R8_TYPELESS: u32 = 60;
+    if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
+        return None;
+    }
+    let typeless = family(pc_format(desc.format));
+    let stencil = WITH_STENCIL.contains(&typeless);
+    if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
+        TWINS[1].fetch_add(1, Relaxed);
+        return None;
+    }
+    let host = crate::host::host()?;
+    let backend = host.backend();
+    let mut d = *desc;
+    d.layout = 0;
+    d.alignment = 0;
+    d.flags = UNORDERED;
+    d.format = if stencil { R8_TYPELESS } else { typeless };
+    let abi_d = to_abi_desc(&d);
+    let image = match backend.create_image(
+        larp_gpu_abi::MemoryPool::Textures,
+        &abi_d,
+        crate::barriers::LAYOUT_UNORDERED_ACCESS,
+        &[],
+        None,
+    ) {
+        Ok(img) => img,
+        Err(e) => {
+            tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+            TWINS[1].fetch_add(1, Relaxed);
+            return None;
+        }
+    };
+    backend.set_image_debug_name(image, &format!("depth twin {}x{} f{}", d.width, d.height, d.format));
+    let through = if stencil {
+        let of = backend.image_desc(depth);
+        let mips = if of.mip_levels == 0 {
+            of.width.max(u64::from(of.height)).max(1).ilog2() + 1
+        } else {
+            u32::from(of.mip_levels)
+        };
+        let planes = mips * u32::from(of.depth_or_array_size.max(1));
+        let mut scratch = vec![larp_gpu_abi::PlacedSubresourceFootprint::default(); planes as usize];
+        let bytes = backend.copyable_footprints(&of, planes, planes, 0, &mut scratch);
+        let Some(buffer) = host.uav_buffer(larp_gpu_abi::MemoryPool::Textures, bytes.max(256)) else {
+            TWINS[1].fetch_add(1, Relaxed);
+            return None;
+        };
+        Some(buffer)
+    } else {
+        None
+    };
+    let plane = if stencil {
+        d.format = if (118..=120).contains(&desc.format) { 53 } else { 39 };
+        let abi_p = to_abi_desc(&d);
+        backend
+            .create_image(
+                larp_gpu_abi::MemoryPool::Textures,
+                &abi_p,
+                crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                &[],
+                None,
+            )
+            .ok()
+            .map(|img| {
+                backend.set_image_debug_name(img, &format!("depth plane twin {}x{} f{}", d.width, d.height, d.format));
+                std::sync::Arc::new(HostTexture::own(img, UNORDERED_ACCESS))
+            })
+    } else {
+        None
+    };
+    TWINS[0].fetch_add(1, Relaxed);
+    Some(std::sync::Arc::new(Twin {
+        colour: std::sync::Arc::new(HostTexture::own(image, UNORDERED_ACCESS)),
+        through,
+        plane,
+        colour_written: std::sync::atomic::AtomicBool::new(false),
+        plane_written: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -628,8 +783,10 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
     let own = pc_format(resource(this).desc.format);
-    // SAFETY: a live resource.
+    #[cfg(windows)]
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
+    #[cfg(target_os = "linux")]
+    let format = crate::backend::backend()?.image_desc(host).format.0;
     // A stand-in target is typed.
     (format != own && format != target_format(own)).then_some(own)
 }
@@ -757,7 +914,7 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
 /// Device method: where each subresource goes in an upload buffer, rows
 /// 256-byte and subresources 512-byte aligned, as on PC. Unknown sizes give
 /// the documented all-ones values.
-pub(crate) extern "system" fn copyable_footprints(
+pub(crate) extern "win64" fn copyable_footprints(
     _: This,
     desc: *const ResourceDesc,
     first: u32,
@@ -814,7 +971,7 @@ pub(crate) extern "system" fn copyable_footprints(
 /// Device method: the footprint of resources placed one after another.
 /// Returns a 16-byte value, through a hidden first argument. Invalid input
 /// gives the documented size `u64::MAX`.
-pub(crate) extern "system" fn allocation_info(
+pub(crate) extern "win64" fn allocation_info(
     out: *mut AllocationInfo,
     _: This,
     _visible: u32,
@@ -851,7 +1008,7 @@ pub(crate) struct AllocationInfo1 {
 
 /// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
 /// descriptions, also telling where each resource goes.
-pub(crate) extern "system" fn allocation_info2(
+pub(crate) extern "win64" fn allocation_info2(
     out: *mut AllocationInfo,
     _: This,
     _visible: u32,
@@ -927,8 +1084,8 @@ pub(crate) struct Memory {
     attributes: Option<u64>,
 }
 
-pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
-pub type FreeRoutine = extern "system" fn(*mut c_void, u64);
+pub type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
+pub type FreeRoutine = extern "win64" fn(*mut c_void, u64);
 static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::OnceLock::new();
 
 /// Committed resources get their memory from the title's general
@@ -1025,7 +1182,7 @@ struct Heap {
     memory: Memory,
 }
 
-pub(crate) extern "system" fn create_heap(
+pub(crate) extern "win64" fn create_heap(
     _: This,
     desc: *const HeapDesc,
     iid: *const Iid,
@@ -1060,13 +1217,13 @@ pub(crate) extern "system" fn create_heap(
     object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
-extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
-extern "system" fn heap_release(this: This) -> u32 {
+extern "win64" fn heap_release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
-extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
+extern "win64" fn heap_desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
         // SAFETY: `this` is a heap; the title passes room for a description.
         unsafe { out.write((*this.cast::<Heap>()).desc) };
@@ -1117,7 +1274,10 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
+    #[cfg(windows)]
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    #[cfg(target_os = "linux")]
+    pub(crate) image: larp_gpu_abi::ImageId,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1558,8 +1718,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             r.host.refused.store(true, Relaxed);
             return None;
         };
-        // Over the name `host_texture` gave it: the title's object, and the
-        // name the title gave that, for a report of a fault on the card.
+        #[cfg(windows)]
         crate::host::name(&texture, || {
             format!(
                 "title texture {this:p} {}x{} f{} flags {:#x}{}",
@@ -1570,7 +1729,24 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
             )
         });
+        #[cfg(target_os = "linux")]
+        if let Some(b) = crate::backend::backend() {
+            b.set_image_debug_name(
+                texture,
+                &format!(
+                    "title texture {this:p} {}x{} f{} flags {:#x}{}",
+                    r.desc.width,
+                    r.desc.height,
+                    r.desc.format,
+                    r.desc.flags,
+                    crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
+                ),
+            );
+        }
+        #[cfg(windows)]
         let twin = twin_texture(&r.desc, &texture);
+        #[cfg(target_os = "linux")]
+        let twin = twin_texture(&r.desc, texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -1626,7 +1802,7 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
 
 /// The host copy of title texture `this` if it is made, without making it
 /// (for diagnostics, which must not count as a use).
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn host_made<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -1634,8 +1810,16 @@ pub(crate) fn host_made<'a>(
         return None;
     }
     let (host, _) = hosted(this, false)?;
-    // SAFETY: as in `host_resource`.
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+}
+
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn host_made(this: This) -> Option<larp_gpu_abi::ImageId> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, _) = hosted(this, false)?;
+    Some(host.image)
 }
 
 /// For the memory line ([`Census::by`]): the kinds of title textures by
@@ -1749,7 +1933,12 @@ pub(crate) fn census() -> Census {
                     // and are mapped first and unmapped last.
                     if placed_filled.is_multiple_of(EVERY) && !crate::texture::committed(r.data().cast_const(), 1) {
                         count[8] += host.bytes * EVERY;
+                        #[cfg(windows)]
                         if crate::host::references(&host.texture) > 1 {
+                            count[9] += host.bytes * EVERY;
+                        }
+                        #[cfg(target_os = "linux")]
+                        if std::sync::Arc::strong_count(host) > 1 {
                             count[9] += host.bytes * EVERY;
                         }
                     }
@@ -1798,7 +1987,12 @@ pub(crate) fn census() -> Census {
                     if let Some(through) = &t.through {
                         // As `crate::hostmem` counts a buffer.
                         // SAFETY: a plain query of a live resource.
+                        #[cfg(windows)]
                         let bytes = unsafe { through.GetDesc() }.Width.next_multiple_of(KIB_64);
+                        #[cfg(target_os = "linux")]
+                        let bytes = crate::backend::backend()
+                            .map_or(0, |b| b.buffer_desc(*through).width)
+                            .next_multiple_of(KIB_64);
                         all_bytes += bytes;
                         c.twins[4] += 1;
                         c.twins[5] += bytes;
@@ -1856,19 +2050,18 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The bytes the host allocates for a texture described by `desc`.
+#[cfg(windows)]
 fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
-    // SAFETY: a plain query on a live device.
     unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
 }
 
 impl HostTexture {
-    /// The host copy of a title texture, made in host layout `layout`.
+    #[cfg(windows)]
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
-        // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
         let bytes = host_bytes(desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
@@ -1889,24 +2082,70 @@ impl HostTexture {
         }
     }
 
-    /// A texture of the layer's own that rests in legacy state `rest`
-    /// ([`HostTexture::rest`]).
+    #[cfg(target_os = "linux")]
+    fn new(image: larp_gpu_abi::ImageId, layout: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (bytes, shape, flags) = if let Some(b) = crate::backend::backend() {
+            let desc = b.image_desc(image);
+            let (bytes, _) = b.resource_allocation_info(&desc);
+            let slices = if desc.dimension == 4 { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+            let planes = if matches!(desc.format.0, 19 | 20 | 44 | 45) { 2 } else { 1 };
+            (bytes, [u32::from(desc.mip_levels).max(1), slices, planes], desc.flags)
+        } else {
+            (0, [1, 1, 1], 0)
+        };
+        HOST_TEXTURES[0].fetch_add(1, Relaxed);
+        HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        HostTexture {
+            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            shape,
+            image,
+            bytes,
+            flags,
+            filled: false,
+            fed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: std::sync::atomic::AtomicBool::new(false),
+            casts: Box::default(),
+            cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            rest: None,
+        }
+    }
+
+    #[cfg(windows)]
     fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
         let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
         own
     }
 
-    /// The host copy of a resource object at a loaded handle
-    /// (`crate::mips`): the handle's own texture, which rests in `rest`
-    /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
-    /// handle's texture (`crate::texevents`), not here.
+    #[cfg(target_os = "linux")]
+    fn own(image: larp_gpu_abi::ImageId, rest: u32) -> HostTexture {
+        let mut own = HostTexture::new(image, crate::barriers::LAYOUT_COMMON);
+        own.rest = Some(rest);
+        own
+    }
+
+    #[cfg(windows)]
     fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let mut own = HostTexture::own(texture, rest);
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own
+    }
+
+    #[cfg(target_os = "linux")]
+    fn at_handle(image: larp_gpu_abi::ImageId, rest: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut own = HostTexture::own(image, rest);
+        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
+        own.bytes = 0;
+        own
+    }
+
+    pub(crate) fn set_layout(&self, sub: [u32; 6], layout: u32) {
+        self.stated(sub, layout);
     }
 
     /// The state it rests in, if it is a texture of the layer's own
@@ -2032,11 +2271,14 @@ impl Drop for HostTexture {
                 sub(N::AliveViewed, 1);
             }
         }
+        #[cfg(target_os = "linux")]
+        if let Some(host) = crate::host::host() {
+            host.retire_image(self.image);
+        }
     }
 }
 
-/// The mips, array slices (one for a volume) and planes of host texture
-/// `texture`, of description `desc`.
+#[cfg(windows)]
 fn shape_of(
     texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
@@ -2073,6 +2315,7 @@ pub(crate) fn placed_textures() -> u64 {
 /// The host GPU's copy of a title resource, if it has one: made now if
 /// this is the texture's first use ([`Hosted`]). Asking is a use; what must
 /// not count as one asks `host_made`.
+#[cfg(windows)]
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -2080,9 +2323,16 @@ pub(crate) fn host_resource<'a>(
         return None;
     }
     let (host, _) = hosted(this, true)?;
-    // SAFETY: the resource holds the host copy until the title releases it
-    // (lists and slots that name the texture hold it past that).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_resource(this: This) -> Option<larp_gpu_abi::ImageId> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, _) = hosted(this, true)?;
+    Some(host.image)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2187,6 +2437,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+#[cfg(windows)]
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2357,6 +2608,81 @@ fn host_texture(
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_texture(
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    title: Option<&[u32]>,
+    _at: usize,
+) -> Option<(larp_gpu_abi::ImageId, Box<[u32]>)> {
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let backend = host.backend();
+    let d = host_desc(desc);
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let clear_value = (!clear.is_null()).then(|| {
+        let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
+        value[0] = pc_format(value[0]);
+        if d.flags & (TARGET | UNORDERED) != 0 {
+            value[0] = target_format(value[0]);
+        }
+        let fmt = larp_gpu_abi::DxgiFormat(value[0]);
+        if d.flags & DEPTH != 0 {
+            larp_gpu_abi::ClearValue::DepthStencil {
+                format: fmt,
+                depth: f32::from_bits(value[1]),
+                stencil: (value[2] & 0xff) as u8,
+            }
+        } else {
+            larp_gpu_abi::ClearValue::Color {
+                format: fmt,
+                rgba: [
+                    f32::from_bits(value[1]),
+                    f32::from_bits(value[2]),
+                    f32::from_bits(value[3]),
+                    f32::from_bits(value[4]),
+                ],
+            }
+        }
+    });
+    let abi_d = to_abi_desc(&d);
+    let Some(title) = title else {
+        let (image, _) = backend.alloc_streamed_image(&abi_d, state, true).ok()?;
+        backend.set_image_debug_name(image, &format!("placed texture {}x{} f{}", d.width, d.height, d.format));
+        return Some((image, Box::default()));
+    };
+    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+    if !casts.is_empty() && !crate::formatviews::casting() {
+        crate::formatviews::add(crate::formatviews::N::NoCap, 1);
+        casts.clear();
+    }
+    let castable: Vec<larp_gpu_abi::DxgiFormat> = casts.iter().map(|&f| larp_gpu_abi::DxgiFormat(f)).collect();
+    let mut made = backend.create_image(larp_gpu_abi::MemoryPool::Textures, &abi_d, state, &castable, clear_value);
+    if !casts.is_empty() && made.is_err() {
+        crate::formatviews::add(crate::formatviews::N::Failed, 1);
+        casts.clear();
+        made = backend.create_image(larp_gpu_abi::MemoryPool::Textures, &abi_d, state, &[], clear_value);
+    }
+    match made {
+        Ok(image) => {
+            backend.set_image_debug_name(image, &format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags));
+            Some((image, casts.into_boxed_slice()))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, desc = ?d, layout = state, "no host texture");
             None
         }
     }
@@ -2559,7 +2885,7 @@ impl Drop for Resource {
     }
 }
 
-pub(crate) extern "system" fn create_committed(
+pub(crate) extern "win64" fn create_committed(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
@@ -2630,7 +2956,7 @@ fn committed(
 /// castable formats are kept for the host copy (`crate::formatviews`;
 /// the title's calls read pass none: counted, the first said).
 #[allow(clippy::too_many_arguments)] // the method's own arguments
-pub(crate) extern "system" fn create_committed3(
+pub(crate) extern "win64" fn create_committed3(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
@@ -2668,7 +2994,7 @@ pub(crate) extern "system" fn create_committed3(
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
 /// description; its sampler feedback region is not needed.
-pub(crate) extern "system" fn create_at_address(
+pub(crate) extern "win64" fn create_at_address(
     this: This,
     address: u64,
     desc: *const ResourceDesc,
@@ -2726,6 +3052,7 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && !out.is_null() {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
+        #[cfg(windows)]
         if desc.dimension == BUFFER {
             let size = desc.width.next_multiple_of(1 << 16);
             crate::poolheap::member(
@@ -2737,10 +3064,7 @@ pub(crate) extern "system" fn create_at_address(
             );
         } else if let Some(title) = footprint(&desc) {
             let d = host_desc(&desc);
-            // SAFETY: the description has the host layout (as in
-            // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
-            // (The title gives an object at an address no castable list.)
             let casts = if crate::formatviews::casting().is_some() {
                 crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
             } else {
@@ -2871,6 +3195,15 @@ pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
         .then_some(ObjectAt::Created)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn target_at(address: u64) -> Option<This> {
+    TARGETS_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&address)
+        .map(|&p| p as This)
+}
+
 /// Diagnostics: what is known of the textures whose memory starts at
 /// `address` (and of `viewed`, the resource a slot's view names): the
 /// title's objects there, a texture the host writes there, the textures
@@ -2992,23 +3325,35 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
+#[cfg(windows)]
 pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
-    // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
         return None;
     }
     let d = host_desc(&d);
-    // SAFETY: the description has the host layout (checked size, same
-    // fields).
     Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
 }
 
-/// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state.
+#[cfg(target_os = "linux")]
+pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<larp_gpu_abi::ResourceDesc> {
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return None;
+    }
+    Some(to_abi_desc(&host_desc(&d)))
+}
+
+#[cfg(windows)]
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     const COPY_DEST: u32 = 0x400;
-    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<larp_gpu_abi::ImageId> {
+    const COPY_DEST: u32 = 0x400;
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
 }
@@ -3170,7 +3515,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(out)
 }
 
-pub(crate) extern "system" fn create_placed(
+pub(crate) extern "win64" fn create_placed(
     _: This,
     heap: This,
     offset: u64,
@@ -3224,7 +3569,7 @@ pub(crate) extern "system" fn create_placed(
     made
 }
 
-extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         RESOURCE,
         iid,
@@ -3232,12 +3577,12 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
-extern "system" fn resource_release(this: This) -> u32 {
+extern "win64" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "win64" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
     // An object at a loaded handle has no memory: the title's use of the
     // pointer faults at the instruction that names the reader (said here
     // first, counted).
@@ -3277,12 +3622,12 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 /// A texture's Unmap after a lock that may have written it is the title's
 /// statement that its memory holds new contents (`crate::texevents`); the
 /// written range is not used (the title passes none for textures).
-extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+extern "win64" fn unmap(this: This, _sub: u32, _written: *const c_void) {
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
     }
 }
-extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
+extern "win64" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(resource(this).desc) };
@@ -3293,7 +3638,7 @@ extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
 /// Memory is unified and cache-coherent (as the architecture query says),
 /// so every type is in pool L0, default heaps are not CPU-visible and the
 /// others are write-back.
-pub(crate) extern "system" fn custom_heap_properties(
+pub(crate) extern "win64" fn custom_heap_properties(
     out: *mut HeapProperties,
     _: This,
     nodes: u32,
@@ -3323,7 +3668,7 @@ pub(crate) extern "system" fn custom_heap_properties(
     out
 }
 
-extern "system" fn gpu_address(this: This) -> u64 {
+extern "win64" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
     // (An object at a loaded handle answers with the handle: no title code
     // left standing asks a loaded texture's object for it, and one not found
@@ -3346,7 +3691,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
     }
     at
 }
-extern "system" fn heap_properties(
+extern "win64" fn heap_properties(
     this: This,
     properties: *mut HeapProperties,
     flags: *mut u32,

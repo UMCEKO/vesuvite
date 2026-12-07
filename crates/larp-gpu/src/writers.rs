@@ -30,9 +30,11 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, RtlCaptureStackBackTrace, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
     GetModuleHandleW,
@@ -125,9 +127,9 @@ static SIZELESS: Mutex<Option<HashMap<([u64; DEPTH], u8), Seen>>> = Mutex::new(N
 
 /// A guard fault at `at`, from the faulting thread's `context`: unwinds the
 /// title's frames from it.
+#[cfg(windows)]
 pub(crate) fn fault(context: *const CONTEXT, at: usize) {
     let mut chain = [0u64; DEPTH];
-    // SAFETY: the system's context of the faulting thread, copied before use.
     let mut ctx = unsafe { *context };
     for slot in chain.iter_mut() {
         let pc = ctx.Rip;
@@ -136,21 +138,40 @@ pub(crate) fn fault(context: *const CONTEXT, at: usize) {
         }
         *slot = pc;
         let mut base = 0u64;
-        // SAFETY: plain lookups and an unwind of a copied context; the
-        // stack it reads is the faulting thread's own, which is live.
         unsafe {
             let entry = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
             if entry.is_null() {
-                // A leaf: its return address is on top of the stack.
                 ctx.Rip = *(ctx.Rsp as *const u64);
                 ctx.Rsp += 8;
             } else {
                 let mut data = std::ptr::null_mut();
                 let mut frame = 0u64;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, entry, &mut ctx, &mut data, &mut frame, std::ptr::null_mut());
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    base,
+                    pc,
+                    entry,
+                    &mut ctx,
+                    &mut data,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                );
             }
         }
     }
+    record_fault(chain, at);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn fault(context: *const larp_loader::linux::seh::Win64Context, at: usize) {
+    let mut chain = [0u64; DEPTH];
+    if !context.is_null() {
+        chain[0] = unsafe { (*context).rip };
+    }
+    record_fault(chain, at);
+}
+
+fn record_fault(chain: [u64; DEPTH], at: usize) {
     // What the written byte is in now: the creation holding it, the buffer
     // object there, whether a write lock is open over it. Each lock is
     // taken alone (the guards' is not held: `crate::watch`'s handler lets
@@ -255,11 +276,14 @@ pub(crate) fn title_chain() -> [u64; DEPTH] {
 /// among them: for asks made deep in the layer.
 pub(crate) fn title_chain_within<const FRAMES: usize>() -> [u64; DEPTH] {
     let mut frames = [std::ptr::null_mut(); FRAMES];
-    // SAFETY: room for the frames asked for.
-    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    #[cfg(windows)]
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) }
+        as usize;
+    #[cfg(target_os = "linux")]
+    let n = crate::os::capture_backtrace(1, &mut frames);
     let ours = ours();
     let mut chain = [0u64; DEPTH];
-    for (slot, &f) in chain.iter_mut().zip(frames[..n as usize].iter().filter(|&&f| module_of(f as usize) != ours)) {
+    for (slot, &f) in chain.iter_mut().zip(frames[..n].iter().filter(|&&f| module_of(f as usize) != ours)) {
         *slot = f as u64;
     }
     chain
@@ -270,6 +294,7 @@ pub(crate) fn chain_text(chain: &[u64; DEPTH]) -> String {
     chain.iter().take_while(|&&f| f != 0).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" < ")
 }
 
+#[cfg(windows)]
 pub(crate) fn module_of(address: usize) -> usize {
     let mut module = std::ptr::null_mut();
     // SAFETY: a lookup by address that takes no reference.
@@ -283,10 +308,27 @@ pub(crate) fn module_of(address: usize) -> usize {
     module as usize
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn module_of(address: usize) -> usize {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if unsafe { libc::dladdr(address as *const std::ffi::c_void, &mut info) } != 0 {
+        info.dli_fbase as usize
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
 fn ours() -> usize {
     static OURS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     // SAFETY: our own executable's handle.
     *OURS.get_or_init(|| unsafe { GetModuleHandleW(std::ptr::null()) } as usize)
+}
+
+#[cfg(target_os = "linux")]
+fn ours() -> usize {
+    static OURS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OURS.get_or_init(|| module_of(ours as usize))
 }
 
 /// Logs the chains seen since the last report, most frequent first, then

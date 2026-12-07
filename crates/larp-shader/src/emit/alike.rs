@@ -44,7 +44,7 @@ struct Loop {
     exits: Vec<usize>,
 }
 
-pub(super) struct Alike {
+pub(crate) struct Alike {
     /// Values (scalars, SCC, VGPR dwords) alike in every lane of the console wave where they
     /// are written.
     same: HashSet<Value>,
@@ -65,7 +65,7 @@ pub(super) struct Alike {
 
 impl Alike {
     /// Whether `v` is the same in every lane of the console wave that reads it in block `at`.
-    pub(super) fn holds(&self, v: Value, at: usize) -> bool {
+    pub(crate) fn holds(&self, v: Value, at: usize) -> bool {
         self.same.contains(&v) && self.one_round(v, at)
     }
 
@@ -81,7 +81,7 @@ impl Alike {
     /// The branches (by block) at which lanes may part whose regions hold a block of `needs`,
     /// or `None` if one of them is not a branch on a lane mask (the wave's decision is then
     /// not one the halves can vote on).
-    pub(super) fn branches_around(&self, st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+    pub(crate) fn branches_around(&self, st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
         let mut out = Vec::new();
         for (d, region) in &self.regions {
             if !self.together[*d] && needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
@@ -102,7 +102,7 @@ impl Alike {
 /// The analysis of `p` as `st` structures it. `own_reads`: `v_readfirstlane` results that are
 /// the lane's own value by another rule (a waterfall loop's descriptor dwords), which differ
 /// from lane to lane. `None` with an indirect exit.
-pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Alike> {
+pub(crate) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<Alike> {
     let n = p.blocks.len();
     let regions = super::lower::branch_regions(st, true)?;
     let order = crate::ir::reverse_postorder(&p.blocks);

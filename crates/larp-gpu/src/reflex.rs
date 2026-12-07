@@ -59,20 +59,28 @@
 //! mode stays off.
 
 use std::collections::VecDeque;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
+use larp_gpu_abi::LatencyMarkerKind;
+#[cfg(windows)]
 use windows::core::Interface;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
+#[cfg(windows)]
 const INITIALIZE: u32 = 0x0150_E828;
+#[cfg(windows)]
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
+#[cfg(windows)]
 const SLEEP: u32 = 0x852C_D1D2;
+#[cfg(windows)]
 const SET_LATENCY_MARKER: u32 = 0xD998_4C05;
 
 /// `NV_SET_SLEEP_MODE_PARAMS_V1`.
+#[cfg(windows)]
 #[repr(C)]
 struct SleepMode {
     version: u32,
@@ -86,6 +94,7 @@ struct SleepMode {
 }
 
 /// `NV_LATENCY_MARKER_PARAMS_V1`.
+#[cfg(windows)]
 #[repr(C)]
 struct Marker {
     version: u32,
@@ -95,25 +104,16 @@ struct Marker {
     reserved: [u8; 56],
 }
 
+#[cfg(windows)]
 const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
 
 /// A structure's version word: its size, and version 1 above it.
+#[cfg(windows)]
 const fn version<T>() -> u32 {
     size_of::<T>() as u32 | 1 << 16
 }
 
-/// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
-#[repr(u32)]
-enum Kind {
-    SimulationStart = 0,
-    SimulationEnd = 1,
-    SubmitStart = 2,
-    SubmitEnd = 3,
-    PresentStart = 4,
-    PresentEnd = 5,
-}
-
+#[cfg(windows)]
 struct Api {
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
@@ -134,7 +134,18 @@ pub enum Mode {
 
 /// NVAPI's calls, or why there are none; looked for when the mode is first
 /// asked to be on.
+#[cfg(windows)]
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static SWAPCHAIN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+pub(crate) fn set_swapchain(swapchain: Option<larp_gpu_abi::SwapchainHandle>) {
+    SWAPCHAIN.store(swapchain.map_or(0, larp_gpu_abi::SwapchainHandle::raw), Relaxed);
+}
+#[cfg(target_os = "linux")]
+fn current_swapchain() -> Option<larp_gpu_abi::SwapchainHandle> {
+    larp_gpu_abi::SwapchainHandle::from_raw(SWAPCHAIN.load(Relaxed))
+}
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
@@ -153,6 +164,7 @@ pub fn status() -> String {
     if GIVEN.load(Relaxed) != wanted {
         return larp_core::i18n::text("status.reflex_next_frame").to_owned();
     }
+    #[cfg(windows)]
     match API.get() {
         Some(Err(why)) if wanted != Mode::Off as u8 => larp_core::i18n::format("status.not_there", &[why]),
         _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => {
@@ -160,19 +172,38 @@ pub fn status() -> String {
         }
         _ => String::new(),
     }
+    #[cfg(target_os = "linux")]
+    {
+        if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) {
+            if crate::backend::backend().is_some_and(|b| !b.capabilities().supports_low_latency) {
+                return larp_core::i18n::format("status.not_there", &[&"VK_NV_low_latency2"]);
+            }
+            return larp_core::i18n::text("status.reflex_refused").to_owned();
+        }
+        String::new()
+    }
 }
 
-/// The calls while the mode is on. A change of what is asked for is given
-/// to the driver first.
-fn api() -> Option<&'static Api> {
+#[cfg(windows)]
+fn ensure_active() -> bool {
     let wanted = WANTED.load(Relaxed);
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+    ACTIVE.load(Relaxed) && API.get().is_some_and(Result::is_ok)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_active() -> bool {
+    let wanted = WANTED.load(Relaxed);
+    if GIVEN.load(Relaxed) != wanted {
+        give(wanted);
+    }
+    ACTIVE.load(Relaxed)
 }
 
 /// Gives the mode asked for to the driver: one thread at a time.
+#[cfg(windows)]
 #[cold]
 fn give(wanted: u8) {
     static GIVING: Mutex<()> = Mutex::new(());
@@ -225,6 +256,41 @@ fn give(wanted: u8) {
     GIVEN.store(wanted, Relaxed);
 }
 
+#[cfg(target_os = "linux")]
+#[cold]
+fn give(wanted: u8) {
+    static GIVING: Mutex<()> = Mutex::new(());
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if GIVEN.load(Relaxed) == wanted {
+        return;
+    }
+    let on = wanted != Mode::Off as u8;
+    let Some(backend) = crate::backend::backend() else {
+        if !on {
+            ACTIVE.store(false, Relaxed);
+            GIVEN.store(wanted, Relaxed);
+        }
+        return;
+    };
+    let boost = wanted == Mode::Boost as u8;
+    let ok = backend.reflex_set_sleep_mode(current_swapchain(), on, boost, 0);
+    let active = if !ok {
+        if on {
+            tracing::warn!("Reflex: HostBackend reflex_set_sleep_mode refused low latency mode");
+        }
+        false
+    } else if on {
+        tracing::info!(boost, "Reflex: low latency mode on via HostBackend");
+        true
+    } else {
+        tracing::info!("Reflex: low latency mode off");
+        false
+    };
+    ACTIVE.store(active, Relaxed);
+    GIVEN.store(wanted, Relaxed);
+}
+
+#[cfg(windows)]
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
@@ -319,7 +385,21 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-fn mark(api: &Api, frame: u64, kind: Kind) {
+#[cfg(windows)]
+fn driver_sleep(_frame: u64) -> bool {
+    let Some(Ok(api)) = API.get() else { return false };
+    // SAFETY: the host device.
+    unsafe { (api.sleep)(api.device as *mut c_void) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn driver_sleep(frame: u64) -> bool {
+    crate::backend::backend().is_some_and(|b| b.reflex_sleep(current_swapchain(), frame))
+}
+
+#[cfg(windows)]
+fn mark(frame: u64, kind: LatencyMarkerKind) {
+    let Some(Ok(api)) = API.get() else { return };
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
@@ -327,15 +407,24 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn mark(frame: u64, kind: LatencyMarkerKind) {
+    if !crate::backend::backend().is_some_and(|b| b.reflex_set_marker(current_swapchain(), frame, kind)) {
+        REFUSED.fetch_add(1, Relaxed);
+    }
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    if !ensure_active() {
+        return;
+    }
+    let frame = number();
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        // SAFETY: the host device.
-        if unsafe { (api.sleep)(api.device as *mut c_void) } != 0 {
+        if !driver_sleep(frame) {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
@@ -343,18 +432,15 @@ pub fn tick_begin() {
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
     }
-    let frame = number();
     TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
+    mark(frame, LatencyMarkerKind::SimulationStart);
 }
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::SimulationEnd);
+    if frame != 0 && ensure_active() {
+        mark(frame, LatencyMarkerKind::SimulationEnd);
     }
 }
 
@@ -393,33 +479,35 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+    if !ensure_active() {
+        return;
+    }
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
         submitting.current = Some(frame);
         frame.0
     };
-    mark(api, frame, Kind::SubmitStart);
+    mark(frame, LatencyMarkerKind::SubmitStart);
 }
 
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+    if !ensure_active() {
+        return 0;
+    }
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    mark(frame, LatencyMarkerKind::SubmitEnd);
+    mark(frame, LatencyMarkerKind::PresentStart);
     frame
 }
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::PresentEnd);
+    if frame != 0 && ensure_active() {
+        mark(frame, LatencyMarkerKind::PresentEnd);
     }
 }
 

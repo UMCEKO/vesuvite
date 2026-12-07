@@ -111,7 +111,7 @@ static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+extern "win64" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
     if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         return &cells[at];
@@ -145,7 +145,7 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// (they have one descriptor), and a use begins and ends within one call
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
-extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
+extern "win64" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
     let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
     let view = known.unwrap_or_else(|| {
@@ -408,7 +408,7 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// arrays marked so become copies of the build's last one (which no thread
 /// has had for its own yet), their wait semaphores are made, and the
 /// setters start to run for them too.
-extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
+extern "win64" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
         let Some(live) = LIVE.get() else { return };
@@ -430,12 +430,12 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         }
         // SAFETY: the title's own maker of these semaphores, on its render
         // thread; the table of handles is ours, 16 long.
-        let create: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(live.base + s.semaphore_create) };
+        let create: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(live.base + s.semaphore_create) };
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         larp_loader::replay_for(live.added);
     });
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     original(list, b, c, d)
 }
 
@@ -444,9 +444,9 @@ static RESET: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of the function that sets every element of an array to -1: the
 /// function, then the same for the added threads' elements.
-extern "system" fn reset(a: usize, b: usize, c: usize, d: usize) -> u64 {
+extern "win64" fn reset(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RESET.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RESET.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
     if let Some(live) = LIVE.get() {
         let i = live.table.reset.1;
@@ -479,7 +479,7 @@ fn built(first: usize, k: usize) {
             unsafe {
                 match built.act {
                     Act::Call => {
-                        let call: extern "system" fn(usize) -> usize = std::mem::transmute(callee);
+                        let call: extern "win64" fn(usize) -> usize = std::mem::transmute(callee);
                         call(added);
                     }
                     Act::Copy => std::ptr::copy_nonoverlapping(last as *const u8, added as *mut u8, built.stride),
@@ -507,7 +507,7 @@ fn slot_viewports() {
         if last == 0 {
             return;
         }
-        let allocate: extern "system" fn(usize) -> usize = std::mem::transmute(live.base + v.allocate);
+        let allocate: extern "win64" fn(usize) -> usize = std::mem::transmute(live.base + v.allocate);
         for &index in live.added {
             // A thread's slot, and the one after it.
             for entry in [index as usize + 1, index as usize + 2] {
@@ -525,17 +525,17 @@ fn slot_viewports() {
     }
 }
 
-extern "system" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u64 {
+extern "win64" fn viewports_create(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_CREATE.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_CREATE.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
     slot_viewports();
     result
 }
 
-extern "system" fn viewports_refresh(a: usize, b: usize, c: usize, d: usize) -> u64 {
+extern "win64" fn viewports_refresh(a: usize, b: usize, c: usize, d: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_REFRESH.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(VIEWPORTS_REFRESH.load(Ordering::Acquire)) };
     let result = original(a, b, c, d);
     slot_viewports();
     result
@@ -558,9 +558,9 @@ static PARTICLES: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of the particle manager's constructor: the constructor, then
 /// the arrays at the object's end filled as it fills the build's.
-extern "system" fn particles(this: usize, b: usize, c: usize, d: usize) -> usize {
+extern "win64" fn particles(this: usize, b: usize, c: usize, d: usize) -> usize {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize, usize, usize, usize) -> usize = unsafe { std::mem::transmute(PARTICLES.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize, usize, usize) -> usize = unsafe { std::mem::transmute(PARTICLES.load(Ordering::Acquire)) };
     let result = original(this, b, c, d);
     if let Some(live) = LIVE.get() {
         for (at, bytes, fill) in particle_arrays(live.table).0 {
@@ -578,7 +578,7 @@ fn async_queue_size(s: &Subrender) -> usize {
 
 /// In place of the call of the async queue's constructor: the call, then
 /// an event for every slot behind the build's six.
-extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usize {
+extern "win64" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usize {
     let Some(live) = LIVE.get() else { return 0 };
     let q = &live.table.async_queue;
     let rel = i32::from_le_bytes([q.construct.bytes[1], q.construct.bytes[2], q.construct.bytes[3], q.construct.bytes[4]]);
@@ -586,9 +586,9 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
     // SAFETY: the constructor the title's call names, and its own maker of
     // these events; the object is allocated as long as the events need.
     unsafe {
-        let constructor: extern "system" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(target);
+        let constructor: extern "win64" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(target);
         let result = constructor(this, b, c, d);
-        let create: extern "system" fn() -> usize = std::mem::transmute(live.base + q.event_create);
+        let create: extern "win64" fn() -> usize = std::mem::transmute(live.base + q.event_create);
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
         }

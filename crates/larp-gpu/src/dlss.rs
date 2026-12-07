@@ -46,7 +46,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+#[cfg(windows)]
 use windows::core::Interface;
 
 use crate::object::This;
@@ -97,10 +99,12 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
-/// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
+        #[cfg(windows)]
         DLSS => NGX.get().is_some(),
+        #[cfg(target_os = "linux")]
+        DLSS => BACKEND_READY.load(Relaxed),
         FSR => crate::fsr::ready(),
         _ => true,
     }
@@ -304,25 +308,30 @@ const FFX_MV_JITTERED: u32 = 1 << 2;
 const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
-// NGX constants (`nvsdk_ngx_defs.h`).
+#[cfg(windows)]
 const NGX_VERSION_API: u32 = 0x15;
+#[cfg(windows)]
 const NGX_ENGINE_CUSTOM: i32 = 0;
+#[cfg(windows)]
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
+#[cfg(windows)]
 const DLSS_IS_HDR: i32 = 1 << 0;
+#[cfg(windows)]
 const DLSS_MV_LOW_RES: i32 = 1 << 1;
+#[cfg(windows)]
 const DLSS_MV_JITTERED: i32 = 1 << 2;
+#[cfg(windows)]
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
+#[cfg(windows)]
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
 const PRESET_M: u32 = 13;
 
-/// `NVSDK_NGX_SUCCEED`.
+#[cfg(windows)]
 pub(crate) fn succeeded(result: u32) -> bool {
     result & 0xFFF0_0000 != 0xBAD0_0000
 }
 
-// The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
+#[cfg(windows)]
 type InitProjectId = unsafe extern "C" fn(
     project: *const u8,
     engine: i32,
@@ -332,16 +341,22 @@ type InitProjectId = unsafe extern "C" fn(
     version: u32,
     info: *const CommonInfo,
 ) -> u32;
+#[cfg(windows)]
 pub(crate) type GetParams = unsafe extern "C" fn(out: *mut *mut Params) -> u32;
+#[cfg(windows)]
 pub(crate) type DestroyParams = unsafe extern "C" fn(params: *mut Params) -> u32;
+#[cfg(windows)]
 pub(crate) type CreateFeature =
     unsafe extern "C" fn(list: *mut c_void, feature: i32, params: *mut Params, handle: *mut *mut c_void) -> u32;
+#[cfg(windows)]
 pub(crate) type EvaluateFeature =
     unsafe extern "C" fn(list: *mut c_void, handle: *const c_void, params: *const Params, progress: *const c_void) -> u32;
+#[cfg(windows)]
 pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
+#[cfg(windows)]
 type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
 
-/// `NVSDK_NGX_FeatureCommonInfo`.
+#[cfg(windows)]
 #[repr(C)]
 struct CommonInfo {
     paths: *const *const u16,
@@ -352,17 +367,13 @@ struct CommonInfo {
     other_sinks_off: bool,
 }
 
-/// `NVSDK_NGX_Parameter`: a C++ object, its virtual function table first.
+#[cfg(windows)]
 #[repr(C)]
 pub(crate) struct Params {
     vtable: *const usize,
 }
 
-/// Where each `Set` and `Get` overload of `NVSDK_NGX_Parameter` is in its
-/// table. Declared: `Set` for u64, f32, f64, u32, i32, D3D11, D3D12,
-/// pointer, the same eight `Get`, then `Reset`. MSVC places the overloads
-/// of one name in reverse order of declaration; which layout the core has
-/// is found at start ([`probe`]).
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
     set_u32: usize,
@@ -376,6 +387,7 @@ pub(crate) struct Layout {
     name: &'static str,
 }
 
+#[cfg(windows)]
 const LAYOUTS: [Layout; 2] = [
     Layout {
         set_u32: 4,
@@ -401,70 +413,53 @@ const LAYOUTS: [Layout; 2] = [
     },
 ];
 
-/// A parameter map of NGX's and the layout of its table.
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(crate) struct Map {
     pub(crate) params: *mut Params,
     pub(crate) layout: Layout,
 }
 
+#[cfg(windows)]
 impl Map {
     fn slot(&self, index: usize) -> usize {
-        // SAFETY: a live map from the core; its table has 17 entries and
-        // every index here is below that.
         unsafe { (*self.params).vtable.add(index).read() }
     }
 
     pub(crate) fn set_u32(&self, name: &std::ffi::CStr, value: u32) {
-        // SAFETY: the table's entry for this overload ([`Layout`]).
         let f: unsafe extern "C" fn(*mut Params, *const u8, u32) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_u32)) };
-        // SAFETY: a live map and a terminated name.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
     pub(crate) fn set_i32(&self, name: &std::ffi::CStr, value: i32) {
-        // SAFETY: as `set_u32`.
         let f: unsafe extern "C" fn(*mut Params, *const u8, i32) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_i32)) };
-        // SAFETY: as `set_u32`.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
     pub(crate) fn set_f32(&self, name: &std::ffi::CStr, value: f32) {
-        // SAFETY: as `set_u32`.
         let f: unsafe extern "C" fn(*mut Params, *const u8, f32) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_f32)) };
-        // SAFETY: as `set_u32`.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
     pub(crate) fn set_resource(&self, name: &std::ffi::CStr, value: *mut c_void) {
-        // SAFETY: as `set_u32`.
         let f: unsafe extern "C" fn(*mut Params, *const u8, *mut c_void) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_d3d12)) };
-        // SAFETY: as `set_u32`; NGX holds no reference to the resource.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
-    /// A pointer the feature reads at its evaluation (a matrix): it must stay
-    /// valid until then.
     pub(crate) fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
-        // SAFETY: as `set_u32`.
         let f: unsafe extern "C" fn(*mut Params, *const u8, *const c_void) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_pointer)) };
-        // SAFETY: as `set_u32`.
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
-    /// A `Get` overload into eight bytes (wider than any of the kinds read).
     fn get(&self, index: usize, name: &std::ffi::CStr) -> Option<u64> {
         let mut out = 0u64;
-        // SAFETY: the table's entry; every overload takes a pointer to at
-        // most eight bytes.
         let f: unsafe extern "C" fn(*const Params, *const u8, *mut u64) -> u32 =
             unsafe { std::mem::transmute(self.slot(index)) };
-        // SAFETY: a live map, a terminated name and eight writable bytes.
         let result = unsafe { f(self.params, name.as_ptr().cast(), &mut out) };
         succeeded(result).then_some(out)
     }
@@ -478,7 +473,7 @@ impl Map {
     }
 }
 
-/// The core's functions and what init gave.
+#[cfg(windows)]
 pub(crate) struct Ngx {
     pub(crate) capability: GetParams,
     pub(crate) allocate: GetParams,
@@ -491,35 +486,39 @@ pub(crate) struct Ngx {
     negate_jitter: bool,
 }
 
-// SAFETY: function pointers into the core, and plain values.
+#[cfg(windows)]
 unsafe impl Send for Ngx {}
-// SAFETY: as above; calls into NGX go under [`LOCK`].
+#[cfg(windows)]
 unsafe impl Sync for Ngx {}
 
+#[cfg(windows)]
 static NGX: OnceLock<Ngx> = OnceLock::new();
 
-/// NGX, once [`prepare`] made it ready.
+#[cfg(target_os = "linux")]
+static BACKEND_READY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+static BACKEND_NEGATE_JITTER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
 }
 
-/// NGX's calls are not thread-safe: every one goes under this.
+#[cfg(windows)]
 static LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(windows)]
 pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A UTF-16 string, terminated.
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// The folders the registry names for NGX's core, in the order NVIDIA's
-/// own loader reads them (`nvsdk_ngx_loader.h`): the driver's keys (a
-/// driver installed into the driver store), then the older location, which
-/// is the one Wine and Proton set. The loader's first source, a query of
-/// the adapter for the same path, is not made.
+#[cfg(windows)]
 fn core_folders() -> Vec<String> {
     [
         (r"SYSTEM\CurrentControlSet\Services\nvlddmkm\Parameters\NGXCore", "NGXPath"),
@@ -531,14 +530,13 @@ fn core_folders() -> Vec<String> {
     .collect()
 }
 
-/// A text value under `HKEY_LOCAL_MACHINE`.
+#[cfg(windows)]
 fn registry_text(key: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     let key = wide(key);
     let value = wide(value);
     let mut buffer = vec![0u16; 1024];
     let mut bytes = (buffer.len() * 2) as u32;
-    // SAFETY: terminated strings and a buffer of `bytes` bytes.
     let status = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -557,14 +555,13 @@ fn registry_text(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-/// Loads NGX's core: from the registry's folders, else by name.
+#[cfg(windows)]
 fn load_core() -> Result<(usize, String), String> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
     let mut tried = Vec::new();
     let named = core_folders().into_iter().map(|folder| format!(r"{}\_nvngx.dll", folder.trim_end_matches('\\')));
     for path in named.chain(["_nvngx.dll".to_owned(), "nvngx.dll".to_owned()]) {
         let w = wide(&path);
-        // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(w.as_ptr()) };
         if !module.is_null() {
             return Ok((module as usize, path));
@@ -574,31 +571,28 @@ fn load_core() -> Result<(usize, String), String> {
     Err(format!("no NGX core ({})", tried.join(", ")))
 }
 
+#[cfg(windows)]
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-    // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
         Some(f) => Ok(f as usize),
         None => Err(format!("the NGX core has no {}", name.to_string_lossy())),
     }
 }
 
-/// NGX's own log lines (`LARP_DLSS_LOG=1`).
+#[cfg(windows)]
 unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     if message.is_null() {
         return;
     }
-    // SAFETY: NGX passes a terminated string, valid for the call.
     let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
     tracing::debug!("NGX: the library says: {}", text.to_string_lossy().trim_end());
 }
 
-/// Which layout the core's parameter maps have: an integer and a float set
-/// and read back on a map of its own. None if neither layout reads them.
+#[cfg(windows)]
 fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     for layout in LAYOUTS {
         let mut params = std::ptr::null_mut();
-        // SAFETY: the core's export; it writes the map's pointer.
         if !succeeded(unsafe { allocate(&mut params) }) || params.is_null() {
             return None;
         }
@@ -607,7 +601,6 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
         map.set_f32(c"larp.probe.f32", 2.5);
         let whole = map.get_u32(c"larp.probe.u32") == Some(0x1234_5678)
             && map.get(layout.get_f32, c"larp.probe.f32").map(|v| v as u32) == Some(2.5f32.to_bits());
-        // SAFETY: a map from `allocate`.
         unsafe { destroy(params) };
         if whole {
             return Some(layout);
@@ -644,6 +637,7 @@ fn preset_name(preset: u32) -> String {
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
 /// Err: why DLSS is not used.
+#[cfg(windows)]
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
@@ -755,6 +749,24 @@ pub fn prepare() -> Result<String, String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
+pub fn prepare() -> Result<String, String> {
+    let _zone = larp_tracy::zone!("upscaler: prepare");
+    let backend = crate::backend::backend().ok_or("no HostBackend")?;
+    let caps = backend.upscaler_prepare();
+    if !caps.dlss {
+        return Err(caps.reason.unwrap_or_else(|| "DLSS upscaler not available on HostBackend".to_owned()));
+    }
+    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    BACKEND_NEGATE_JITTER.store(negate_jitter, Relaxed);
+    BACKEND_READY.store(true, Relaxed);
+    Ok(format!(
+        "HostBackend DLSS upscaler, preset {}{}",
+        preset_name(preset()),
+        if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
+    ))
+}
+
 /// The title's mode pick went through the detour: `picked` is what the
 /// title's function gave, `answered` what the title is told.
 pub fn mode_picked(picked: u32, answered: u32) {
@@ -765,32 +777,44 @@ pub fn mode_picked(picked: u32, answered: u32) {
     FORCED.fetch_add(u64::from(picked != answered), Relaxed);
 }
 
-/// A DLSS feature and the parameter map it is evaluated with. Released
-/// when the last share goes: the context's, and each host list's that
-/// evaluated it ([`crate::host::HostList::hold`]), let go once it has run.
+#[cfg(windows)]
 struct Feature {
     handle: usize,
     params: usize,
-    /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
-    /// Made to find the exposure itself (the context's flag, or a dispatch
-    /// without an exposure texture).
     auto_exposure: bool,
 }
 
+#[cfg(windows)]
 impl Drop for Feature {
     fn drop(&mut self) {
         let Some(ngx) = NGX.get() else { return };
         let _held = lock();
-        // SAFETY: a handle and a map from the core, used by nothing that is
-        // still to run (every list that evaluated it held a share).
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
                 tracing::warn!(result = format_args!("{result:#x}"), "DLSS: a feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
+        }
+        RELEASED.fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Feature {
+    handle: larp_gpu_abi::UpscalerHandle,
+    render: [u32; 2],
+    output: [u32; 2],
+    auto_exposure: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Feature {
+    fn drop(&mut self) {
+        if let Some(backend) = crate::backend::backend() {
+            backend.upscaler_destroy(self.handle);
         }
         RELEASED.fetch_add(1, Relaxed);
     }
@@ -908,7 +932,7 @@ fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
 /// own taken (the title took the FidelityFX path itself), for the default.
 /// A context is written whatever the runtime answered: the title does not
 /// test the result (`gctx_ffx_fsr_create_context_q`).
-pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8, _alloc: *const c_void) -> u32 {
+pub extern "win64" fn create_context(context: *mut *mut c_void, desc: *const u8, _alloc: *const c_void) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: create context");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
@@ -952,7 +976,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
 }
 
 /// `ffxDestroyContext(context, allocator)`.
-pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const c_void) -> u32 {
+pub extern "win64" fn destroy_context(context: *mut *mut c_void, _alloc: *const c_void) -> u32 {
     if context.is_null() {
         return FFX_PARAMETER;
     }
@@ -983,7 +1007,7 @@ fn halton(index: i32, base: i32) -> f32 {
 
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
-pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
+pub extern "win64" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     if desc.is_null() {
         return FFX_PARAMETER;
     }
@@ -1077,21 +1101,18 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
-/// The perf-quality value for a render-to-output ratio. A size on the
-/// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio.
+#[cfg(windows)]
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
-        r if r >= 0.98 => 5,  // DLAA
-        r if r >= 0.65 => 2,  // MaxQuality (0.667)
-        r if r >= 0.57 => 1,  // Balanced (0.58)
-        r if r >= 0.49 => 0,  // MaxPerf (0.5)
-        _ => 3,               // UltraPerformance (0.333)
+        r if r >= 0.98 => 5,
+        r if r >= 0.65 => 2,
+        r if r >= 0.57 => 1,
+        r if r >= 0.49 => 0,
+        _ => 3,
     }
 }
 
-/// Makes a feature on `list` for a render size up to `render` and an output
-/// of `output`.
+#[cfg(windows)]
 fn make_feature(
     ngx: &Ngx,
     ctx: &Context,
@@ -1176,14 +1197,12 @@ fn make_feature(
     Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
 }
 
-/// A title resource's host copy, made readable as a draw's shader view is
-/// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
-/// shaders read them in.
+#[cfg(windows)]
 fn input(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
     input_resource(list, resource).map(ID3D12Resource::as_raw)
 }
 
-/// As [`input`], the host copy itself (for [`crate::fsr`]).
+#[cfg(windows)]
 pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
@@ -1203,13 +1222,12 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     crate::resource::host_resource(resource)
 }
 
-/// The output's host copy: the title hands its upscaler an output in the
-/// unordered access layout.
+#[cfg(windows)]
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
     output_resource(list, resource).map(ID3D12Resource::as_raw)
 }
 
-/// As [`output`], the host copy itself (for [`crate::fsr`]).
+#[cfg(windows)]
 pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
     const UNORDERED_ACCESS: u32 = 0x8;
     if resource.is_null() {
@@ -1219,10 +1237,28 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
-/// `ffxDispatch(context, description)`: on an FSR context the runtime's
-/// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
-/// title's list stands.
-pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
+#[cfg(target_os = "linux")]
+fn input_image(list: &crate::host::HostList, resource: This) -> Option<larp_gpu_abi::ImageId> {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    if resource.is_null() {
+        return None;
+    }
+    let _ = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
+    crate::resource::host_resource(resource)
+}
+
+#[cfg(target_os = "linux")]
+fn output_image(list: &crate::host::HostList, resource: This) -> Option<larp_gpu_abi::ImageId> {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    if resource.is_null() {
+        return None;
+    }
+    crate::list::uses(list, resource, UNORDERED_ACCESS);
+    crate::resource::host_resource(resource)
+}
+
+pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: evaluate");
     if context.is_null() || desc.is_null() {
         return FFX_PARAMETER;
@@ -1244,7 +1280,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    #[cfg(windows)]
+    let negate_jitter = ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter);
+    #[cfg(target_os = "linux")]
+    let negate_jitter = ctx.fsr.is_none() && BACKEND_NEGATE_JITTER.load(Relaxed);
+    if negate_jitter {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -1299,10 +1339,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
+    #[cfg(windows)]
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    #[cfg(target_os = "linux")]
+    let Some(backend) = crate::backend::backend().filter(|_| BACKEND_READY.load(Relaxed)) else {
+        return FFX_ERROR;
+    };
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
+    #[cfg(windows)]
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -1327,13 +1373,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-        // The feature for these sizes, made on this list if it is not yet.
-        // NGX's creation records into the list (`make_feature`), failed or
-        // not: the list's state is NGX's from then on.
         let mut made_here = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
@@ -1359,12 +1401,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (feature, old)
             }
         };
-        // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
             if made_here {
-                // A failed creation may have set heaps, a root signature or
-                // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
             }
             return;
@@ -1388,20 +1427,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
-            // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
         };
-        // NGX left the list in a state of its own.
         state.after_foreign(list);
-        // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
-            // The frame's depth, motion vectors and camera, for the frame
-            // generated at its present.
             crate::dlssfg::dispatched(
                 list,
                 title_list,
@@ -1422,6 +1456,119 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         } else {
             once_failed("evaluating", result);
+        }
+    });
+    #[cfg(target_os = "linux")]
+    crate::list::with_state(title_list, |list, state| {
+        ran = true;
+        let found = (
+            input_image(list, color),
+            input_image(list, depth),
+            input_image(list, vectors),
+            output_image(list, out),
+        );
+        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+            SKIPPED.fetch_add(1, Relaxed);
+            return;
+        };
+        let exposure = input_image(list, exposure);
+        if exposure.is_none() {
+            NO_EXPOSURE.fetch_add(1, Relaxed);
+        }
+        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let mut made_here = false;
+        let (feature, old) = {
+            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            let fits = slot.as_ref().is_some_and(|f| {
+                f.output == upscale
+                    && render[0] <= f.render[0]
+                    && render[1] <= f.render[1]
+                    && (f.auto_exposure || !auto_exposure)
+            });
+            let asked = (wanted_render, upscale, auto_exposure);
+            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            if fits {
+                (slot.clone(), None)
+            } else if *refused == Some(asked) {
+                (None, slot.take())
+            } else {
+                made_here = true;
+                let create_desc = larp_gpu_abi::UpscalerCreateDesc {
+                    render_width: wanted_render[0],
+                    render_height: wanted_render[1],
+                    output_width: upscale[0],
+                    output_height: upscale[1],
+                    hdr: ctx.flags & FFX_HDR != 0,
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    auto_exposure,
+                    mv_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    preset: preset(),
+                };
+                let made = match backend.upscaler_create(list.list, &create_desc) {
+                    Ok(handle) => {
+                        CREATED.fetch_add(1, Relaxed);
+                        Some(Feature { handle, render: wanted_render, output: upscale, auto_exposure })
+                    }
+                    Err(_) => {
+                        once_failed("creating the feature", FFX_ERROR);
+                        None
+                    }
+                };
+                *refused = made.is_none().then_some(asked);
+                let feature = made.map(Arc::new);
+                let old = std::mem::replace(&mut *slot, feature.clone());
+                (feature, old)
+            }
+        };
+        drop(old);
+        let Some(feature) = feature else {
+            if made_here {
+                state.after_foreign(list);
+            }
+            return;
+        };
+        let eval_desc = larp_gpu_abi::UpscalerEvalDesc {
+            color,
+            depth,
+            motion_vectors: vectors,
+            output: out,
+            exposure,
+            render_size: render,
+            jitter,
+            mv_scale: [if scale[0] == 0.0 { 1.0 } else { scale[0] }, if scale[1] == 0.0 { 1.0 } else { scale[1] }],
+            reset,
+            sharpness: 0.0,
+            pre_exposure: if pre_exposure == 0.0 { 1.0 } else { pre_exposure },
+        };
+        let eval_res = backend.upscaler_evaluate(list.list, feature.handle, &eval_desc);
+        state.after_foreign(list);
+        list.hold(Box::new(feature));
+        if eval_res.is_ok() {
+            EVALUATED.fetch_add(1, Relaxed);
+            RESETS.fetch_add(u64::from(reset), Relaxed);
+            code = FFX_OK;
+            crate::sharpen::record(list.list, out, ctx.flags & FFX_HDR != 0);
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: title_depth,
+                    vectors: title_vectors,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    jitter,
+                    reset,
+                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                    fov: read(desc, 0x1A4),
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
+        } else {
+            once_failed("evaluating", FFX_ERROR);
         }
     });
     if !ran {
@@ -1446,7 +1593,11 @@ unsafe impl Sync for Feature {}
 /// The report's line (diagnostics builds): what was counted since the last.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
-    if NGX.get().is_none() && !crate::fsr::ready() {
+    #[cfg(windows)]
+    let ready_dlss = NGX.get().is_some();
+    #[cfg(target_os = "linux")]
+    let ready_dlss = BACKEND_READY.load(Relaxed);
+    if !ready_dlss && !crate::fsr::ready() {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;

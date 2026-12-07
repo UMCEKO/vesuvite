@@ -164,7 +164,14 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    #[cfg(windows)]
+    {
+        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        l.heaps = 0;
+    }
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -229,7 +236,13 @@ pub fn texture_drop_status() -> String {
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
+    #[cfg(windows)]
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    #[cfg(target_os = "linux")]
+    let grown = {
+        let _ = at_look;
+        0u64
+    };
     f.used + grown + bytes <= f.target()
 }
 
@@ -324,6 +337,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
+    #[cfg(windows)]
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
@@ -331,6 +345,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    #[cfg(target_os = "linux")]
+    let heaps = String::new();
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \

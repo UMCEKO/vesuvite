@@ -102,7 +102,7 @@ impl At {
     /// `rdev_check_hresult_fatal_q(hr)`.
     fn check(&self, hr: i32) {
         // SAFETY: the title's function of one argument.
-        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(self.p.calls.check_hresult)) };
+        let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(self.p.calls.check_hresult)) };
         f(hr as u32 as u64);
     }
 }
@@ -114,7 +114,7 @@ impl At {
 /// bit 2, gpu_kind bits 3-4), +0x18 the memory, +0x20 the resource object,
 /// +0x38 the GPU address or record. `init` (`rage_buffer_init_data`): +0 a
 /// source, +8 its bytes, +0x10 memory to make the buffer at.
-extern "system" fn create(buf: usize, init: usize) -> u64 {
+extern "win64" fn create(buf: usize, init: usize) -> u64 {
     let wcheap = WCHEAP_CREATES.load(Ordering::Relaxed);
     // SAFETY: the buffer the title passed, alive for this call, and its
     // initial data if not null.
@@ -171,7 +171,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         let memory = if init == 0 || get::<u64>(init + 0x10) == 0 {
             let mem_flags = get::<u8>(buf + 0x10);
             // SAFETY: the title's allocator, four integer arguments.
-            let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
+            let alloc: extern "win64" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
             let memory = alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16);
             if memory == 0 {
                 return false;
@@ -193,13 +193,13 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             (piece.unwrap_or(memory), memory)
         };
         // SAFETY: the title's test, one argument.
-        let wants: extern "system" fn(usize) -> u64 = std::mem::transmute(a.f(c.wants_d3d_resource));
+        let wants: extern "win64" fn(usize) -> u64 = std::mem::transmute(a.f(c.wants_d3d_resource));
         if wants(buf) & 0xff != 0 {
             let device = a.global(a.p.globals.device) as usize;
             // SAFETY: the title's device object; its method +0x428 makes a
             // resource at an address (device, address, description,
             // layout, clear value, interface, out).
-            let make: extern "system" fn(usize, u64, *const u8, u32, usize, usize, usize) -> i32 =
+            let make: extern "win64" fn(usize, u64, *const u8, u32, usize, usize, usize) -> i32 =
                 std::mem::transmute(get::<usize>(get::<usize>(device) + 0x428));
             let hr = make(device, gpu, desc.as_ptr(), u32::MAX, 0, a.f(a.p.globals.resource_iid), buf + 0x20);
             a.check(hr);
@@ -207,7 +207,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
                 let mem_flags = get::<u16>(buf + 0x10);
                 if mem_flags & 4 != 0 {
                     // SAFETY: the title's free, two arguments.
-                    let free: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(a.f(c.free_gpu_memory));
+                    let free: extern "win64" fn(u64, u64) -> u64 = std::mem::transmute(a.f(c.free_gpu_memory));
                     free(u64::from(mem_flags & 3), memory);
                 }
                 if let Some(piece) = piece {
@@ -223,7 +223,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
         if bind & 4 != 0 {
             let mut slot = [0u64; 7];
             // SAFETY: the title's pool, one argument (room for its result).
-            let alloc: extern "system" fn(*mut u64) -> u64 = std::mem::transmute(a.f(c.view_pool_alloc));
+            let alloc: extern "win64" fn(*mut u64) -> u64 = std::mem::transmute(a.f(c.view_pool_alloc));
             alloc(slot.as_mut_ptr());
             let record = slot[0];
             put::<u64>(buf + 0x38, record);
@@ -232,7 +232,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
                 let view: [u64; 2] = [gpu, u64::from(rounded)];
                 // SAFETY: the title's main device; its method +0x88 writes a
                 // constant view of {address, size} into the record.
-                let write: extern "system" fn(usize, *const u64, u64) -> u64 =
+                let write: extern "win64" fn(usize, *const u64, u64) -> u64 =
                     std::mem::transmute(get::<usize>(get::<usize>(main) + 0x88));
                 write(main, view.as_ptr(), record);
             } else {
@@ -247,7 +247,7 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
 /// In place of `gctx_set_root_srv(context, address, size) -> size`: the
 /// context's transient page reference let go, then the address stored as
 /// given and its size (a dword), the view marked dirty.
-extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -> u64 {
+extern "win64" fn graphics_root_view(context: usize, address: u64, size: u64) -> u64 {
     let a = at();
     let p = &a.p;
     // SAFETY: the title's recording context, alive for this call.
@@ -256,7 +256,7 @@ extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -
         put::<u64>(context + p.graphics_page_at, 0);
         if page != 0 {
             // SAFETY: the title's function, two arguments.
-            let release: extern "system" fn(usize, u64) -> u64 =
+            let release: extern "win64" fn(usize, u64) -> u64 =
                 std::mem::transmute(a.f(p.calls.transient_page_release));
             release(context, page);
         }
@@ -270,7 +270,7 @@ extern "system" fn graphics_root_view(context: usize, address: u64, size: u64) -
 }
 
 /// In place of `cctx_set_root_srv(context, address, size) -> size`.
-extern "system" fn compute_root_view(context: usize, address: u64, size: u64) -> u64 {
+extern "win64" fn compute_root_view(context: usize, address: u64, size: u64) -> u64 {
     let p = &at().p;
     // SAFETY: the title's recording context, alive for this call.
     unsafe {
@@ -289,7 +289,7 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
 /// index buffer; +0x40 the packed index object, if any, whose +0 is a
 /// buffer and +0xA its dword index count in the low 23 bits, in
 /// triangles).
-extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_format: u64) -> u64 {
+extern "win64" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_format: u64) -> u64 {
     // SAFETY: the title's objects, alive for this call.
     unsafe {
         let packed = get::<usize>(geometry + 0x40);
@@ -331,7 +331,7 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
 /// an element, bind 0x88) over the source's buffer (`source+0x10`), at its
 /// piece's address, or over a copy of `source+0x18`; its two views in the
 /// slot (+0x18, +0x20), the slot keyed (+0) and counted (+8) on success.
-extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
+extern "win64" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
     let a = at();
     let c = &a.p.calls;
     // SAFETY: the title's slot and source, alive for this call; the
@@ -352,13 +352,13 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
             init[0..8].copy_from_slice(&from.to_le_bytes());
             init[8..0x10].copy_from_slice(&u64::from(size).to_le_bytes());
         }
-        let bits: extern "system" fn(u64) -> u64 = std::mem::transmute(a.f(c.bits_per_element));
+        let bits: extern "win64" fn(u64) -> u64 = std::mem::transmute(a.f(c.bits_per_element));
         let stride = (bits(0x39) as u32) >> 3;
-        let new_rw: extern "system" fn(u64, u64, u64, *const u8, u64, u64, u64, u64, u64) -> usize =
+        let new_rw: extern "win64" fn(u64, u64, u64, *const u8, u64, u64, u64, u64, u64) -> usize =
             std::mem::transmute(a.f(c.new_rw));
         let made = new_rw(u64::from(size >> 1), u64::from(stride), 0, init.as_ptr(), 0x88, 0, 0xFF, 0x39, 0);
         put::<usize>(slot + 0x10, made);
-        let views_release: extern "system" fn(usize) -> u64 = std::mem::transmute(a.f(c.alias_views_release));
+        let views_release: extern "win64" fn(usize) -> u64 = std::mem::transmute(a.f(c.alias_views_release));
         let counted = &*((slot + 8) as *const std::sync::atomic::AtomicU32);
         if made == 0 {
             put::<u64>(slot, 0);
@@ -367,11 +367,11 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
             put::<usize>(slot + 0x10, 0);
             return 0;
         }
-        let make_views: extern "system" fn(usize, usize) -> u64 = std::mem::transmute(a.f(c.alias_make_views));
+        let make_views: extern "win64" fn(usize, usize) -> u64 = std::mem::transmute(a.f(c.alias_make_views));
         make_views(slot + 0x18, made);
         if get::<u64>(slot + 0x18) == 0 || get::<u64>(slot + 0x20) == 0 {
             views_release(slot + 0x18);
-            let release: extern "system" fn(usize) -> u64 = std::mem::transmute(a.f(c.buffer_release));
+            let release: extern "win64" fn(usize) -> u64 = std::mem::transmute(a.f(c.buffer_release));
             release(get::<usize>(slot + 0x10));
             put::<u64>(slot, 0);
             counted.swap(0, Ordering::SeqCst);
@@ -388,7 +388,7 @@ extern "system" fn uav_alias(slot: usize, key: u64, source: usize) -> u64 {
 /// a format-44 buffer with memory, a buffer with no resource object, a
 /// buffer with one), the third pointed at +0x18; a lock that succeeded is
 /// told to the write-combined heap.
-extern "system" fn lock(lock: usize) -> u64 {
+extern "win64" fn lock(lock: usize) -> u64 {
     // SAFETY: the lock the title passed and its resource, alive for this
     // call.
     let ok = unsafe { lock_resource(lock) };
@@ -425,7 +425,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
             let plane = sub / arrays.wrapping_mul(mips);
             let swizzle = (mem_flags & 0xFF00) | ((mem_flags & 0xFF) >> 3 & 3);
             let mut layout = [0u64; 0x6D0 / 8];
-            let plane_layout: extern "system" fn(*mut u64, usize, u64, u64, u64) -> u64 =
+            let plane_layout: extern "win64" fn(*mut u64, usize, u64, u64, u64) -> u64 =
                 std::mem::transmute(a.f(a.p.calls.plane_layout));
             plane_layout(layout.as_mut_ptr(), r + 0x38, u64::from(get::<u16>(r + 0xE)), u64::from(swizzle), u64::from(plane));
             let bytes_of = |at: usize| get::<u64>(layout.as_ptr() as usize + at);
@@ -435,7 +435,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
             let pitch = get::<u32>(layout.as_ptr() as usize + level + 0x1C);
             let slice_pitch = bytes_of(level + 0x10) as u32;
             let range: [u64; 2] = [u64::from(offset as u32), u64::from((size as u32).wrapping_add(offset as u32))];
-            let map: extern "system" fn(usize, u32, *const u64, usize) -> i32 =
+            let map: extern "win64" fn(usize, u32, *const u64, usize) -> i32 =
                 std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x40));
             let hr = map(resource, 0, range.as_ptr(), lock);
             a.check(hr);
@@ -469,7 +469,7 @@ unsafe fn lock_resource(lock: usize) -> bool {
         }
         // A resource object: the whole buffer mapped.
         let range: [u64; 2] = [0, u64::from(bytes)];
-        let map: extern "system" fn(usize, u32, *const u64, usize) -> i32 =
+        let map: extern "win64" fn(usize, u32, *const u64, usize) -> i32 =
             std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x40));
         let hr = map(resource, get::<u32>(lock + 0x38), range.as_ptr(), lock);
         a.check(hr);

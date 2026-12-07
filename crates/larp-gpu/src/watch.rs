@@ -23,7 +23,17 @@ use std::sync::Mutex;
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
 pub(crate) const PAGE: usize = 64 << 10;
+#[cfg(windows)]
+const PROT_RO: u32 = windows_sys::Win32::System::Memory::PAGE_READONLY;
+#[cfg(windows)]
+const PROT_RW: u32 = windows_sys::Win32::System::Memory::PAGE_READWRITE;
+#[cfg(target_os = "linux")]
+const PROT_RO: u32 = libc::PROT_READ as u32;
+#[cfg(target_os = "linux")]
+const PROT_RW: u32 = (libc::PROT_READ | libc::PROT_WRITE) as u32;
+
 /// The kernel's page, the unit of its answers.
+#[cfg(windows)]
 const KERNEL_PAGE: usize = 4096;
 
 struct Journal {
@@ -248,6 +258,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
+#[cfg(windows)]
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let _zone = larp_tracy::zone!("write watch: GetWriteWatch over the asked run");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
@@ -291,6 +302,11 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     true
 }
 
+#[cfg(target_os = "linux")]
+fn ask_kernel(_j: &mut Journal, _first: usize, _last: usize) -> bool {
+    false
+}
+
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
 /// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
 /// pages written since tracking began and the asking that last found each
@@ -312,8 +328,6 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// view memory, which is guarded.
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = journal();
     let j = &mut *j;
@@ -327,35 +341,42 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
                 .collect(),
         ));
     }
-    let mut count = (last - first) * PAGE / KERNEL_PAGE;
-    j.found.resize(count.max(j.found.len()), 0);
-    let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // A known view: the asking would fail.
-    let view = known_view(&guards(), first);
-    if view {
-        crate::vmcalls::spared();
-    }
-    // SAFETY: the answer buffer holds `count` entries.
-    let failed = view || crate::vmcalls::timed(
-        || unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                j.found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        },
-        |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
-    ) != 0;
-    #[cfg(feature = "diagnostics")]
-    if !view {
-        calls::note(1, first, last, failed);
-        calls::covered(first, last, start, end);
-    }
+    #[cfg(windows)]
+    let (mut count, failed) = {
+        use windows_sys::Win32::System::Memory::GetWriteWatch;
+        const WRITE_WATCH_FLAG_RESET: u32 = 1;
+        let mut count = (last - first) * PAGE / KERNEL_PAGE;
+        j.found.resize(count.max(j.found.len()), 0);
+        let mut granularity = 0;
+        let view = known_view(&guards(), first);
+        if view {
+            crate::vmcalls::spared();
+        }
+        let failed = view
+            || crate::vmcalls::timed(
+                || unsafe {
+                    GetWriteWatch(
+                        WRITE_WATCH_FLAG_RESET,
+                        (first * PAGE) as *const _,
+                        (last - first) * PAGE,
+                        j.found.as_mut_ptr().cast(),
+                        &mut count,
+                        &mut granularity,
+                    )
+                },
+                |r| if *r == 0 { crate::vmcalls::Vm::Watch } else { crate::vmcalls::Vm::WatchFailed },
+            ) != 0;
+        #[cfg(feature = "diagnostics")]
+        if !view {
+            calls::note(1, first, last, failed);
+            calls::covered(first, last, start, end);
+        }
+        (count, failed)
+    };
+    #[cfg(target_os = "linux")]
+    let (mut count, failed) = (0usize, true);
     let guarded = if failed {
         count = 0;
         #[cfg(feature = "diagnostics")]
@@ -631,6 +652,7 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
 /// its copy was marked not watched for good and copied whole at every
 /// refresh, around its unmapped pages (one run: 300 such ranges, 570 MB
 /// copied a frame for them, 255 copies a frame reading around holes).
+#[cfg(windows)]
 fn is_view(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -663,31 +685,25 @@ fn is_view(start: usize, end: usize) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_view(_start: usize, _end: usize) -> bool {
+    true
+}
+
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
 fn protect(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let set = |from: usize, to: usize| {
-        let mut old = 0;
-        // SAFETY: title view memory; only its protection changes.
-        crate::vmcalls::timed(
-            || unsafe {
-                VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old)
-            },
-            |_| crate::vmcalls::Vm::Protect,
-        ) != 0
-    };
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
     };
-    if set(from, to) {
+    if set_blocks(from, to, PROT_RO) {
         note(g, from, to);
     } else {
         for block in from..to {
-            if set(block, block + 1) {
+            if set_block(block, PROT_RO) {
                 note(g, block, block + 1);
             } else if block < uncommitted_end(block) {
                 g.absent.insert(block);
@@ -768,20 +784,13 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
 
 /// Sets one block's protection; true if it was set.
 fn set_block(block: usize, protection: u32) -> bool {
-    use windows_sys::Win32::System::Memory::VirtualProtect;
-    let mut old = 0;
-    // SAFETY: title view memory; only its protection changes.
-    crate::vmcalls::timed(
-        || unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, protection, &mut old) },
-        |_| crate::vmcalls::Vm::Protect,
-    ) != 0
+    set_blocks(block, block + 1, protection)
 }
 
 /// Makes the other addresses of the guarded blocks among `[from, to)`
 /// read-only too (see [`Guards::alias`]), so that a write through any of
 /// them faults and marks the block written.
 fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::PAGE_READONLY;
     for block in from..to {
         if !g.protected.contains(&block) {
             continue;
@@ -798,7 +807,7 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
             let a = alias / BLOCK;
             // Read-only already: guarded itself, or an alias of another.
             let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
-            if !read_only && !set_block(a, PAGE_READONLY) {
+            if !read_only && !set_block(a, PROT_RO) {
                 continue;
             }
             g.alias.entry(a).or_default().insert(block);
@@ -811,7 +820,6 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
 /// back to aliases that guard nothing else (and are not guarded blocks).
 /// The number of aliases whose protection changed.
 fn release_aliases(g: &mut Guards, block: usize) -> usize {
-    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     let mut opened = 0;
     for a in g.alias_of.remove(&block).unwrap_or_default() {
         let Some(shown) = g.alias.get_mut(&a) else { continue };
@@ -819,7 +827,7 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
         if shown.is_empty() {
             g.alias.remove(&a);
             if !g.protected.contains(&a) {
-                opened += usize::from(set_block(a, PAGE_READWRITE));
+                opened += usize::from(set_block(a, PROT_RW));
             }
         }
     }
@@ -827,6 +835,7 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
 }
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
+#[cfg(windows)]
 fn uncommitted_end(block: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
@@ -842,6 +851,15 @@ fn uncommitted_end(block: usize) -> usize {
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
         block
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn uncommitted_end(block: usize) -> usize {
+    match linux_region_info(block * BLOCK) {
+        Some((end, false, false)) => end / BLOCK,
+        None => block + 1,
+        Some(_) => block,
     }
 }
 
@@ -919,7 +937,6 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
 /// guards), one protection change per run of adjoining blocks.
 fn open_blocks(mut to_open: Vec<usize>) {
     let _zone = larp_tracy::zone!("guards: open blocks");
-    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
     if !to_open.is_empty() {
         to_open.sort_unstable();
         to_open.dedup();
@@ -929,11 +946,9 @@ fn open_blocks(mut to_open: Vec<usize>) {
             while k < to_open.len() && to_open[k] == to_open[k - 1] + 1 {
                 k += 1;
             }
-            // One call for the run; block by block if it spans views and
-            // fails (as `protect` does when it guards).
-            if !set_blocks(to_open[i], to_open[k - 1] + 1, PAGE_READWRITE) {
+            if !set_blocks(to_open[i], to_open[k - 1] + 1, PROT_RW) {
                 for &block in &to_open[i..k] {
-                    set_block(block, PAGE_READWRITE);
+                    set_block(block, PROT_RW);
                 }
             }
             i = k;
@@ -942,6 +957,7 @@ fn open_blocks(mut to_open: Vec<usize>) {
 }
 
 /// Sets blocks `[from, to)`'s protection in one call; true if it was set.
+#[cfg(windows)]
 fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut old = 0;
@@ -950,6 +966,14 @@ fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
         || unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, protection, &mut old) },
         |_| crate::vmcalls::Vm::Protect,
     ) != 0
+}
+
+#[cfg(target_os = "linux")]
+fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
+    crate::vmcalls::timed(
+        || unsafe { crate::os::protect((from * BLOCK) as *mut std::ffi::c_void, (to - from) * BLOCK, protection as libc::c_int) },
+        |_| crate::vmcalls::Vm::Protect,
+    )
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -1230,6 +1254,7 @@ thread_local! {
 /// an address inside what changes ever held that can be read, or written,
 /// now is run again too. Anything else is not ours and goes on to the
 /// next handler.
+#[cfg(windows)]
 fn install_gap() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -1276,6 +1301,52 @@ fn install_gap() {
     // SAFETY: the handler only reads the spans and waits on them.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_gap));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn install_gap() {
+    use larp_loader::linux::seh::ExceptionPointers;
+    use larp_loader::linux::signal::{EXCEPTION_ACCESS_VIOLATION, add_vectored_exception_handler};
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+    unsafe extern "win64" fn on_gap(info: *mut ExceptionPointers) -> i32 {
+        let r = unsafe { &*(*info).exception_record };
+        if r.exception_code != EXCEPTION_ACCESS_VIOLATION || r.number_parameters < 2 {
+            return CONTINUE_SEARCH;
+        }
+        if CHANGING.get() != 0 {
+            return CONTINUE_SEARCH;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let (what, at) = (r.exception_information[0], r.exception_information[1]);
+        const READ: usize = 0;
+        const WRITE: usize = 1;
+        if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
+            return CONTINUE_SEARCH;
+        }
+        let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
+        let mut s = spans();
+        if held(&s) {
+            while held(&s) {
+                s = spans_wait(s, crate::stall::Doing::Handler, at);
+            }
+            drop(s);
+            VIEW_CALLS[6].fetch_add(1, Relaxed);
+            return CONTINUE_EXECUTION;
+        }
+        let again = accessible(at, what == WRITE);
+        drop(s);
+        if again {
+            VIEW_CALLS[7].fetch_add(1, Relaxed);
+            CONTINUE_EXECUTION
+        } else {
+            CONTINUE_SEARCH
+        }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        add_vectored_exception_handler(1, on_gap);
     });
 }
 
@@ -1430,6 +1501,7 @@ fn unguarded(at: usize, len: usize) {
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
+#[cfg(windows)]
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -1448,29 +1520,16 @@ fn install() {
         }
         let at = r.ExceptionInformation[1];
         let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
-        // Held across both checks: another thread may have opened the block
-        // since this one faulted, and a copy may have guarded it again since
-        // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
-        // A block read-only only to name its writer ([`observe`]): it has
-        // its protection back; a guard on it is still opened below. Under
-        // the guards' lock, which `observe` holds while it makes blocks
-        // read-only: asked before it, a thread that waited here for the lock
-        // found the block made read-only again behind its answer, by a
-        // refresh that followed another thread's write to the same block,
-        // and passed the fault on as the title's own.
         #[cfg(feature = "diagnostics")]
         let observed = unobserve(at, at + 1);
         if open(&mut g, at, at + 1) {
-            // The writer log takes the locks of the title's events: not
-            // under the guards'.
             drop(g);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             #[cfg(feature = "diagnostics")]
             {
                 *FAULTED.lock().unwrap_or_else(|e| e.into_inner()).entry(at / BLOCK).or_insert(0) += 1;
-                // SAFETY: the system passes the faulting thread's context.
                 crate::writers::fault(unsafe { (*info).ContextRecord }, at);
             }
             return EXCEPTION_CONTINUE_EXECUTION;
@@ -1478,7 +1537,6 @@ fn install() {
         #[cfg(feature = "diagnostics")]
         if observed {
             drop(g);
-            // SAFETY: the system passes the faulting thread's context.
             crate::writers::fault(unsafe { (*info).ContextRecord }, at);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -1489,9 +1547,57 @@ fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn install() {
+    use larp_loader::linux::seh::ExceptionPointers;
+    use larp_loader::linux::signal::{EXCEPTION_ACCESS_VIOLATION, add_vectored_exception_handler};
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+    unsafe extern "win64" fn on_write(info: *mut ExceptionPointers) -> i32 {
+        let r = unsafe { &*(*info).exception_record };
+        const WRITE: usize = 1;
+        if r.exception_code != EXCEPTION_ACCESS_VIOLATION
+            || r.number_parameters < 2
+            || r.exception_information[0] != WRITE
+        {
+            return CONTINUE_SEARCH;
+        }
+        let at = r.exception_information[1];
+        let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
+        let mut g = guards();
+        #[cfg(feature = "diagnostics")]
+        let observed = unobserve(at, at + 1);
+        if open(&mut g, at, at + 1) {
+            drop(g);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+            #[cfg(feature = "diagnostics")]
+            {
+                *FAULTED.lock().unwrap_or_else(|e| e.into_inner()).entry(at / BLOCK).or_insert(0) += 1;
+                crate::writers::fault(unsafe { (*info).context_record }, at);
+            }
+            return CONTINUE_EXECUTION;
+        }
+        #[cfg(feature = "diagnostics")]
+        if observed {
+            drop(g);
+            crate::writers::fault(unsafe { (*info).context_record }, at);
+            return CONTINUE_EXECUTION;
+        }
+        if writable(at) {
+            CONTINUE_EXECUTION
+        } else {
+            CONTINUE_SEARCH
+        }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        add_vectored_exception_handler(1, on_write);
     });
 }
 
@@ -1505,12 +1611,7 @@ static OBSERVED: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
 /// A refresh asked about title memory `[start, end)`: with
 /// `crate::writers::observing`, its blocks that are not view memory (which
 /// has its guards) are made read-only until their next write.
-///
-/// A write the kernel makes for the title into such a block fails, as into
-/// a guarded one; the runtime's own are announced ([`writing`]), and one
-/// that races a refresh on another thread can still find the block
-/// read-only again.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", windows))]
 pub(crate) fn observe(start: usize, end: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     if !crate::writers::observing() || start >= end {
@@ -1530,16 +1631,17 @@ pub(crate) fn observe(start: usize, end: usize) {
         if old == PAGE_READWRITE {
             observed.insert(block, old);
         } else {
-            // Not plain read-write memory: as it was.
-            // SAFETY: as above.
             unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         }
     }
 }
 
+#[cfg(all(feature = "diagnostics", target_os = "linux"))]
+pub(crate) fn observe(_start: usize, _end: usize) {}
+
 /// Gives the blocks of `[start, end)` made read-only by [`observe`] their
 /// protection back; whether any was.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", windows))]
 fn unobserve(start: usize, end: usize) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     if !crate::writers::observing() {
@@ -1556,12 +1658,18 @@ fn unobserve(start: usize, end: usize) -> bool {
     !blocks.is_empty()
 }
 
+#[cfg(all(feature = "diagnostics", target_os = "linux"))]
+fn unobserve(_start: usize, _end: usize) -> bool {
+    false
+}
+
 /// Diagnostics: guard faults taken per block since the start.
 #[cfg(feature = "diagnostics")]
 static FAULTED: Mutex<std::collections::BTreeMap<usize, u64>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// Whether `at` is committed memory that can be read now, or written with
 /// `write` (read-only memory is another handler's: a guard's).
+#[cfg(windows)]
 fn accessible(at: usize, write: bool) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
@@ -1579,7 +1687,13 @@ fn accessible(at: usize, write: bool) -> bool {
     n != 0 && info.State == MEM_COMMIT && can
 }
 
+#[cfg(target_os = "linux")]
+fn accessible(at: usize, write: bool) -> bool {
+    linux_region_info(at).is_some_and(|(_, r, w)| if write { w } else { r })
+}
+
 /// Whether `at` is committed read-write memory now.
+#[cfg(windows)]
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
@@ -1589,6 +1703,32 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(target_os = "linux")]
+fn writable(at: usize) -> bool {
+    linux_region_info(at).is_some_and(|(_, _, w)| w)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_region_info(at: usize) -> Option<(usize, bool, bool)> {
+    let text = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let range = parts.next()?;
+        let perms = parts.next()?;
+        let (lo, hi) = range.split_once('-')?;
+        let start = usize::from_str_radix(lo, 16).ok()?;
+        let end = usize::from_str_radix(hi, 16).ok()?;
+        if start <= at && at < end {
+            let b = perms.as_bytes();
+            return Some((end, b.first() == Some(&b'r'), b.get(1) == Some(&b'w')));
+        }
+        if start > at {
+            break;
+        }
+    }
+    None
 }
 
 /// Diagnostics: every call of the kernel's write watch by the page range it

@@ -45,11 +45,25 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
-use larp_shader::emit::{
-    HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
-};
-use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+#[cfg(not(target_os = "linux"))]
+use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use larp_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, UserData};
+#[cfg(not(target_os = "linux"))]
+use larp_shader::{Container, DxilProgram, FourCC};
+use larp_shader::{HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+
+#[cfg(target_os = "linux")]
+const FOLDER_NAME: &str = "shader-replace-spv";
+#[cfg(not(target_os = "linux"))]
+const FOLDER_NAME: &str = "shader-replace";
+
+#[cfg(target_os = "linux")]
+const SHADER_EXT: &str = ".spv";
+#[cfg(not(target_os = "linux"))]
+const SHADER_EXT: &str = ".dxil";
+
+#[cfg(target_os = "linux")]
+const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -70,7 +84,7 @@ pub fn stage_name(stage: HwStage) -> Option<&'static str> {
     }
 }
 
-/// A resource bound by register, as `PSV0` lists it.
+#[cfg(not(target_os = "linux"))]
 #[derive(Debug, Clone, Copy)]
 struct Binding {
     /// PSV resource type: 1 sampler, 2 CBV, 3 to 5 SRV (typed, raw,
@@ -85,7 +99,7 @@ struct Binding {
     structure: bool,
 }
 
-/// DXIL's resource kind of a `RaytracingAccelerationStructure`.
+#[cfg(not(target_os = "linux"))]
 const KIND_STRUCTURE: u32 = 16;
 
 /// A structure view a replacement declares: the host top level bound at
@@ -109,6 +123,7 @@ struct View {
     positions: bool,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl std::fmt::Display for Binding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (class, what) = match self.kind {
@@ -140,6 +155,7 @@ struct File {
     /// Whether the file's digest was wrong (zero: compiled without
     /// validation) and was set.
     digest_set: bool,
+    #[cfg(not(target_os = "linux"))]
     bindings: Vec<Binding>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
@@ -209,7 +225,7 @@ fn folder() -> Result<PathBuf, String> {
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join(FOLDER_NAME)).collect();
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -250,8 +266,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             let key = (hash, stage);
             if !files.contains_key(&key) {
                 return Err(format!(
-                    "a declaration of structure views with no usable {}.{}.dxil beside it",
-                    key.0, key.1
+                    "a declaration of structure views with no usable {}.{}{} beside it",
+                    key.0, key.1, SHADER_EXT
                 ));
             }
             let views = views(&path);
@@ -281,7 +297,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
-                    return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
+                    return Err(format!("an interface with no usable {}.{}{} beside it", key.0, key.1, SHADER_EXT));
                 }
                 let interface = read_interface(&path)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
@@ -411,8 +427,7 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
-/// A file of the folder: its key (hash, stage) and contents, or why it is
-/// refused.
+#[cfg(not(target_os = "linux"))]
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
@@ -451,10 +466,50 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     Ok(((hash, stage), file))
 }
 
-/// The resources a container binds by register (`PSV0`: the runtime
-/// info's size and the info, the resource count, the record size, the
-/// records, each starting type, space, lower and upper register, from
-/// version 1 (24-byte records) then the resource kind and flags).
+#[cfg(target_os = "linux")]
+fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let Some((hash, stage, kind)) = key(name, ".spv") else {
+        return Err(
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.spv (or .views, a declaration)".to_owned()
+        );
+    };
+    let raw = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    if raw.len() < 20 || raw.len() % 4 != 0 {
+        return Err(format!("invalid SPIR-V byte length {}", raw.len()));
+    }
+    let words: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    if words[0] != SPIRV_MAGIC {
+        return Err(format!("invalid SPIR-V magic {:#010x}", words[0]));
+    }
+    let hw_stage = match kind {
+        ShaderKind::Vertex => HwStage::Vs,
+        ShaderKind::Pixel => HwStage::Ps,
+        ShaderKind::Compute => HwStage::Cs,
+        ShaderKind::Mesh => HwStage::Ms,
+        other => return Err(format!("unsupported replacement shader kind {other:?}")),
+    };
+    let remapped = larp_shader::emit_spirv::remap_dxc_spirv(&words, hw_stage)
+        .map_err(|e| format!("SPIR-V ABI remap failed: {e}"))?;
+    let mut bytes = Vec::with_capacity(remapped.len() * 4);
+    for w in remapped {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let file = File {
+        path: path.to_owned(),
+        bytes,
+        digest_set: false,
+        views: Vec::new(),
+        heap: false,
+        interface: None,
+    };
+    Ok(((hash, stage), file))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
     let word = |at: usize| {
@@ -492,6 +547,7 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// are raw views or, the layer's own, root descriptors), immediate samplers
 /// at `s<n> space0`. A structure binds only at a host structure's slot
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
+#[cfg(not(target_os = "linux"))]
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
     match b.kind {
@@ -547,11 +603,16 @@ fn views_text(views: &[View]) -> String {
         .join(" ")
 }
 
-/// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
+#[cfg(not(target_os = "linux"))]
 fn reads_positions(file: &File) -> bool {
     file.bindings.iter().any(|b| {
         b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn reads_positions(file: &File) -> bool {
+    file.views.iter().any(|v| v.positions)
 }
 
 /// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
@@ -615,21 +676,24 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    let undeclared = file.bindings.iter().find_map(|b| {
-        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
-    });
-    if let Some(b) = undeclared {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::warn!(
-            hash,
-            stage,
-            file = %file.path.display(),
-            "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
-             declares: {}); the translation is used",
-            interface(&with)
-        );
-        return None;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let undeclared = file.bindings.iter().find_map(|b| {
+            let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+            (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
+        });
+        if let Some(b) = undeclared {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
+                 declares: {}); the translation is used",
+                interface(&with)
+            );
+            return None;
+        }
     }
     *host = with;
     host.dxil = file.bytes.clone();
@@ -816,6 +880,40 @@ pub fn counts() -> [u64; 3] {
     [REPLACED.load(Relaxed), REFUSED.load(Relaxed), UNTRANSLATED.load(Relaxed)]
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn patch_replaced_spirv_heap_limits(
+    words: &[u32],
+    heap_view_slot: u32,
+    title_limit: u32,
+    heap_limit: u32,
+) -> Vec<u32> {
+    if heap_limit == 999_999 || words.len() < 5 {
+        return words.to_vec();
+    }
+    let mut out = words.to_vec();
+    let mut u32_types = Vec::new();
+    let mut i = 5;
+    while i < out.len() {
+        let wc = (out[i] >> 16) as usize;
+        let op = out[i] & 0xffff;
+        if wc == 0 || i + wc > out.len() {
+            break;
+        }
+        if op == 21 && wc == 4 && out[i + 2] == 32 && out[i + 3] == 0 {
+            u32_types.push(out[i + 1]);
+        } else if op == 43 && wc == 4 && u32_types.contains(&out[i + 1]) {
+            match out[i + 3] {
+                606_783 => out[i + 3] = heap_view_slot,
+                606_782 => out[i + 3] = title_limit,
+                999_999 => out[i + 3] = heap_limit,
+                _ => {}
+            }
+        }
+        i += wc;
+    }
+    out
+}
+
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
@@ -830,4 +928,35 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::patch_replaced_spirv_heap_limits;
+
+    #[test]
+    fn patch_replaced_spirv_heap_limits_remaps_u32_constants_only() {
+        let words = vec![
+            0x0723_0203, 0x0001_0500, 0, 16, 0,
+            (4 << 16) | 21, 1, 32, 0,
+            (4 << 16) | 21, 2, 32, 1,
+            (3 << 16) | 22, 3, 32,
+            (4 << 16) | 43, 1, 4, 606_783,
+            (4 << 16) | 43, 1, 5, 606_782,
+            (4 << 16) | 43, 1, 6, 999_999,
+            (4 << 16) | 43, 1, 7, 123_456,
+            (4 << 16) | 43, 2, 8, 606_783,
+            (4 << 16) | 43, 3, 9, 999_999,
+        ];
+        let patched = patch_replaced_spirv_heap_limits(&words, 389_119, 389_118, 524_287);
+        assert_eq!(patched[19], 389_119);
+        assert_eq!(patched[23], 389_118);
+        assert_eq!(patched[27], 524_287);
+        assert_eq!(patched[31], 123_456);
+        assert_eq!(patched[35], 606_783);
+        assert_eq!(patched[39], 999_999);
+
+        let unchanged = patch_replaced_spirv_heap_limits(&words, 606_783, 606_782, 999_999);
+        assert_eq!(unchanged, words);
+    }
 }

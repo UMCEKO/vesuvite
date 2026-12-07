@@ -13,16 +13,22 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+#[cfg(windows)]
 use crate::host::host;
+#[cfg(windows)]
 use crate::hostmem::Pool;
 
 /// The buffer's dwords: four an entry.
 const DWORDS: usize = larp_shader::emit::LOOP_REPORT_ENTRIES as usize * 4;
 
 struct Made {
+    #[cfg(windows)]
     buffer: ID3D12Resource,
+    #[cfg(target_os = "linux")]
+    buffer: larp_gpu_abi::BufferId,
     data: usize,
 }
 
@@ -33,6 +39,7 @@ unsafe impl Sync for Made {}
 
 static MADE: OnceLock<Option<Made>> = OnceLock::new();
 
+#[cfg(windows)]
 fn made() -> Option<&'static Made> {
     MADE.get_or_init(|| {
         let (buffer, data) = host()?.shared_buffer(Pool::Diagnostics, DWORDS as u64 * 4)?;
@@ -46,9 +53,34 @@ fn made() -> Option<&'static Made> {
     .as_ref()
 }
 
+#[cfg(target_os = "linux")]
+fn made() -> Option<&'static Made> {
+    MADE.get_or_init(|| {
+        let backend = crate::backend::backend()?;
+        let buffer = backend
+            .create_buffer(
+                larp_gpu_abi::MemoryKind::Shared,
+                larp_gpu_abi::MemoryPool::Diagnostics,
+                DWORDS as u64 * 4,
+                true,
+                false,
+            )
+            .ok()?;
+        let data = backend.buffer_mapped_ptr(buffer)?;
+        backend.set_buffer_debug_name(buffer, "loop report");
+        tracing::debug!(
+            slot = larp_shader::emit::loop_report_slot(),
+            "loop report: translated loops stopped by the iteration limit are named (LARP_LOOP_REPORT)"
+        );
+        Some(Made { buffer, data: data as usize })
+    })
+    .as_ref()
+}
+
 /// Shows the report's buffer in view heap `heap` at the slot shaders store
 /// through, if the switch is on and `first_dynamic`, the heap's first
 /// dynamic slot, puts that slot where shaders know it.
+#[cfg(windows)]
 pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32) {
     if !larp_shader::emit::loop_report() {
         return;
@@ -60,6 +92,34 @@ pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32)
     }
     if let Some(made) = made() {
         heap.raw_uav_at(slot, &made.buffer, 0, DWORDS as u64 * 4);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn show(heap: larp_gpu_abi::DescHeapHandle, first_dynamic: u32) {
+    if !larp_shader::emit::loop_report() {
+        return;
+    }
+    let slot = larp_shader::emit::loop_report_slot();
+    if first_dynamic + 1 != slot {
+        tracing::warn!(first_dynamic, slot, "loop report: not shown in a view heap whose slots lie elsewhere");
+        return;
+    }
+    if let (Some(backend), Some(made)) = (crate::backend::backend(), made()) {
+        backend.write_uav_buffer(
+            heap,
+            slot,
+            made.buffer,
+            &larp_gpu_abi::BufferUavDesc {
+                format: larp_gpu_abi::DxgiFormat::R32_TYPELESS,
+                first_element: 0,
+                num_elements: DWORDS as u32,
+                structure_byte_stride: 0,
+                counter_offset_in_bytes: 0,
+                flags: 1,
+                counter_buffer: None,
+            },
+        );
     }
 }
 

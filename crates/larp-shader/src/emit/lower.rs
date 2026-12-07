@@ -492,7 +492,7 @@ struct Lower<'a> {
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
 /// after `inst`, from `mode` before it (`None`: not known). The title writes that field
 /// alone, with a constant (`s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2)`, 0 or 3).
-fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
+pub(crate) fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
     match (inst.name(), &inst.fields) {
         ("s_round_mode", Fields::Sopp { imm }) => Some((imm >> 2 & 3) as u8),
         (
@@ -521,7 +521,7 @@ fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
 /// program's start, then as the MODE writes on the way set it; `None` where paths that set
 /// it differently join (or a write is not a constant). (The start: every program record of
 /// the title holds 0xC0 at +0x44, read as its FLOAT_MODE: every rounding to nearest even.)
-fn round16(p: &Program) -> Vec<Option<u8>> {
+pub(crate) fn round16(p: &Program) -> Vec<Option<u8>> {
     // None: not reached yet; Some(m): the mode (m None: not known).
     let mut entry: Vec<Option<Option<u8>>> = vec![None; p.blocks.len()];
     entry[0] = Some(Some(0));
@@ -585,7 +585,7 @@ struct Span {
 /// until the driver resets it. A lane that reaches the limit leaves the
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
-pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+pub(crate) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -612,14 +612,14 @@ enum MaskData {
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
-pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+pub(crate) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
-pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+pub(crate) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
@@ -633,12 +633,12 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
-pub(super) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
+pub(crate) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     branch_regions(st, false)
 }
 
 /// [`lane_regions`]; with `every`, of every branch (a wave-wide or uniform one too).
-pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+pub(crate) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -750,7 +750,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
 /// but a further round holds only the lanes still going around: the threads of a group pass
 /// through it a different number of times, and all of them run on behind the loop. None with
 /// an indirect exit.
-pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
+pub(crate) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -777,7 +777,7 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
 /// [`Atom::QuadLive`]) do not. A kill's way out ([`Atom::QuadLive`]) is not followed: a
 /// quad takes it whole, or no lane does ([`Lower::quad_live`]), so it does not keep the
 /// lanes of another branch from meeting again. None with an indirect exit.
-pub(super) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
+pub(crate) fn quad_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let by_quad = |d: usize, when: Bool| {
         st.wide.contains(&d)
@@ -928,7 +928,7 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
 
 /// [`branches_around`] for the program being emitted: with `by_hash::ALIKE`, the branches
 /// at which lanes may part are those [`super::alike`] finds.
-pub(super) fn branches_around_of(
+pub(crate) fn branches_around_of(
     p: &Program,
     st: &Structured,
     res: &crate::resource::Resources,
@@ -942,13 +942,13 @@ pub(super) fn branches_around_of(
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
 /// waves meeting there), which the other forms of the program may give it.
-pub(super) fn needs_every_lane(what: &str) -> bool {
+pub(crate) fn needs_every_lane(what: &str) -> bool {
     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
 }
 
 /// The blocks where the last lowering on this thread wanted every lane and did not have it
 /// (its "... where not every lane runs" refusals), which it forgets.
-pub(super) fn take_needs() -> Vec<usize> {
+pub(crate) fn take_needs() -> Vec<usize> {
     NEEDS.take()
 }
 
@@ -964,7 +964,7 @@ pub(super) fn take_live_quads() -> [u32; 2] {
     LIVE_QUADS.take()
 }
 
-fn need(block: usize) {
+pub(crate) fn need(block: usize) {
     NEEDS.with_borrow_mut(|n| {
         if !n.contains(&block) {
             n.push(block);
@@ -1272,7 +1272,7 @@ enum Wave {
 // shortcut: `v_readfirstlane` of a value that differs between lanes is taken as it is (this
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
-pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
     use super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
     const TOTAL: Why = "a count or sum over the wave used as data";
@@ -1636,7 +1636,7 @@ const MEETING_MODE: u32 = 1 | 8;
 /// all-lane block's branch skips to the block the region ends in (`if (lane < 16) { ... }`):
 /// the lanes in it run the same instructions in the same order, and the other half goes
 /// straight from the meeting before the region to the meeting after it.
-fn lds_meetings(
+pub(crate) fn lds_meetings(
     p: &crate::ir::Program,
     st: &Structured,
     all: &[bool],
@@ -1728,24 +1728,24 @@ fn lds_meetings(
 
 /// [`lds_meetings`] for one IR block that every lane runs.
 #[derive(Clone, Copy, Default)]
-struct Meetings {
+pub(crate) struct Meetings {
     /// The host waves meet at its start: it is entered from a region with LDS accesses.
-    start: bool,
+    pub(crate) start: bool,
     /// They meet before its exit: it enters a region with LDS accesses.
-    exit: bool,
+    pub(crate) exit: bool,
     /// One of the regions it enters writes LDS.
-    exit_writes: bool,
+    pub(crate) exit_writes: bool,
 }
 
 /// The LDS meetings of a split program ([`Lower::split_lds`]) that are left out
 /// ([`lds_left_out`]).
 #[derive(Default)]
-struct LdsLeft {
+pub(crate) struct LdsLeft {
     /// LDS reads in blocks every lane runs, by (IR block, instruction).
-    reads: HashSet<(usize, usize)>,
+    pub(crate) reads: HashSet<(usize, usize)>,
     /// Per IR block: the meetings of [`lds_meetings`] at its start and before its exit.
-    start: Vec<bool>,
-    exit: Vec<bool>,
+    pub(crate) start: Vec<bool>,
+    pub(crate) exit: Vec<bool>,
 }
 
 /// What an instruction is to the order of LDS accesses ([`lds_left_out`]).
@@ -1783,7 +1783,7 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+pub(crate) fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -1864,7 +1864,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
 /// group is one console wave in a row (64 x 1 x 1: the thread id's x on entry, `v0`), where
 /// `by_hash` asks for it (`by_hash::HALF_WAVE_LDS`).
-fn half_lane(p: &Program, native: &crate::native::NativeProgram) -> Option<Value> {
+pub(crate) fn half_lane(p: &Program, native: &crate::native::NativeProgram) -> Option<Value> {
     let StageIo::Cs(cs) = &native.io else { return None };
     if !super::by_hash::current_lowering().halves || !native.wave64 || cs.threads != [64, 1, 1] {
         return None;
@@ -2030,7 +2030,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// operations promise; a program that takes one wave to be its whole
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
-pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_ANY.replace(true);
     let r = with_local_waves(f);
     LOCAL_ANY.set(was);
@@ -2065,11 +2065,15 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
-pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
     LOCAL_WAVES.set(was);
     r
+}
+
+pub(crate) fn local_waves() -> bool {
+    LOCAL_WAVES.get()
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -2105,7 +2109,7 @@ thread_local! {
 /// `SV_Position` for it (declared if the program does not), and is not
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
-pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     let was = QUAD_MASK.replace(true);
     let r = f();
     QUAD_MASK.set(was);
@@ -2117,7 +2121,7 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
-pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     let was = LANE_PAIRS.replace(true);
     let r = f();
     LANE_PAIRS.set(was);

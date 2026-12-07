@@ -13,6 +13,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
 
 /// The pairs (format written, format read through a placed view): the
@@ -24,6 +25,7 @@ const CASTS: [(u32, u32); 1] = [(42, 67)];
 /// The host device to make castable textures with: if the host has
 /// `ID3D12Device10` and reports relaxed format casting. Asked once
 /// (`Host::format_casting`), and said.
+#[cfg(windows)]
 pub(crate) fn casting() -> Option<&'static ID3D12Device10> {
     static SAID: std::sync::Once = std::sync::Once::new();
     let host = crate::host::host()?;
@@ -38,6 +40,22 @@ pub(crate) fn casting() -> Option<&'static ID3D12Device10> {
         );
     });
     device
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn casting() -> bool {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let Some(backend) = crate::backend::backend() else {
+        return false;
+    };
+    let relaxed = backend.capabilities().relaxed_format_casting;
+    SAID.call_once(|| {
+        tracing::info!(
+            relaxed_format_casting = relaxed,
+            "format views: relaxed format casting capability queried from HostBackend"
+        );
+    });
+    relaxed
 }
 
 /// Whether the pair table casts textures written as `written` to `read`.

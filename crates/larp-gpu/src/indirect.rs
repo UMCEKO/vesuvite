@@ -30,17 +30,19 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::core::s;
 
+#[cfg(windows)]
 use crate::host::{HostList, host};
 
-// Written for both compilers `D3DCompile` may be: Microsoft's and, under
-// Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
-// methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
-// Root SRVs/UAVs take structured word buffers identically.
+#[cfg(windows)]
 const SOURCE: &str = r#"
 cbuffer Record : register(b0) {
     uint kind;
@@ -249,16 +251,20 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+#[cfg(windows)]
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
 }
 
+#[cfg(windows)]
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Clamp {}
-// SAFETY: as above.
+#[cfg(windows)]
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Sync for Clamp {}
 
+#[cfg(windows)]
 fn clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
@@ -272,23 +278,23 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
-/// The clamp's pipeline: one of our own that any run can make, for what
-/// the host says of itself in a pipeline's cached blob
-/// (`crate::pipeline::blobs`).
+#[cfg(windows)]
 pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
     clamp().map(|c| &c.pso)
 }
 
+#[cfg(windows)]
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
     make_for(device)
 }
 
+#[cfg(windows)]
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
-/// The clamp compiled from `source`.
+#[cfg(windows)]
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -340,6 +346,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 }
 
 /// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
+#[cfg(windows)]
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     crate::host::root_signature_from_params(
         device,
@@ -397,6 +404,7 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
+#[cfg(windows)]
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
@@ -558,7 +566,7 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// orders it. Replaces the list's compute root signature and pipeline
 /// (callers bind theirs after). False, with nothing recorded, if the
 /// record or the clamp is not there.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
@@ -604,6 +612,7 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// the scratch stays common, nothing orders the clamp's write after earlier
 /// work (the title's barrier, widened, orders the record it reads), and one
 /// global barrier orders it before the fetch.
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -627,6 +636,7 @@ fn clamp_into_at(
 /// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
 /// with nothing recorded, if the layout or the addresses do not fit the
 /// clamp.
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_at(
     c: &Clamp,
@@ -686,12 +696,10 @@ fn record_clamp_at(
     true
 }
 
-/// One pass of the clamp: the source, count (or table) and destination
-/// GPU addresses, its constants, and its records.
+#[cfg(windows)]
 type Pass = (u64, u64, u64, [u32; 6], u32);
 
-/// Records `passes` into `l`, the passes alone (the caller orders them,
-/// [`clamp_into_at`]).
+#[cfg(windows)]
 fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -719,4 +727,99 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_clamp(
+    cmd: larp_gpu_abi::CmdListHandle,
+    (dst, dst_at): (larp_gpu_abi::BufferId, u64),
+    budget_va: u64,
+    (src, src_offset): (larp_gpu_abi::BufferId, u64),
+    count: Option<(larp_gpu_abi::BufferId, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    how: u32,
+) -> bool {
+    let Some(bytes) = validate_layout((kind, stride, records), src_offset, count.map(|(_, off)| off)) else {
+        return false;
+    };
+    let Some(backend) = crate::backend::backend() else { return false };
+    let src_base = backend.buffer_gpu_address(src);
+    let dst_gpu = backend.buffer_gpu_address(dst) + dst_at;
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget_va.is_multiple_of(4) {
+        return false;
+    }
+    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+        Some(_) => (src_base, src_offset as u32),
+        None => {
+            let Some(rebased) = src_base.checked_add(src_offset) else { return false };
+            (rebased, 0)
+        }
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            let base = backend.buffer_gpu_address(buf);
+            if !base.is_multiple_of(4) {
+                return false;
+            }
+            match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                Some(_) => (base, 1u32, off as u32),
+                None => {
+                    let Some(rebased) = base.checked_add(off) else { return false };
+                    (rebased, 1u32, 0u32)
+                }
+            }
+        }
+        None => (src_gpu, 0u32, 0u32),
+    };
+    let params = larp_gpu_abi::IndirectClampParams {
+        kind,
+        stride,
+        records,
+        args_offset,
+        has_count: has_count | how,
+        count_offset,
+    };
+    if records != 0 {
+        backend.cmd_clamp_indirect(cmd, &params, src_gpu, count_gpu, dst_gpu, budget_va);
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn bound_split(
+    cmd: larp_gpu_abi::CmdListHandle,
+    dst: (larp_gpu_abi::BufferId, u64),
+    budget_va: u64,
+    src: (larp_gpu_abi::BufferId, u64),
+) -> bool {
+    record_clamp(cmd, dst, budget_va, src, None, (2, 12, 1), IN_PARTS)
+}
+
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn record_check(
+    cmd: larp_gpu_abi::CmdListHandle,
+    budget_va: u64,
+    (src, src_offset): (larp_gpu_abi::BufferId, u64),
+    tag: u32,
+) -> bool {
+    let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
+    let Some(backend) = crate::backend::backend() else { return false };
+    let base = backend.buffer_gpu_address(src);
+    let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+        Some(_) => (base, src_offset as u32),
+        None => (base + src_offset, 0),
+    };
+    if !src_gpu.is_multiple_of(4) || !budget_va.is_multiple_of(4) {
+        return false;
+    }
+    let params = larp_gpu_abi::IndirectClampParams {
+        kind: 2,
+        stride: 12,
+        records: 1,
+        args_offset,
+        has_count: CHECK,
+        count_offset: tag,
+    };
+    backend.cmd_clamp_indirect(cmd, &params, src_gpu, src_gpu, budget_va, budget_va);
+    true
 }

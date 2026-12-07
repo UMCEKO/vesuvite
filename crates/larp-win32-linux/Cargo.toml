@@ -1,0 +1,20 @@
+[package]
+name = "larp-win32-linux"
+description = "Closed Win32/CRT/MSVC/WSI/Audio shim layer for native Linux ELF execution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-core.workspace = true
+larp-pe.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+larp-loader.workspace = true
+
+[lints]
+workspace = true

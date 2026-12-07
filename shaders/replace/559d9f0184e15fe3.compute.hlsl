@@ -26,7 +26,7 @@ ByteAddressBuffer _47 : register(t252, space1);
 // The host top level of structure view 0 (559d9f0184e15fe3.compute.views: table slot 1 +0x60).
 RaytracingAccelerationStructure scene : register(t248, space1);
 
-Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint4> heap_buf_u32(uint i) { Buffer<uint4> r = ResourceDescriptorHeap[i]; return r; }
 // A table's constant view, by its dword of the table's list (t252): with the top bit set its constants lie in
 // the heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap
 // slot after the null slot that ends the title's slots) at the offset in its low 28 bits times 16; otherwise
@@ -39,7 +39,7 @@ float4 table_cbv(uint e, uint row)
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
-RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWTexture2D<uint4> heap_rwtex2d_u32(uint i) { RWTexture2D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
@@ -47,6 +47,7 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
+Texture2D<uint4> heap_tex2d_u32(uint i) { Texture2D<uint4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
 cbuffer _58_60 : register(b0, space0)
@@ -89,11 +90,10 @@ void comp_main()
     // neighbour infinitely far, which the fill's depth test (|1 - d / |n|| <= 0.025) never takes
     // for a finite d (an infinite d gives 0 · inf, NaN, which the test passes), so such a pixel
     // is filled from its neighbours inside the tile only.
-    // Every lane writes them, so each lane's own later reads follow its own writes.
-    _67[509u] = 0x7C007C00u;
-    _67[510u] = 0x7C007C00u;
-    _67[511u] = 0x7C007C00u;
-    _67[512u] = 0x7C007C00u;
+    if (gl_LocalInvocationIndex < 4u)
+    {
+        _67[509u + gl_LocalInvocationIndex] = 0x7C007C00u;
+    }
     uint _85 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _90 = (_85 & 4294967264u) + WaveGetLaneIndex();
     uint _91 = _90 % 4u;
@@ -658,7 +658,7 @@ void comp_main()
             precise float _706 = _342 * _235;
             precise float _707 = _706 + _408;
             uint _710 = uint(_707);
-            uint _718 = asuint(heap_buf(min(asuint(asfloat(_47.Load<uint>((min((((_120 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min((_710 >> 5u), 134217727u)).x);
+            uint _718 = heap_buf_u32(min(asuint(asfloat(_47.Load<uint>((min((((_120 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min((_710 >> 5u), 134217727u)).x;
             float4 _719 = heap_tex2d(min(asuint(asfloat(_47.Load<uint>((min((((_120 + 3488u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2(_242, _232), 0u));
             uint _725 = (1u << (_710 & 31u)) & _718;
             precise float _726 = 255.0f * _719.x;
@@ -1443,7 +1443,7 @@ void comp_main()
         }
         else
         {
-            uint _1437 = asuint(heap_tex2d(min(asuint(asfloat(_47.Load<uint>((min((((_120 + 1728u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2(_242, _232), 0u)).y);
+            uint _1437 = heap_tex2d_u32(min(asuint(asfloat(_47.Load<uint>((min((((_120 + 1728u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(int3(uint2(_242, _232), 0u)).y;
             float2 _1440 = spvUnpackHalf2x16(_1396 & 65535u);
             float _1441 = _1440.x;
             float2 _1443 = spvUnpackHalf2x16((_1396 >> 16u) & 65535u);
@@ -2090,11 +2090,13 @@ void comp_main()
             {
                 _5613 = _5529;
             }
-            heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_5364, _5365)] = asfloat(_5613).xxxx;
+            heap_rwtex2d_u32(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_5364, _5365)] = _5613.xxxx;
         }
     }
-    uint _5692 = _67[0u];
-    if (!(256u > _5692))
+    GroupMemoryBarrierWithGroupSync();
+    // The workgroup is one wave, so every lane takes the same fill branch.
+    uint _5692 = WaveReadLaneFirst(_67[0u]);
+    if (_5692 >= 256u)
     {
         uint4 _5703 = asuint(table_cbv(asuint(asfloat(_47.Load<uint>((_5120 >> 2u) * 4 + 0))), 5u));
         uint _5704 = _5703.x;
@@ -2125,7 +2127,7 @@ void comp_main()
             bool _5751 = _5704 <= _5750;
             uint _5752 = _5751 ? (_5747 + 1u) : _5747;
             uint _5757 = (_5704 <= (_5751 ? (_5750 - _5704) : _5750)) ? (_5752 + 1u) : _5752;
-            uint _5777 = asuint(heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2((_5739 * (_5741 - (_5757 * _5704))) + _5712, (_5757 << 3u) + _94)].xxxx.x);
+            uint _5777 = heap_rwtex2d_u32(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2((_5739 * (_5741 - (_5757 * _5704))) + _5712, (_5757 << 3u) + _94)].x;
             uint _6458;
             uint _6459;
             if (_5279 == 0u)
@@ -2164,6 +2166,7 @@ void comp_main()
         InterlockedAnd(_67[_5846], ~(65535u << _5849), _5853);
         uint _5854;
         InterlockedOr(_67[_5846], 0u << _5849, _5854);
+        GroupMemoryBarrierWithGroupSync();
         uint _5856 = _5841 + 2050u;
         uint _5867 = ((((7u < _5802) ? 7u : _5802) | _5820) << 1u) + 2052u;
         uint _5875 = _5841 + 2036u;
@@ -2227,12 +2230,12 @@ void comp_main()
             }
             else
             {
-                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = asfloat(uint(mad(255.0f, _5997, 0.5f))).xxxx;
+                heap_rwtex2d_u32(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = uint(mad(255.0f, _5997, 0.5f)).xxxx;
                 _6138 = (255u < _67[0u]) ? 4294967295u : 0u;
             }
             if (4294967295u == _6138)
             {
-                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = asfloat(uint(mad(255.0f, _5276, 0.5f))).xxxx;
+                heap_rwtex2d_u32(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = uint(mad(255.0f, _5276, 0.5f)).xxxx;
             }
         }
         else
@@ -2268,9 +2271,9 @@ void comp_main()
                 precise float _6088 = _6085 * _6087;
                 float _6094 = asfloat(_5740 ? _5729 : _5799);
                 precise float _6095 = _6086 * _6094;
-                float _6108 = asfloat((uint(mad(15.0f, clamp(((_6086 == 0.0f) || (_6094 == 0.0f)) ? 0.0f : _6095, 0.0f, 1.0f), 0.5f)) << 4u) | uint(mad(15.0f, clamp(((_6085 == 0.0f) || (_6087 == 0.0f)) ? 0.0f : _6088, 0.0f, 1.0f), 0.5f)));
-                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = _6108.xxxx;
-                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = _6108.xxxx;
+                uint _6108 = (uint(mad(15.0f, clamp(((_6086 == 0.0f) || (_6094 == 0.0f)) ? 0.0f : _6095, 0.0f, 1.0f), 0.5f)) << 4u) | uint(mad(15.0f, clamp(((_6085 == 0.0f) || (_6087 == 0.0f)) ? 0.0f : _6088, 0.0f, 1.0f), 0.5f));
+                heap_rwtex2d_u32(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = _6108.xxxx;
+                heap_rwtex2d_u32(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_5952, _5935)] = _6108.xxxx;
                 return;
             }
         }

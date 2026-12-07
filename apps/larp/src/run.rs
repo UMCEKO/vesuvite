@@ -20,6 +20,8 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    #[cfg(target_os = "linux")]
+    larp_win32_linux::kernel_mem::init_vma_hook();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;
@@ -120,6 +122,21 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_SOCKET").is_some()
+            || std::env::var_os("DISPLAY").is_some();
+        let force_headless = std::env::var("LARP_HEADLESS").ok().as_deref() == Some("1");
+        let surface_desc = if has_display && !force_headless {
+            larp_gpu_vk::instance::WindowSurfaceDesc::SurfaceFactory(create_linux_surface)
+        } else {
+            larp_gpu_vk::instance::WindowSurfaceDesc::Headless
+        };
+        let vk = larp_gpu_vk::VulkanBackend::new(surface_desc)
+            .map_err(|e| anyhow::anyhow!("Vulkan backend init failed: {e}"))?;
+        larp_gpu::install_backend(Box::new(vk));
+    }
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
@@ -138,6 +155,7 @@ pub fn run(
             }
             _ => None,
         };
+        #[cfg(windows)]
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
@@ -150,6 +168,8 @@ pub fn run(
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = style;
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
     // Which processors title threads run on, before anything starts one.
@@ -456,4 +476,54 @@ impl LoaderLock {
         }
         result
     }
+}
+
+#[cfg(target_os = "linux")]
+fn create_linux_surface(vk_instance: u64) -> Option<u64> {
+    use std::ffi::{c_char, c_void};
+    type CreateWindowExAFn = unsafe extern "win64" fn(
+        u32,
+        *const c_char,
+        *const c_char,
+        u32,
+        i32,
+        i32,
+        i32,
+        i32,
+        usize,
+        usize,
+        usize,
+        *mut c_void,
+    ) -> usize;
+    type DestroyWindowFn = unsafe extern "win64" fn(usize) -> i32;
+
+    let create_addr = larp_win32_linux::wsi_sdl3::resolve("CreateWindowExA")?;
+    let create_fn: CreateWindowExAFn = unsafe { std::mem::transmute(create_addr) };
+    let hwnd = unsafe {
+        create_fn(
+            0,
+            c"LARP".as_ptr(),
+            c"LARP".as_ptr(),
+            0,
+            0,
+            0,
+            1920,
+            1080,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if hwnd == 0 {
+        return None;
+    }
+    let surface = larp_win32_linux::wsi_sdl3::create_vulkan_surface(hwnd, vk_instance);
+    if surface.is_none()
+        && let Some(destroy_addr) = larp_win32_linux::wsi_sdl3::resolve("DestroyWindow")
+    {
+        let destroy_fn: DestroyWindowFn = unsafe { std::mem::transmute(destroy_addr) };
+        unsafe { destroy_fn(hwnd) };
+    }
+    surface
 }

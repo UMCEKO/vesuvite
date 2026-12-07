@@ -1,0 +1,11 @@
+[package]
+name = "larp-gpu-abi"
+description = "Pure-Rust GPU ABI structs, opaque handles, and HostBackend trait."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

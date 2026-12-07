@@ -135,6 +135,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) spirv: Option<Arc<larp_shader::emit_spirv::SpirvShader>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) spirv_bytes: Option<Arc<[u8]>>,
 }
 
 impl Shader {
@@ -144,6 +148,20 @@ impl Shader {
         timed(
             &self.translated,
             || {
+                let save_dir = std::env::var_os("LARP_SHADER_SAVE");
+                if save_dir.is_none()
+                    && let Some(mut t) = untranslated(&self.container, &self.hash, self.stage)
+                    && crate::shader_replace::apply(&self.hash, self.stage, &mut t.host).is_some()
+                {
+                    t.replaced = true;
+                    #[cfg(target_os = "linux")]
+                    {
+                        t.spirv = None;
+                        t.spirv_bytes = Some(Arc::from(t.host.dxil.as_slice()));
+                    }
+                    crate::halves::translated(&self.hash, self.stage, &t.host);
+                    return Some(t);
+                }
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut done = translate(&self.container, false);
                 drop(zone);
@@ -164,7 +182,7 @@ impl Shader {
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                if let Some(dir) = save_dir {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
@@ -180,6 +198,11 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        #[cfg(target_os = "linux")]
+                        if t.replaced {
+                            t.spirv = None;
+                            t.spirv_bytes = Some(Arc::from(t.host.dxil.as_slice()));
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -372,6 +395,10 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        #[cfg(target_os = "linux")]
+        spirv: None,
+        #[cfg(target_os = "linux")]
+        spirv_bytes: None,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -407,12 +434,29 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
+    #[cfg(windows)]
+    {
+        let host = if quad_masked {
+            crate::shader_cache::host_shader_quad_masked(container)?
+        } else {
+            crate::shader_cache::host_shader(container)?
+        };
+        Ok(native_half(host, programs))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let spv = if quad_masked {
+            crate::shader_cache::spirv_shader_quad_masked(container)?
+        } else {
+            crate::shader_cache::spirv_shader(container)?
+        };
+        let host = spv.to_host_shader();
+        let bytes: Arc<[u8]> = Arc::from(spv.spirv_bytes());
+        let mut t = native_half(host, programs);
+        t.spirv = Some(Arc::new(spv));
+        t.spirv_bytes = Some(bytes);
+        Ok(t)
+    }
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -435,7 +479,19 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        #[cfg(target_os = "linux")]
+        spirv: None,
+        #[cfg(target_os = "linux")]
+        spirv_bytes: None,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -758,7 +814,7 @@ fn hand_out(
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_graphics(
+pub(crate) extern "win64" fn create_graphics(
     _: This,
     desc: *const GraphicsHead,
     iid: *const Iid,
@@ -774,7 +830,7 @@ pub(crate) extern "system" fn create_graphics(
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_compute(
+pub(crate) extern "win64" fn create_compute(
     _: This,
     desc: *const ComputeHead,
     iid: *const Iid,
@@ -797,7 +853,7 @@ pub(crate) extern "system" fn create_compute(
 /// extensions `(desc, extension count, extensions, iid, out)`.
 /// shortcut: the extensions (console shader settings) are ignored, as is
 /// the rest of the description.
-pub(crate) extern "system" fn create_compute_x(
+pub(crate) extern "win64" fn create_compute_x(
     this: This,
     desc: *const ComputeHead,
     _extensions: u32,
@@ -846,7 +902,7 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
-pub(crate) extern "system" fn create_stream(
+pub(crate) extern "win64" fn create_stream(
     _: This,
     desc: *const StreamDesc,
     iid: *const Iid,
@@ -890,11 +946,11 @@ pub(crate) extern "system" fn create_stream(
     hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 

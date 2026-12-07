@@ -7,13 +7,16 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
 };
+#[cfg(windows)]
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -46,6 +49,7 @@ pub fn paper_white() -> f32 {
     })
 }
 
+#[cfg(windows)]
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
@@ -58,6 +62,7 @@ fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
 /// `LARP_HDR=1` and the Windows display is in HDR mode.
+#[cfg(windows)]
 pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
@@ -110,8 +115,31 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub fn display_info() -> Option<[f32; 3]> {
+    static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    if !hdr_enabled() {
+        return None;
+    }
+    let backend = crate::backend::backend()?;
+    *INFO.get_or_init(|| {
+        let [min, mut max, mut max_full] = backend.hdr_display_info()?;
+        let override_max = std::env::var("LARP_HDR_MAX_NITS")
+            .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map(|n| n.clamp(200.0, 10_000.0));
+        if let Some(m) = override_max {
+            max = m;
+            max_full = max_full.min(m);
+        }
+        Some([min, max, max_full])
+    })
+}
+
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
+#[cfg(windows)]
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
     let cs = if want_hdr {
@@ -128,4 +156,11 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_swap_chain(format: larp_gpu_abi::DxgiFormat) -> bool {
+    let want_hdr = display_info().is_some() && format == larp_gpu_abi::DxgiFormat::R10G10B10A2_UNORM;
+    HDR_ACTIVE.store(want_hdr, Ordering::Relaxed);
+    want_hdr
 }

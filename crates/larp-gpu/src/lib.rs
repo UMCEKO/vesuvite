@@ -15,15 +15,21 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+pub mod backend;
+pub(crate) mod os;
 mod submitzones;
 pub mod framewaits;
-#[cfg(feature = "aftermath")]
+#[cfg(all(windows, feature = "aftermath"))]
 mod aftermath;
+#[cfg(windows)]
 mod allocators;
 mod askwhy;
+#[cfg(windows)]
 mod texheap;
 mod barriers;
+#[cfg(windows)]
 mod byteviews;
+#[cfg(windows)]
 mod pix;
 mod made;
 mod heaps;
@@ -33,7 +39,7 @@ mod hostmem;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 mod passes;
 pub mod pager;
 pub mod pieces;
@@ -52,6 +58,7 @@ pub mod dlss;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
+#[cfg(windows)]
 mod fsrfg;
 pub mod capture;
 pub mod console;
@@ -123,6 +130,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use backend::install_backend;
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

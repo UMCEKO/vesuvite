@@ -5,20 +5,26 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
+#[cfg(windows)]
+use std::ffi::CString;
 use std::sync::Arc;
 
+#[cfg(windows)]
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(windows)]
 use windows::core::PCSTR;
 
 use super::{Shader, Translated};
 use crate::host::host;
 
-/// A stream's graphics state, owned (the title's stream lives only for the
-/// creation call). Subobjects the stream leaves out keep D3D12's defaults.
+#[cfg(windows)]
 pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
@@ -35,6 +41,7 @@ pub(crate) struct GraphicsState {
     samples: DXGI_SAMPLE_DESC,
 }
 
+#[cfg(windows)]
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -92,6 +99,7 @@ impl Default for GraphicsState {
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
+#[cfg(windows)]
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
         f,
@@ -126,6 +134,7 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+#[cfg(windows)]
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
@@ -150,6 +159,7 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+#[cfg(windows)]
 impl GraphicsState {
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
@@ -321,6 +331,306 @@ impl GraphicsState {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct GraphicsState {
+    blend: larp_gpu_abi::BlendDesc,
+    sample_mask: u32,
+    rasterizer: larp_gpu_abi::RasterizerDesc,
+    depth: larp_gpu_abi::DepthStencilDesc,
+    depth_bounds: bool,
+    inputs: Vec<larp_gpu_abi::InputElement>,
+    strip_cut: larp_gpu_abi::IndexStripCut,
+    pub(crate) topology: u32,
+    pub(crate) targets: larp_gpu_abi::RtFormatArray,
+    depth_format: larp_gpu_abi::DxgiFormat,
+    samples: larp_gpu_abi::SampleDesc,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for GraphicsState {
+    fn default() -> Self {
+        let target = larp_gpu_abi::RenderTargetBlendDesc {
+            src_blend: 2,
+            dest_blend: 1,
+            blend_op: 1,
+            src_blend_alpha: 2,
+            dest_blend_alpha: 1,
+            blend_op_alpha: 1,
+            logic_op: 4,
+            render_target_write_mask: 0xf,
+            ..Default::default()
+        };
+        let keep = larp_gpu_abi::DepthStencilOpDesc {
+            stencil_fail_op: 1,
+            stencil_depth_fail_op: 1,
+            stencil_pass_op: 1,
+            stencil_func: 8,
+        };
+        GraphicsState {
+            blend: larp_gpu_abi::BlendDesc {
+                render_target: [target; 8],
+                ..Default::default()
+            },
+            sample_mask: u32::MAX,
+            rasterizer: larp_gpu_abi::RasterizerDesc {
+                fill_mode: 3,
+                cull_mode: 3,
+                depth_clip_enable: 1,
+                ..Default::default()
+            },
+            depth: larp_gpu_abi::DepthStencilDesc {
+                depth_enable: 1,
+                depth_write_mask: 1,
+                depth_func: 2,
+                stencil_read_mask: 0xff,
+                stencil_write_mask: 0xff,
+                front_face: keep,
+                back_face: keep,
+                ..Default::default()
+            },
+            depth_bounds: false,
+            inputs: Vec::new(),
+            strip_cut: larp_gpu_abi::IndexStripCut::Disabled,
+            topology: 0,
+            targets: larp_gpu_abi::RtFormatArray::default(),
+            depth_format: larp_gpu_abi::DxgiFormat(0),
+            samples: larp_gpu_abi::SampleDesc { count: 1, quality: 0 },
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn integer_format_raw(f: u32) -> bool {
+    matches!(f, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
+}
+
+#[cfg(target_os = "linux")]
+fn dxgi_input_format_bytes(fmt: larp_gpu_abi::DxgiFormat) -> u32 {
+    match fmt.0 {
+        1..=4 => 16,
+        5..=8 => 12,
+        9..=22 => 8,
+        23..=47 | 67..=69 | 87..=93 | 116..=117 | 189 | 191 => 4,
+        48..=59 | 85..=86 | 115 => 2,
+        60..=65 | 190 => 1,
+        _ => 4,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn match_input_layout(
+    inputs: &[larp_gpu_abi::InputElement],
+    semantics: &[larp_shader::emit_spirv::IoSemantic],
+) -> Vec<larp_gpu_abi::InputElement> {
+    if inputs.is_empty() || semantics.is_empty() {
+        return inputs.to_vec();
+    }
+    let mut running = std::collections::HashMap::<u32, u32>::new();
+    let resolved: Vec<larp_gpu_abi::InputElement> = inputs
+        .iter()
+        .map(|e| {
+            let offset = if e.aligned_byte_offset == u32::MAX {
+                *running.get(&e.input_slot).unwrap_or(&0)
+            } else {
+                e.aligned_byte_offset
+            };
+            running.insert(e.input_slot, offset.saturating_add(dxgi_input_format_bytes(e.format)));
+            let mut copy = e.clone();
+            copy.aligned_byte_offset = offset;
+            copy
+        })
+        .collect();
+    let Some(max_loc) = semantics.iter().filter(|s| !s.per_primitive).map(|s| s.location).max() else {
+        return resolved;
+    };
+    let mut out = vec![larp_gpu_abi::InputElement::default(); (max_loc as usize) + 1];
+    let mut matched = 0usize;
+    for sem in semantics {
+        if sem.per_primitive {
+            continue;
+        }
+        let loc = sem.location as usize;
+        if out[loc].format != larp_gpu_abi::DxgiFormat::UNKNOWN {
+            continue;
+        }
+        if let Some(elem) = resolved
+            .iter()
+            .find(|e| e.semantic_name.eq_ignore_ascii_case(&sem.name) && e.semantic_index == sem.index)
+        {
+            out[loc] = elem.clone();
+            matched += 1;
+        }
+    }
+    if matched == 0 {
+        resolved
+    } else {
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_blend_abi(
+    blend: &larp_gpu_abi::BlendDesc,
+    targets: &larp_gpu_abi::RtFormatArray,
+) -> larp_gpu_abi::BlendDesc {
+    let count = (targets.num_render_targets as usize).min(8);
+    let per_target = blend.independent_blend_enable != 0;
+    let blends = |i: usize| blend.render_target[if per_target { i } else { 0 }].blend_enable != 0;
+    if !(0..count).any(|i| integer_format_raw(targets.rt_formats[i].0) && blends(i)) {
+        return *blend;
+    }
+    let mut host = *blend;
+    if !per_target {
+        host.independent_blend_enable = 1;
+        host.render_target = [blend.render_target[0]; 8];
+    }
+    for i in 0..count {
+        if integer_format_raw(targets.rt_formats[i].0) {
+            host.render_target[i].blend_enable = 0;
+        }
+    }
+    host
+}
+
+#[cfg(target_os = "linux")]
+impl GraphicsState {
+    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
+        #[repr(C)]
+        struct InputLayoutDesc {
+            elements: *const larp_gpu_abi::InputElementDesc,
+            num_elements: u32,
+        }
+        unsafe {
+            let data = at.add(4);
+            match kind {
+                8 => self.blend = data.cast::<larp_gpu_abi::BlendDesc>().read_unaligned(),
+                9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
+                10 => self.rasterizer = data.cast::<larp_gpu_abi::RasterizerDesc>().read_unaligned(),
+                11 => {
+                    self.depth = data.cast::<larp_gpu_abi::DepthStencilDesc>().read_unaligned();
+                    self.depth_bounds = false;
+                }
+                21 => {
+                    let d = data.cast::<larp_gpu_abi::DepthStencilDesc1>().read_unaligned();
+                    self.depth_bounds = d.depth_bounds_test_enable != 0;
+                    self.depth = d.base;
+                }
+                12 => {
+                    let layout = at.add(8).cast::<InputLayoutDesc>().read_unaligned();
+                    if layout.elements.is_null() {
+                        return false;
+                    }
+                    let elements = std::slice::from_raw_parts(layout.elements, layout.num_elements as usize);
+                    self.inputs = elements
+                        .iter()
+                        .map(|e| larp_gpu_abi::InputElement {
+                            semantic_name: CStr::from_ptr(e.semantic_name.cast()).to_string_lossy().into_owned(),
+                            semantic_index: e.semantic_index,
+                            format: larp_gpu_abi::DxgiFormat(crate::resource::pc_format(e.format.0)),
+                            input_slot: e.input_slot,
+                            aligned_byte_offset: e.aligned_byte_offset,
+                            input_slot_class: e.input_slot_class,
+                            instance_data_step_rate: e.instance_data_step_rate,
+                        })
+                        .collect();
+                }
+                13 => {
+                    self.strip_cut = match data.cast::<u32>().read_unaligned() {
+                        1 => larp_gpu_abi::IndexStripCut::Ffff,
+                        2 => larp_gpu_abi::IndexStripCut::Ffffffff,
+                        _ => larp_gpu_abi::IndexStripCut::Disabled,
+                    };
+                }
+                14 => self.topology = data.cast::<u32>().read_unaligned(),
+                15 => {
+                    self.targets = data.cast::<larp_gpu_abi::RtFormatArray>().read_unaligned();
+                    for f in &mut self.targets.rt_formats {
+                        f.0 = crate::resource::target_format(crate::resource::pc_format(f.0));
+                    }
+                }
+                16 => {
+                    let f = data.cast::<u32>().read_unaligned();
+                    self.depth_format = larp_gpu_abi::DxgiFormat(crate::resource::pc_format(f));
+                }
+                17 => self.samples = data.cast::<larp_gpu_abi::SampleDesc>().read_unaligned(),
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        let inputs: Vec<String> = self
+            .inputs
+            .iter()
+            .map(|e| {
+                format!(
+                    "{:?} {} {} {} {} {} {}",
+                    e.semantic_name,
+                    e.semantic_index,
+                    e.format.0,
+                    e.input_slot,
+                    e.aligned_byte_offset,
+                    e.input_slot_class,
+                    e.instance_data_step_rate
+                )
+            })
+            .collect();
+        let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
+        format!(
+            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            self.blend,
+            self.sample_mask,
+            self.rasterizer,
+            self.depth,
+            self.strip_cut as u32,
+            self.topology,
+            self.targets,
+            self.depth_format.0,
+            self.samples
+        )
+    }
+
+    pub(crate) fn target_set(&self) -> String {
+        format!("{:?} {}", self.targets, self.depth_format.0)
+    }
+
+    fn depth1(&self, enable_bounds: bool) -> larp_gpu_abi::DepthStencilDesc1 {
+        larp_gpu_abi::DepthStencilDesc1 {
+            base: self.depth,
+            depth_bounds_test_enable: i32::from(enable_bounds),
+        }
+    }
+
+    fn slots(&self) -> u32 {
+        self.inputs.iter().fold(0, |m, e| m | 1 << e.input_slot.min(31))
+    }
+
+    fn elements(&self) -> Vec<Input> {
+        let mut next = [0u32; 32];
+        self.inputs
+            .iter()
+            .map(|e| {
+                let slot = e.input_slot.min(31) as usize;
+                let format = e.format.0;
+                let offset = if e.aligned_byte_offset == u32::MAX {
+                    next[slot]
+                } else {
+                    e.aligned_byte_offset
+                };
+                let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
+                next[slot] = offset + bytes;
+                Input {
+                    slot: slot as u32,
+                    offset,
+                    format,
+                    per_instance: e.input_slot_class == 1,
+                }
+            })
+            .collect()
+    }
+}
+
 /// One input element: vertex buffer slot, byte offset, format.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Input {
@@ -333,6 +643,18 @@ pub(crate) struct Input {
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
+
+#[cfg(target_os = "linux")]
+pub(crate) struct SpirvStageMeta {
+    pub(crate) user_data: Vec<larp_shader::emit::UserData>,
+    pub(crate) user_data_dwords: u32,
+    pub(crate) uses_bda_user_data: bool,
+    pub(crate) root_bindings: Vec<larp_shader::emit_spirv::RootBinding>,
+    pub(crate) rtas_mask: u8,
+    pub(crate) rt_instances_mask: u8,
+    pub(crate) is_pixel: bool,
+    pub(crate) workgroup_size: Option<[u32; 3]>,
+}
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
@@ -356,6 +678,8 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    #[cfg(target_os = "linux")]
+    pub(crate) spv: SpirvStageMeta,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -512,38 +836,36 @@ impl Stage {
 }
 
 pub(crate) struct HostPipeline {
-    /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
-    /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    #[cfg(windows)]
     pub(crate) pso: ID3D12PipelineState,
+    #[cfg(windows)]
     pub(crate) root: ID3D12RootSignature,
-    /// Vertex, then pixel stage, or the compute stage.
+    #[cfg(target_os = "linux")]
+    pub(crate) id: larp_gpu_abi::PipelineId,
     pub(crate) stages: Vec<Stage>,
-    /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
-    /// Has the geometry stage that completes the console's rectangles
-    /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
-    /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
-    /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
-    /// Its depth, stencil, cull and blend state in short, for the frame
-    /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
-    /// The title's sample count and sample mask for it (1 and all enabled for
-    /// compute): what the quad sample mask is compared with
-    /// (`crate::draw::State::quad_class`).
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
-    /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
-    /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
-    /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
-    /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HostPipeline {
+    fn drop(&mut self) {
+        if let Some(h) = host() {
+            h.retire_pipeline(self.id);
+        } else if let Some(b) = crate::backend::backend() {
+            b.destroy_pipeline(self.id);
+        }
+    }
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -557,6 +879,7 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+#[cfg(windows)]
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -1033,6 +1356,7 @@ impl HostPipeline {
 
 /// The host's cached pipeline in `cached` (none: an empty one), as a
 /// description or a stream gives it at creation (`pipeline::blobs`).
+#[cfg(windows)]
 fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
     cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |bytes| D3D12_CACHED_PIPELINE_STATE {
         pCachedBlob: bytes.as_ptr().cast(),
@@ -1043,6 +1367,7 @@ fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
 /// A copy of `desc` with `cached` set in it by `set` (`pipeline::blobs`).
 /// Bit for bit, and never dropped: the description's root signature is a
 /// borrowed pointer that neither copy releases.
+#[cfg(windows)]
 fn with_cached<D>(
     desc: &D,
     cached: Option<&[u8]>,
@@ -1055,9 +1380,11 @@ fn with_cached<D>(
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.
+#[cfg(windows)]
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
+#[cfg(windows)]
 fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
@@ -1104,6 +1431,7 @@ fn stream_pipeline<S>(
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
+#[cfg(windows)]
 fn graphics_depth_bounds_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1171,6 +1499,7 @@ fn graphics_depth_bounds_pipeline(
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
+#[cfg(windows)]
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1239,6 +1568,7 @@ fn mesh_pipeline(
 }
 
 /// The bytes of shader code (none for an absent stage).
+#[cfg(windows)]
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
@@ -1247,6 +1577,7 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
+#[cfg(windows)]
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1291,5 +1622,676 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spirv_bytecode(
+    shader: &Shader,
+    translated: &Translated,
+    stage: larp_gpu_abi::ShaderStage,
+    quad: bool,
+) -> Option<(larp_gpu_abi::ShaderBytecode, Option<Arc<larp_shader::emit_spirv::SpirvShader>>)> {
+    let mut hash = u64::from_str_radix(&shader.hash, 16).unwrap_or(0);
+    if quad {
+        hash ^= 0x51a4_0002;
+    }
+    if !quad && translated.replaced {
+        crate::descriptor::host::probe_view_limit();
+        let heap_limit = larp_shader::emit::view_heap_limit();
+        let title_limit = larp_shader::emit::view_title_limit();
+        let heap_view_slot = larp_shader::emit::heap_view_slot();
+        let raw = translated.spirv_bytes.as_deref().unwrap_or(translated.host.dxil.as_slice());
+        let bytes = if heap_limit != 0 && heap_limit != 999_999 && raw.len() >= 20 && raw.len() % 4 == 0 {
+            let words: Vec<u32> =
+                raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let patched = crate::shader_replace::patch_replaced_spirv_heap_limits(
+                &words,
+                heap_view_slot,
+                title_limit,
+                heap_limit,
+            );
+            if patched != words {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::info!(
+                        heap_view_slot,
+                        title_limit,
+                        heap_limit,
+                        "shader replacement: remapped SPIR-V 1M-heap constants to live view heap limits"
+                    );
+                });
+            }
+            let out: Vec<u8> = patched.into_iter().flat_map(u32::to_le_bytes).collect();
+            Arc::from(out)
+        } else {
+            translated.spirv_bytes.clone().unwrap_or_else(|| Arc::from(translated.host.dxil.as_slice()))
+        };
+        return Some((
+            larp_gpu_abi::ShaderBytecode {
+                target: larp_gpu_abi::ShaderTarget::Spirv,
+                stage,
+                bytes,
+                hash,
+                required_subgroup_size: None,
+            },
+            None,
+        ));
+    }
+    let spv = translated.spirv.as_ref()?.clone();
+    let bytes = translated
+        .spirv_bytes
+        .clone()
+        .unwrap_or_else(|| Arc::from(spv.spirv_bytes()));
+    Some((
+        larp_gpu_abi::ShaderBytecode {
+            target: larp_gpu_abi::ShaderTarget::Spirv,
+            stage,
+            bytes,
+            hash,
+            required_subgroup_size: spv.required_subgroup_size,
+        },
+        Some(spv),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn stage_schema_warm(t: &larp_shader::emit::HostShader, visibility: u32) -> larp_gpu_abi::StageBindingSchema {
+    let static_samplers = t
+        .static_samplers
+        .iter()
+        .enumerate()
+        .map(|(n, s)| larp_gpu_abi::StaticSamplerDesc {
+            filter: s.filter,
+            address_u: s.address[0],
+            address_v: s.address[1],
+            address_w: s.address[2],
+            mip_lod_bias: s.mip_lod_bias,
+            max_anisotropy: s.max_anisotropy,
+            comparison_func: s.comparison,
+            border_color: s.border,
+            min_lod: s.min_lod,
+            max_lod: s.max_lod,
+            shader_register: n as u32,
+            register_space: 0,
+            shader_visibility: visibility,
+        })
+        .collect();
+    larp_gpu_abi::StageBindingSchema { static_samplers, ..Default::default() }
+}
+
+#[cfg(target_os = "linux")]
+fn stage_schema(
+    t: &larp_shader::emit::HostShader,
+    spv: Option<&larp_shader::emit_spirv::SpirvShader>,
+    visibility: u32,
+    compute: bool,
+) -> larp_gpu_abi::StageBindingSchema {
+    let ud = t.user_data_dwords();
+    let inline_limit = if compute { larp_gpu_abi::INLINE_USER_DATA_CS } else { larp_gpu_abi::INLINE_USER_DATA_GFX };
+    let rtas_slots: Vec<u32> = t
+        .root_srvs
+        .iter()
+        .copied()
+        .filter(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+        .map(u32::from)
+        .collect();
+    let uses_rt_instances = t.root_uavs.iter().any(|&s| crate::rt::is_positions_slot(s));
+    let static_samplers = t
+        .static_samplers
+        .iter()
+        .enumerate()
+        .map(|(n, s)| larp_gpu_abi::StaticSamplerDesc {
+            filter: s.filter,
+            address_u: s.address[0],
+            address_v: s.address[1],
+            address_w: s.address[2],
+            mip_lod_bias: s.mip_lod_bias,
+            max_anisotropy: s.max_anisotropy,
+            comparison_func: s.comparison,
+            border_color: s.border,
+            min_lod: s.min_lod,
+            max_lod: s.max_lod,
+            shader_register: n as u32,
+            register_space: 0,
+            shader_visibility: visibility,
+        })
+        .collect();
+    larp_gpu_abi::StageBindingSchema {
+        user_data_dwords: ud,
+        uses_bda_user_data: spv.map_or(ud > inline_limit, |s| s.uses_bda_user_data),
+        root_cbv_slots: t.root_cbvs.iter().copied().map(u32::from).collect(),
+        root_srv_slots: t.root_srvs.iter().copied().map(u32::from).collect(),
+        root_uav_slots: t.root_uavs.iter().copied().map(u32::from).collect(),
+        rtas_slots,
+        uses_rt_instances,
+        static_samplers,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_spirv_local_size(bytes: &[u8]) -> Option<[u32; 3]> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let word = |i: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(i * 4..i * 4 + 4)?.try_into().ok()?))
+    };
+    if word(0)? != 0x0723_0203 {
+        return None;
+    }
+    let total = bytes.len() / 4;
+    let mut pos = 5usize;
+    while pos < total {
+        let header = word(pos)?;
+        let count = (header >> 16) as usize;
+        let opcode = header & 0xFFFF;
+        if count == 0 || pos + count > total {
+            break;
+        }
+        if opcode == 16 && count >= 6 && word(pos + 2)? == 17 {
+            let wg = [word(pos + 3)?, word(pos + 4)?, word(pos + 5)?];
+            if wg[0] > 0 && wg[1] > 0 && wg[2] > 0 {
+                return Some(wg);
+            }
+        }
+        pos += count;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn build_stage_meta(
+    shader: &Arc<Shader>,
+    translated: &Translated,
+    spv: Option<&larp_shader::emit_spirv::SpirvShader>,
+    quad: bool,
+    compute: bool,
+) -> Stage {
+    let t = &translated.host;
+    let mut param = 0u32;
+    let dwords = spv.map_or_else(|| t.user_data_dwords(), |s| s.user_data_dwords());
+    let inline_limit = if compute {
+        larp_gpu_abi::INLINE_USER_DATA_CS
+    } else {
+        larp_gpu_abi::INLINE_USER_DATA_GFX
+    };
+    let user_data = if dwords > 0 {
+        let p = param;
+        param += 1;
+        Some((p, dwords))
+    } else {
+        None
+    };
+    let mut root_cbvs = Vec::new();
+    for &slot in &t.root_cbvs {
+        root_cbvs.push((slot, param));
+        param += 1;
+    }
+    let mut root_srvs = Vec::new();
+    for &slot in &t.root_srvs {
+        root_srvs.push((slot, param));
+        param += 1;
+    }
+    let mut root_uavs = Vec::new();
+    for &slot in &t.root_uavs {
+        root_uavs.push((slot, param));
+        param += 1;
+    }
+    let fallback_rtas = t.root_srvs.iter().fold(0u8, |m, &s| {
+        if larp_shader::emit::sites::is_rtas_slot(s) {
+            m | (1u8 << (s - larp_shader::emit::sites::SLOT_RTAS))
+        } else {
+            m
+        }
+    });
+    let fallback_instances = t.root_uavs.iter().fold(0u8, |m, &s| {
+        if let Some(k) = crate::rt::instances_view(s) { m | (1u8 << k) } else { m }
+    });
+    let fallback_root_bindings = || {
+        use larp_shader::emit_spirv::{RootBinding, RootDescKind};
+        let mut out = Vec::with_capacity(t.root_cbvs.len() + t.root_srvs.len() + t.root_uavs.len());
+        for &slot in &t.root_cbvs {
+            out.push(RootBinding { kind: RootDescKind::Cbv, slot });
+        }
+        for &slot in &t.root_srvs {
+            if !larp_shader::emit::sites::is_rtas_slot(slot) {
+                out.push(RootBinding { kind: RootDescKind::Srv, slot });
+            }
+        }
+        for &slot in &t.root_uavs {
+            if crate::rt::instances_view(slot).is_none() {
+                out.push(RootBinding { kind: RootDescKind::Uav, slot });
+            }
+        }
+        out
+    };
+    let spv_meta = SpirvStageMeta {
+        user_data: spv.map_or_else(|| t.user_data.clone(), |s| s.user_data.clone()),
+        user_data_dwords: dwords,
+        uses_bda_user_data: spv.map_or(dwords > inline_limit, |s| s.uses_bda_user_data),
+        root_bindings: spv.map_or_else(fallback_root_bindings, |s| s.root_bindings.clone()),
+        rtas_mask: spv.map_or(fallback_rtas, |s| s.rtas_mask),
+        rt_instances_mask: spv.map_or(fallback_instances, |s| s.rt_instances_mask),
+        is_pixel: shader.stage == "pixel",
+        workgroup_size: spv
+            .and_then(|s| s.workgroup_size)
+            .or_else(|| translated.threads.filter(|&w| w[0] > 0 && w[1] > 0 && w[2] > 0))
+            .or_else(|| {
+                compute
+                    .then(|| translated.spirv_bytes.as_deref().unwrap_or(translated.host.dxil.as_slice()))
+                    .and_then(parse_spirv_local_size)
+            }),
+    };
+    Stage {
+        shader: shader.clone(),
+        user_data,
+        root_cbvs,
+        root_srvs,
+        root_uavs,
+        walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+        heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+        quad,
+        plan: Plan::of(translated),
+        spv: spv_meta,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl HostPipeline {
+    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
+        super::blobs::label(format!("{shaders:?}"));
+        let find = |stage| shaders.iter().find(|s| s.stage == stage);
+        let compute = match shaders {
+            [cs] if cs.stage == "compute" => Some(cs),
+            _ => None,
+        };
+        if compute.is_none() && shaders.iter().any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh")) {
+            return refuse("only vertex, mesh, pixel and compute stages are translated", shaders);
+        }
+        let mesh = find("mesh");
+        if quad && compute.is_some() {
+            return refuse("a quad mask variant of a compute pipeline", shaders);
+        }
+        let host = host()?;
+        let backend = host.backend();
+        let caps = host.caps();
+        if mesh.is_some() && !caps.mesh_shaders {
+            return refuse("the host GPU has no mesh shaders", shaders);
+        }
+        let hash_key = |name: &str| {
+            let h = blake3::hash(name.as_bytes());
+            u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default())
+        };
+        if let Some(cs) = compute {
+            let translated = cs.translated()?;
+            let (bc, spv) = spirv_bytecode(cs, translated, larp_gpu_abi::ShaderStage::Compute, false)?;
+            let schema = stage_schema(&translated.host, spv.as_deref(), 0, true);
+            let stage_meta = build_stage_meta(cs, translated, spv.as_deref(), false, true);
+            let name = super::blobs::name("compute-spv", &[], &[&bc.bytes], "");
+            let desc = larp_gpu_abi::ComputePipelineDesc {
+                cs: bc,
+                schema,
+                cache_key: hash_key(&name),
+            };
+            let id = match super::blobs::pipeline(&name, "compute", || backend.create_compute_pipeline(&desc)) {
+                Ok(id) => id,
+                Err(_) if super::blobs::passed_over() => return None,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host compute pipeline: refused");
+                    backend.flush_debug_messages();
+                    return None;
+                }
+            };
+            backend.set_pipeline_debug_name(id, &format!("{shaders:?}"));
+            return Some(HostPipeline {
+                compute: true,
+                mesh: false,
+                id,
+                stages: vec![stage_meta],
+                name: format!("{shaders:?}"),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: false,
+                state: String::new(),
+                samples: 1,
+                sample_mask: u32::MAX,
+                quad_stage: false,
+                card_name: std::sync::OnceLock::new(),
+            });
+        }
+        let Some(g) = g else {
+            return refuse("graphics state not kept (plain description)", shaders);
+        };
+        let depth_bounds = g.depth_bounds && caps.depth_bounds;
+        let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let (first_shader, first_stage) = match (mesh, find("vertex")) {
+            (Some(ms), _) => (ms, larp_gpu_abi::ShaderStage::Mesh),
+            (None, Some(vs)) => (vs, larp_gpu_abi::ShaderStage::Vertex),
+            (None, None) => return refuse("no vertex or mesh shader", shaders),
+        };
+        let first_tr = first_shader.translated()?;
+        let (first_bc, first_spv) = spirv_bytecode(first_shader, first_tr, first_stage, false)?;
+        let stage0_schema = stage_schema(&first_tr.host, first_spv.as_deref(), 1, false);
+        let mut bound = vec![build_stage_meta(first_shader, first_tr, first_spv.as_deref(), false, false)];
+        let (ps_bc, ps_spv, ps_schema, quad_stage_added) = if let Some(ps) = find("pixel") {
+            let ps_tr = if quad { ps.quad_translated()? } else { ps.translated()? };
+            let (mut bc, spv) = spirv_bytecode(ps, ps_tr, larp_gpu_abi::ShaderStage::Pixel, quad)?;
+            if let Some(prod) = first_spv.as_deref()
+                && bc.bytes.len() >= 20
+                && bc.bytes.len() % 4 == 0
+            {
+                let prod_outs: std::borrow::Cow<'_, [larp_shader::emit_spirv::IoSemantic]> =
+                    if prod.prim_output_semantics.is_empty() {
+                        std::borrow::Cow::Borrowed(&prod.output_semantics)
+                    } else {
+                        let mut all = Vec::with_capacity(
+                            prod.output_semantics.len() + prod.prim_output_semantics.len(),
+                        );
+                        all.extend_from_slice(&prod.output_semantics);
+                        all.extend_from_slice(&prod.prim_output_semantics);
+                        std::borrow::Cow::Owned(all)
+                    };
+                let ps_inputs = spv.as_deref().map_or(&[][..], |s| &s.input_semantics[..]);
+                let ps_words: std::borrow::Cow<'_, [u32]> = match spv.as_deref() {
+                    Some(s) if !s.spirv.is_empty() => std::borrow::Cow::Borrowed(&s.spirv),
+                    _ => std::borrow::Cow::Owned(
+                        bc.bytes
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect(),
+                    ),
+                };
+                match larp_shader::emit_spirv::link_stage_io(
+                    &prod.spirv,
+                    &prod_outs,
+                    &ps_words,
+                    ps_inputs,
+                ) {
+                    Ok(Some(linked)) => {
+                        let bytes: Vec<u8> = linked.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let h = blake3::hash(&bytes);
+                        bc.hash =
+                            u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default());
+                        bc.bytes = Arc::from(bytes);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            ?shaders,
+                            "stage IO linking failed, using unlinked pixel SPIR-V"
+                        );
+                    }
+                }
+            }
+            let schema = stage_schema(&ps_tr.host, spv.as_deref(), 5, false);
+            bound.push(build_stage_meta(ps, ps_tr, spv.as_deref(), quad, false));
+            (Some(bc), spv, schema, false)
+        } else if quad {
+            match larp_shader::emit_spirv::quad_mask_ps_spirv(&first_shader.container) {
+                Ok(spv) => {
+                    let bc = larp_gpu_abi::ShaderBytecode {
+                        target: larp_gpu_abi::ShaderTarget::Spirv,
+                        stage: larp_gpu_abi::ShaderStage::Pixel,
+                        bytes: Arc::from(spv.spirv_bytes()),
+                        hash: first_bc.hash ^ 0x51a4_0001,
+                        required_subgroup_size: spv.required_subgroup_size,
+                    };
+                    (Some(bc), None, larp_gpu_abi::StageBindingSchema::default(), true)
+                }
+                Err(_) => (None, None, larp_gpu_abi::StageBindingSchema::default(), false),
+            }
+        } else {
+            (None, None, larp_gpu_abi::StageBindingSchema::default(), false)
+        };
+        let rect_gs = if mesh.is_none() && g.topology == RECTANGLES as u32 {
+            first_spv.as_deref().and_then(|vs_spv| {
+                match larp_shader::emit_spirv::rect_list_gs_for_spirv(vs_spv, ps_spv.as_deref()) {
+                    Ok(words) => {
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        let h = blake3::hash(&bytes);
+                        let hash = u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default());
+                        Some(larp_gpu_abi::ShaderBytecode {
+                            target: larp_gpu_abi::ShaderTarget::Spirv,
+                            stage: larp_gpu_abi::ShaderStage::Geometry,
+                            bytes: Arc::from(bytes),
+                            hash,
+                            required_subgroup_size: None,
+                        })
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back");
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        let topology_type = match g.topology {
+            1 => larp_gpu_abi::PrimitiveTopologyType::Point,
+            2 => larp_gpu_abi::PrimitiveTopologyType::Line,
+            3 | 19 | 32 => larp_gpu_abi::PrimitiveTopologyType::Triangle,
+            4 => larp_gpu_abi::PrimitiveTopologyType::Patch,
+            _ => larp_gpu_abi::PrimitiveTopologyType::Undefined,
+        };
+        let kind = if mesh.is_some() { "mesh" } else { "graphics" };
+        let ps_bytes: &[u8] = ps_bc.as_ref().map_or(&[], |b| &b.bytes);
+        let fallback_name = super::blobs::name(kind, &[], &[&first_bc.bytes, ps_bytes], &state);
+        let name = match rect_gs.as_ref() {
+            Some(gs) => super::blobs::name("graphics rectangles", &[], &[&first_bc.bytes, ps_bytes, &gs.bytes], &state),
+            None => fallback_name.clone(),
+        };
+        let (vs, ms) = if mesh.is_some() { (None, Some(first_bc)) } else { (Some(first_bc), None) };
+        let mut desc = larp_gpu_abi::GraphicsPipelineDesc {
+            vs,
+            ms,
+            ps: ps_bc,
+            gs: rect_gs,
+            stage0_schema,
+            ps_schema,
+            blend: host_blend_abi(&g.blend, &g.targets),
+            sample_mask,
+            rasterizer: g.rasterizer,
+            depth_stencil: g.depth1(depth_bounds),
+            input_layout: if mesh.is_some() {
+                Vec::new()
+            } else {
+                let sems = first_spv.as_deref().map_or(&[][..], |s| &s.input_semantics[..]);
+                match_input_layout(&g.inputs, sems)
+            },
+            strip_cut: g.strip_cut,
+            topology_type,
+            rt_formats: g.targets,
+            dsv_format: g.depth_format,
+            sample_desc: g.samples,
+            quad_mask: quad.then_some(0xff),
+            cache_key: hash_key(&name),
+        };
+        let mut made = super::blobs::pipeline(&name, kind, || backend.create_graphics_pipeline(&desc));
+        if made.is_err() && !super::blobs::passed_over() && desc.gs.is_some() {
+            tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
+            backend.flush_debug_messages();
+            desc.gs = None;
+            desc.cache_key = hash_key(&fallback_name);
+            made = super::blobs::pipeline(&fallback_name, kind, || backend.create_graphics_pipeline(&desc));
+        }
+        let id = match made {
+            Ok(id) => id,
+            Err(_) if super::blobs::passed_over() => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, kind, "host pipeline: refused");
+                backend.flush_debug_messages();
+                return None;
+            }
+        };
+        backend.set_pipeline_debug_name(id, &format!("{shaders:?}"));
+        Some(HostPipeline {
+            compute: false,
+            mesh: mesh.is_some(),
+            id,
+            stages: bound,
+            name: format!("{shaders:?}"),
+            slots: if mesh.is_some() { 0 } else { g.slots() },
+            inputs: if mesh.is_some() { Vec::new() } else { g.elements() },
+            rects: desc.gs.is_some(),
+            state: String::new(),
+            samples: g.samples.count.max(1),
+            sample_mask: g.sample_mask,
+            quad_stage: quad_stage_added,
+            card_name: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn warm_graphics(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> bool {
+        let _zone = larp_tracy::zone!("host pipeline warm", "{shaders:?}");
+        let find = |stage| shaders.iter().find(|s| s.stage == stage);
+        if shaders.iter().any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh")) {
+            return false;
+        }
+        let mesh = find("mesh");
+        let Some(host) = host() else { return false };
+        let backend = host.backend();
+        let caps = host.caps();
+        if mesh.is_some() && !caps.mesh_shaders {
+            return false;
+        }
+        let Some(g) = g else { return false };
+        let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+        let (first_shader, first_stage) = match (mesh, find("vertex")) {
+            (Some(ms), _) => (ms, larp_gpu_abi::ShaderStage::Mesh),
+            (None, Some(vs)) => (vs, larp_gpu_abi::ShaderStage::Vertex),
+            (None, None) => return false,
+        };
+        let Some(first_tr) = first_shader.translated() else { return false };
+        let Some((first_bc, first_spv)) = spirv_bytecode(first_shader, first_tr, first_stage, false) else {
+            return false;
+        };
+        let stage0_schema = stage_schema_warm(&first_tr.host, 1);
+        let (ps_bc, ps_spv, ps_schema) = if let Some(ps) = find("pixel") {
+            let Some(ps_tr) = (if quad { ps.quad_translated() } else { ps.translated() }) else {
+                return false;
+            };
+            let Some((bc, spv)) = spirv_bytecode(ps, ps_tr, larp_gpu_abi::ShaderStage::Pixel, quad) else {
+                return false;
+            };
+            let schema = stage_schema_warm(&ps_tr.host, 5);
+            (Some(bc), spv, schema)
+        } else if quad {
+            match larp_shader::emit_spirv::quad_mask_ps_spirv(&first_shader.container) {
+                Ok(spv) => {
+                    let bc = larp_gpu_abi::ShaderBytecode {
+                        target: larp_gpu_abi::ShaderTarget::Spirv,
+                        stage: larp_gpu_abi::ShaderStage::Pixel,
+                        bytes: Arc::from(spv.spirv_bytes()),
+                        hash: first_bc.hash ^ 0x51a4_0001,
+                        required_subgroup_size: spv.required_subgroup_size,
+                    };
+                    (Some(bc), None, larp_gpu_abi::StageBindingSchema::default())
+                }
+                Err(_) => (None, None, larp_gpu_abi::StageBindingSchema::default()),
+            }
+        } else {
+            (None, None, larp_gpu_abi::StageBindingSchema::default())
+        };
+        let rect_gs = if mesh.is_none() && g.topology == RECTANGLES as u32 {
+            first_spv.as_deref().and_then(|vs_spv| {
+                larp_shader::emit_spirv::rect_list_gs_for_spirv(vs_spv, ps_spv.as_deref()).ok().map(|words| {
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let h = blake3::hash(&bytes);
+                    let hash = u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap_or_default());
+                    larp_gpu_abi::ShaderBytecode {
+                        target: larp_gpu_abi::ShaderTarget::Spirv,
+                        stage: larp_gpu_abi::ShaderStage::Geometry,
+                        bytes: Arc::from(bytes),
+                        hash,
+                        required_subgroup_size: None,
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        let topology_type = match g.topology {
+            1 => larp_gpu_abi::PrimitiveTopologyType::Point,
+            2 => larp_gpu_abi::PrimitiveTopologyType::Line,
+            3 | 19 | 32 => larp_gpu_abi::PrimitiveTopologyType::Triangle,
+            4 => larp_gpu_abi::PrimitiveTopologyType::Patch,
+            _ => larp_gpu_abi::PrimitiveTopologyType::Undefined,
+        };
+        let (vs, ms) = if mesh.is_some() { (None, Some(first_bc)) } else { (Some(first_bc), None) };
+        let mut desc = larp_gpu_abi::GraphicsPipelineDesc {
+            vs,
+            ms,
+            ps: ps_bc,
+            gs: rect_gs,
+            stage0_schema,
+            ps_schema,
+            blend: larp_gpu_abi::BlendDesc {
+                alpha_to_coverage_enable: g.blend.alpha_to_coverage_enable,
+                ..Default::default()
+            },
+            sample_mask,
+            rasterizer: g.rasterizer,
+            depth_stencil: Default::default(),
+            input_layout: Vec::new(),
+            strip_cut: g.strip_cut,
+            topology_type,
+            rt_formats: g.targets,
+            dsv_format: g.depth_format,
+            sample_desc: g.samples,
+            quad_mask: quad.then_some(0xff),
+            cache_key: 0,
+        };
+        if backend.warm_graphics_pipeline(&desc).is_ok() {
+            return true;
+        }
+        if desc.gs.is_some() {
+            desc.gs = None;
+            return backend.warm_graphics_pipeline(&desc).is_ok();
+        }
+        false
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::parse_spirv_local_size;
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn parse_spirv_local_size_finds_execution_mode() {
+        let words = [
+            0x0723_0203,
+            0x0001_0500,
+            0,
+            10,
+            0,
+            (2u32 << 16) | 17,
+            1,
+            (6u32 << 16) | 16,
+            4,
+            17,
+            8,
+            8,
+            1,
+        ];
+        assert_eq!(parse_spirv_local_size(&words_to_bytes(&words)), Some([8, 8, 1]));
+    }
+
+    #[test]
+    fn parse_spirv_local_size_rejects_invalid_or_missing() {
+        assert_eq!(parse_spirv_local_size(&[]), None);
+        let bad_magic = [0x1234_5678u32, 0, 0, 0, 0, (6u32 << 16) | 16, 4, 17, 8, 8, 1];
+        assert_eq!(parse_spirv_local_size(&words_to_bytes(&bad_magic)), None);
+        let no_local_size = [0x0723_0203u32, 0x0001_0500, 0, 10, 0, (2u32 << 16) | 17, 1];
+        assert_eq!(parse_spirv_local_size(&words_to_bytes(&no_local_size)), None);
     }
 }

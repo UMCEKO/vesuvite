@@ -54,11 +54,23 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::BufferId;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
+
+#[cfg(windows)]
+type CardBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type CardBuffer = BufferId;
+#[cfg(windows)]
+type HostBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostBuffer = crate::host::OwnedBuffer;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +199,7 @@ pub struct Region {
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
 struct Queued {
-    buffer: ID3D12Resource,
+    buffer: HostBuffer,
     offset: u64,
     arena: Option<usize>,
     at: u64,
@@ -445,7 +457,7 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
 
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made.
-pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
+pub(crate) fn card_buffer() -> Option<(CardBuffer, u64, u64)> {
     let feed = feed();
     let heap = feed.heap.as_ref()?;
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))

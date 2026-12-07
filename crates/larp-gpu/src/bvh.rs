@@ -100,7 +100,7 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 /// stream, info)`: `info` (result, scratch and update scratch sizes, 24 bytes) is the host's
 /// answer for the D3D12 inputs at `inputs` (`crate::rt`), or without host ray tracing the
 /// DLL's own.
-pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
+pub extern "win64" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
     match crate::rt::prebuild(inputs as u64, stream as u64) {
         Some(sizes) if !info.is_null() => {
@@ -111,7 +111,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
         None => {
             // SAFETY: the DLL's function as the title's import was bound (set before any call
             // reaches this hook), called as the title calls it.
-            let console: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
+            let console: extern "win64" fn(usize, *const u8, *const u8, *mut u8) =
                 unsafe { std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire)) };
             console(this, inputs, stream, info);
         }
@@ -120,7 +120,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 
 /// In place of `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(
 /// list, count, descs)`: the host structures alone.
-pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
+pub extern "win64" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
     crate::rt::built(list, count, descs);
 }
@@ -129,7 +129,7 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// list, count, descs, cpu addresses of the sources)`: the host structures alone. The DLL's
 /// call is an HRESULT (E_INVALIDARG for a source that is not dehydrated); the host
 /// build does not read the source, and answers S_OK.
-pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+pub extern "win64" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
     crate::rt::rehydrated(list, count, descs, cpu);
     0
@@ -138,7 +138,7 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// In place of `XboxBvhBuilder::CopyRaytracingAccelerationStructure(list, destination,
 /// source, mode)` (the title compacts with it): the host structures alone (a compaction
 /// compacts the host's).
-pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
+pub extern "win64" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
     crate::rt::copied(list, dest, source, mode);
 }
@@ -200,7 +200,7 @@ fn arena_entry(slot: u64) -> Option<(u64, u64)> {
 pub(crate) fn handed_out(at: u64) -> u64 {
     let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
+    let size: extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
     size(arena, at)
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn handed_out(at: u64) -> u64 {
 pub(crate) fn in_arena(at: u64) -> bool {
     let Some((arena, entry)) = arena_entry(0xC0) else { return false };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
+    let owns: extern "win64" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
     owns(arena, at) != 0
 }
 

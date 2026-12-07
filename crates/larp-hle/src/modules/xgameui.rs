@@ -35,7 +35,7 @@ type This = *const Object;
 static PROFILE: u8 = 0;
 static TEXT: u8 = 0;
 
-extern "system" fn profile_card_async(
+extern "win64" fn profile_card_async(
     _: This,
     block: *mut AsyncBlock,
     _user: *const c_void,
@@ -44,14 +44,14 @@ extern "system" fn profile_card_async(
     tracing::debug!(xuid, "profile card: nothing to show");
     xasync::finished(block, (&raw const PROFILE).cast(), S_OK)
 }
-extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+extern "win64" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
 }
 
 /// The title treats `E_ABORT` as cancelled and goes on; any
 /// other failure as an error.
-extern "system" fn text_entry_async(
+extern "win64" fn text_entry_async(
     _: This,
     block: *mut AsyncBlock,
     title: *const c_char,
@@ -78,7 +78,7 @@ extern "system" fn text_entry_async(
     })
 }
 /// Bytes of the result, its NUL included.
-extern "system" fn text_entry_size(_: This, block: *mut AsyncBlock, out: *mut u32) -> HRESULT {
+extern "win64" fn text_entry_size(_: This, block: *mut AsyncBlock, out: *mut u32) -> HRESULT {
     let mut size = 0;
     let hr = xasync::XAsyncGetResultSize(block, &mut size);
     if hr < 0 {
@@ -86,7 +86,7 @@ extern "system" fn text_entry_size(_: This, block: *mut AsyncBlock, out: *mut u3
     }
     put(out, size as u32)
 }
-extern "system" fn text_entry_result(
+extern "win64" fn text_entry_result(
     _: This,
     block: *mut AsyncBlock,
     size: u32,
@@ -110,6 +110,7 @@ fn limit(typed: &str, max: u32) -> String {
     }
 }
 
+#[cfg(windows)]
 mod dialog {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -218,6 +219,13 @@ mod dialog {
                 _ => 0,
             }
         }
+    }
+}
+
+#[cfg(not(windows))]
+mod dialog {
+    pub(super) fn ask(_title: &str, _description: &str, default: &str, _max: u32) -> Option<String> {
+        (!default.is_empty()).then(|| default.to_owned())
     }
 }
 

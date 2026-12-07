@@ -74,8 +74,8 @@ impl TryFrom<u32> for Request {
     }
 }
 
-type BuildAddress = unsafe extern "system" fn(*mut c_void, *mut UiString, *const Location);
-type AssignString = unsafe extern "system" fn(*mut UiString, *const c_char);
+type BuildAddress = unsafe extern "win64" fn(*mut c_void, *mut UiString, *const Location);
+type AssignString = unsafe extern "win64" fn(*mut UiString, *const c_char);
 
 /// The title's own functions, set once before the pointer is replaced.
 struct Title {
@@ -435,7 +435,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
 /// The UI runtime calls it from any thread that loads a movie. It takes the
 /// [`KEPT`] lock to look up or change an entry, and redraws a movie the
 /// store hands over outside it.
-extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location: *const Location) {
+extern "win64" fn movie_address(this: *mut c_void, out: *mut UiString, location: *const Location) {
     let Some(title) = TITLE.get() else {
         return;
     };
@@ -580,7 +580,7 @@ mod tests {
 
     /// A stand-in for the title's function: the answer is the string its
     /// first argument names.
-    unsafe extern "system" fn build_address(
+    unsafe extern "win64" fn build_address(
         this: *mut c_void,
         out: *mut UiString,
         _: *const Location,
@@ -592,7 +592,7 @@ mod tests {
     static ASSIGNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     /// A stand-in for the title's string assignment: it records the text.
-    unsafe extern "system" fn assign_string(_: *mut UiString, text: *const c_char) {
+    unsafe extern "win64" fn assign_string(_: *mut UiString, text: *const c_char) {
         // SAFETY: the hook passes NUL-terminated text.
         let text = unsafe { CStr::from_ptr(text) }.to_str().unwrap().to_owned();
         ASSIGNED.lock().unwrap().push(text);

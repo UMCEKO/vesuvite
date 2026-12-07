@@ -47,17 +47,37 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{BufferId, HeapId, MemoryKind, MemoryPool};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{HostList, host};
+#[cfg(windows)]
+use crate::host::host;
+use crate::host::HostList;
 use crate::watch::PAGE;
+
+#[cfg(windows)]
+type HostBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostBuffer = BufferId;
+
+#[cfg(windows)]
+type HostHeap = windows::Win32::Graphics::Direct3D12::ID3D12Heap;
+#[cfg(target_os = "linux")]
+type HostHeap = HeapId;
+
+#[cfg(windows)]
+type HostFlags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
+#[cfg(target_os = "linux")]
+type HostFlags = u32;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: HostBuffer,
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
-    host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
+    host_shape: std::sync::OnceLock<(u64, HostFlags)>,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -141,12 +161,12 @@ pub(crate) struct Shadow {
 /// The host heap a copy's buffer is placed over, whole, and the buffers
 /// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
 struct Lines {
-    heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    heap: HostHeap,
     /// The heap's bytes: the copy's buffer's.
     bytes: u64,
     /// By line: the buffer from that line to the heap's end. Made at the
     /// first view that needs the line and kept while the copy stands.
-    made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    made: Mutex<Vec<(u64, HostBuffer)>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -155,12 +175,12 @@ struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    staging: HostBuffer,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: Mutex<Option<HostBuffer>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -260,15 +280,21 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+fn card_for(size: u64) -> Option<HostBuffer> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
     }
-    let host = host()?;
-    if !host.card_ready() {
-        return None;
-    }
+    #[cfg(windows)]
+    let host = {
+        let h = host()?;
+        if !h.card_ready() {
+            return None;
+        }
+        h
+    };
+    #[cfg(target_os = "linux")]
+    let backend = crate::backend::backend()?;
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -278,7 +304,10 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
+    #[cfg(windows)]
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
+    #[cfg(target_os = "linux")]
+    let buffer = backend.create_buffer(MemoryKind::Card, MemoryPool::Copies, size, true, false).ok();
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -368,8 +397,11 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+fn window_mapped_for(size: u64) -> Option<(HostBuffer, *mut u8)> {
+    #[cfg(windows)]
     let host = host()?;
+    #[cfg(target_os = "linux")]
+    let backend = crate::backend::backend()?;
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
@@ -378,7 +410,18 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    #[cfg(windows)]
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
+    #[cfg(target_os = "linux")]
+    let made = backend.create_buffer(MemoryKind::CardMapped, MemoryPool::Copies, size, true, false).ok().and_then(|buf| {
+        match backend.buffer_mapped_ptr(buf) {
+            Some(ptr) => Some((buf, ptr)),
+            None => {
+                backend.destroy_buffer(buf);
+                None
+            }
+        }
+    });
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
@@ -1378,8 +1421,46 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            let before = card.before.get_mut().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = before.take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                #[cfg(target_os = "linux")]
+                if let Some(h) = crate::host::host() {
+                    h.retire_buffer(b);
+                } else if let Some(backend) = crate::backend::backend() {
+                    backend.destroy_buffer(b);
+                }
+                #[cfg(windows)]
+                drop(b);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(h) = crate::host::host() {
+                h.retire_buffer(card.staging);
+            } else if let Some(backend) = crate::backend::backend() {
+                backend.destroy_buffer(card.staging);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let retire = |buf| {
+                if let Some(h) = crate::host::host() {
+                    h.retire_buffer(buf);
+                } else if let Some(backend) = crate::backend::backend() {
+                    backend.destroy_buffer(buf);
+                }
+            };
+            if let Some(lines) = &mut self.lines {
+                for (_, buf) in lines.made.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                    retire(buf);
+                }
+                retire(self.buffer);
+                if let Some(h) = crate::host::host() {
+                    h.retire_heap(lines.heap);
+                } else if let Some(backend) = crate::backend::backend() {
+                    backend.destroy_heap(lines.heap);
+                }
+            } else {
+                retire(self.buffer);
             }
         }
     }
@@ -1720,15 +1801,25 @@ impl Shadow {
     /// The host buffer's bytes and its creation flags: what every buffer
     /// view made on it is bounded and typed by. Asked of the host once, a
     /// call into it otherwise at every view.
-    pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
+    pub(crate) fn host_shape(&self) -> (u64, HostFlags) {
         *self.host_shape.get_or_init(|| {
-            // SAFETY: a live buffer.
-            let d = unsafe { self.buffer.GetDesc() };
-            (d.Width, d.Flags)
+            #[cfg(windows)]
+            {
+                // SAFETY: a live buffer.
+                let d = unsafe { self.buffer.GetDesc() };
+                (d.Width, d.Flags)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                crate::backend::backend().map_or((self.len, 0), |b| {
+                    let d = b.buffer_desc(self.buffer);
+                    (d.width, d.flags)
+                })
+            }
         })
     }
 
-    fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+    fn new(buffer: HostBuffer, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -1771,9 +1862,11 @@ impl Shadow {
     /// on 64 KiB), and the copy is memory the GPU owns, as
     /// [`Shadow::owned_copy`]'s, with no page of it noted and not counted
     /// with the copies.
-    pub(crate) fn pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
-        // SAFETY: a live buffer.
+    pub(crate) fn pieces(buffer: HostBuffer, start: u64, len: u64) -> Shadow {
+        #[cfg(windows)]
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        #[cfg(target_os = "linux")]
+        let gpu = crate::backend::backend().map_or(0, |b| b.buffer_gpu_address(buffer));
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;
@@ -1801,20 +1894,42 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
-            }
-            buffer
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        #[cfg(windows)]
+        let (buffer, gpu) = {
+            let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+                let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            });
+            let buffer = match pooled {
+                Some(buffer) => buffer,
+                None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+            };
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            (buffer, gpu)
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        #[cfg(target_os = "linux")]
+        let (buffer, gpu) = {
+            let backend = crate::backend::backend()?;
+            let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+                let buffer = backend.create_placed_buffer(heap, offset, size, true).ok();
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            });
+            let buffer = match pooled {
+                Some(buffer) => buffer,
+                None => backend.create_buffer(MemoryKind::Card, MemoryPool::Copies, size, true, false).ok()?,
+            };
+            backend.set_buffer_debug_name(buffer, &format!("title memory {start:#x}+{len:#x}, the GPU's"));
+            let gpu = backend.buffer_gpu_address(buffer);
+            (buffer, gpu)
+        };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
@@ -1859,10 +1974,29 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
-        crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        #[cfg(windows)]
+        let (buffer, heap, gpu) = {
+            let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            (buffer, heap, gpu)
+        };
+        #[cfg(target_os = "linux")]
+        let (buffer, heap, gpu) = {
+            let backend = crate::backend::backend()?;
+            let heap = backend.create_heap(MemoryKind::Card, MemoryPool::FedHeap, size, false).ok()?;
+            let Ok(buffer) = backend.create_placed_buffer(heap, 0, size, true) else {
+                backend.destroy_heap(heap);
+                return None;
+            };
+            backend.set_buffer_debug_name(
+                buffer,
+                &format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"),
+            );
+            let gpu = backend.buffer_gpu_address(buffer);
+            (buffer, heap, gpu)
+        };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -1909,7 +2043,7 @@ impl Shadow {
     /// place in: its views off its elements are left null. Unordered views
     /// off an element are not made here at all (`crate::descriptor::host`
     /// `buffer_uav`).
-    pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(HostBuffer, u64, u64)> {
         let lines = self.lines.as_ref()?;
         if element == 0 {
             return None;
@@ -1928,10 +2062,24 @@ impl Shadow {
         if let Some(buffer) = made.iter().find(|m| m.0 == k) {
             return Some((buffer.1.clone(), offset - from, bytes));
         }
-        let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
-        crate::host::name(&buffer, || {
-            format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
-        });
+        #[cfg(windows)]
+        let buffer = {
+            let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
+            crate::host::name(&buffer, || {
+                format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
+            });
+            buffer
+        };
+        #[cfg(target_os = "linux")]
+        let buffer = {
+            let backend = crate::backend::backend()?;
+            let buffer = backend.create_placed_buffer(lines.heap, from, bytes, true).ok()?;
+            backend.set_buffer_debug_name(
+                buffer,
+                &format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element"),
+            );
+            buffer
+        };
         tracing::debug!(
             "fed graphics heap: a buffer of {} MB placed at {from:#x} of its host heap of {} MB for typed buffer views of \
              {element}-byte elements on its element grid",
@@ -1979,10 +2127,22 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        #[cfg(windows)]
+        let (buffer, gpu) = {
+            let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            (buffer, gpu)
+        };
+        #[cfg(target_os = "linux")]
+        let (buffer, gpu) = {
+            let backend = crate::backend::backend()?;
+            let buffer = backend.create_buffer(MemoryKind::Card, MemoryPool::Copies, size, true, false).ok()?;
+            backend.set_buffer_debug_name(buffer, &format!("buffer object {start:#x}+{len:#x}, uploaded"));
+            let gpu = backend.buffer_gpu_address(buffer);
+            (buffer, gpu)
+        };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -2950,7 +3110,7 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(&HostBuffer, Option<HostBuffer>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((&card.staging, before, card.size))
@@ -2961,7 +3121,7 @@ impl Shadow {
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<HostBuffer>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };
@@ -3560,7 +3720,7 @@ pub(crate) enum Upload {
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
-    pub(crate) upload: ID3D12Resource,
+    pub(crate) upload: crate::staging::HostBuffer,
     pub(crate) offset: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
@@ -3781,7 +3941,6 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     buffers()
         .range(..=(address, usize::MAX))
         .rev()
-        .take(64)
         .find(|(_, e)| e.end > address)
         .map(|(k, e)| (k.0, e.end - k.0))
 }
@@ -3861,15 +4020,30 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    static ZEROS: std::sync::OnceLock<Option<(HostBuffer, u64)>> = std::sync::OnceLock::new();
     ZEROS
         .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
+            #[cfg(windows)]
+            {
+                // A committed resource starts zeroed.
+                let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+                crate::host::name(&buffer, || "zeros for views at a null address".into());
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                Some((buffer, gpu))
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let backend = crate::backend::backend()?;
+                let buffer = backend.create_buffer(MemoryKind::Shared, MemoryPool::Copies, NULL_PAGE, false, false).ok()?;
+                if let Some(ptr) = backend.buffer_mapped_ptr(buffer) {
+                    // SAFETY: fresh mapped buffer of NULL_PAGE bytes.
+                    unsafe { std::ptr::write_bytes(ptr, 0, NULL_PAGE as usize) };
+                }
+                backend.set_buffer_debug_name(buffer, "zeros for views at a null address");
+                let gpu = backend.buffer_gpu_address(buffer);
+                Some((buffer, gpu))
+            }
         })
         .as_ref()
         .map(|z| z.1)
@@ -3908,10 +4082,9 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
     );
 }
 
-/// The innermost title buffer holding `[address, end)`: as [`lookup`]
-/// finds it, among the 64 that start at or below `address`.
+/// The innermost title buffer holding `[address, end)`.
 fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+    map.range(..=(address, usize::MAX)).rev().find(|(_, e)| e.end >= end).map(|(k, _)| *k)
 }
 
 /// The outermost registered title buffer of the graphics heap that holds
@@ -3938,7 +4111,7 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
     let mut from = None;
     let mut passed = 0;
-    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
+    for (k, e) in map.range(..=(address, usize::MAX)).rev() {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
             let until = map
@@ -4439,11 +4612,31 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
-    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    #[cfg(windows)]
+    let (buffer, data) = {
+        let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+        crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+        (buffer, data)
+    };
+    #[cfg(target_os = "linux")]
+    let (buffer, data) = {
+        let backend = crate::backend::backend()?;
+        let buffer = backend.create_buffer(MemoryKind::Shared, MemoryPool::Copies, size, true, false).ok()?;
+        let Some(data) = backend.buffer_mapped_ptr(buffer) else {
+            backend.destroy_buffer(buffer);
+            return None;
+        };
+        backend.set_buffer_debug_name(buffer, &format!("title buffer {start:#x}+{len:#x}"));
+        (buffer, data)
+    };
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
+            #[cfg(windows)]
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+            #[cfg(target_os = "linux")]
+            if let Some(backend) = crate::backend::backend() {
+                backend.set_buffer_debug_name(on_card, &format!("title buffer {start:#x}+{len:#x} on the card"));
+            }
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
             let card = Card {
                 staging: buffer,
@@ -4456,8 +4649,10 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         }
         None => (buffer, None),
     };
-    // SAFETY: a live buffer.
+    #[cfg(windows)]
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    #[cfg(target_os = "linux")]
+    let gpu = crate::backend::backend().map_or(0, |b| b.buffer_gpu_address(buffer));
     if len >= 16 << 20 {
         tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a large buffer's made");
     } else {
@@ -4482,7 +4677,7 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
     // registered buffer and ends beyond it.
     #[cfg(feature = "diagnostics")]
     let crossing = crate::bufobj::counts_miss(address as usize).then(|| {
-        map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address)
+        map.range(..=(address, usize::MAX)).rev().any(|(k, e)| k.0 <= address && e.end > address)
     });
     drop(map);
     // An ask in the first 64 KiB, which nothing maps (one run: a window
@@ -4617,11 +4812,35 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+        None => {
+            #[cfg(windows)]
+            {
+                host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let backend = crate::backend::backend()?;
+                let buffer = backend.create_buffer(MemoryKind::Shared, MemoryPool::Copies, len, true, false).ok()?;
+                let Some(data) = backend.buffer_mapped_ptr(buffer) else {
+                    backend.destroy_buffer(buffer);
+                    return None;
+                };
+                (buffer, data)
+            }
+        }
     };
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    #[cfg(windows)]
+    let gpu = {
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        unsafe { buffer.GetGPUVirtualAddress() }
+    };
+    #[cfg(target_os = "linux")]
+    let gpu = {
+        let backend = crate::backend::backend()?;
+        backend.set_buffer_debug_name(buffer, &format!("title memory {start:#x}+{len:#x}"));
+        backend.buffer_gpu_address(buffer)
+    };
     tracing::trace!(
         start = format_args!("{start:#x}"),
         len,

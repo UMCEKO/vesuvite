@@ -11,7 +11,7 @@ use crate::{HleExport, HleModule};
 
 /// Device creation; first hands the device the title's general allocator
 /// (`XMemAlloc`, which honours the title's hooks) for resource memory.
-extern "system" fn create_device(
+extern "win64" fn create_device(
     adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -25,12 +25,9 @@ extern "system" fn create_device(
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
 fn host_gpu_failed(what: &str) -> ! {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     larp_loader::log_crash(&format!("larp: host GPU failure: {what}"));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
-    // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
-    unreachable!("the process has ended")
+    crate::os::sys::terminate_current_process(DXGI_ERROR_DEVICE_REMOVED)
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a

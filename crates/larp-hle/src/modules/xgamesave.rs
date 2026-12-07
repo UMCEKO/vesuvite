@@ -540,8 +540,8 @@ fn names(names: *const *const c_char, count: u32) -> Option<Vec<String>> {
 }
 
 type This = *const Object;
-type ContainerCallback = extern "system" fn(*const ContainerInfo, *mut c_void) -> bool;
-type BlobCallback = extern "system" fn(*const BlobInfo, *mut c_void) -> bool;
+type ContainerCallback = extern "win64" fn(*const ContainerInfo, *mut c_void) -> bool;
+type BlobCallback = extern "win64" fn(*const BlobInfo, *mut c_void) -> bool;
 
 #[repr(C)]
 pub struct ContainerInfo {
@@ -605,7 +605,7 @@ static DELETE: u8 = 0;
 static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
-extern "system" fn initialize_async(
+extern "win64" fn initialize_async(
     _: This,
     _user: *const c_void,
     config: *const c_char,
@@ -620,18 +620,18 @@ extern "system" fn initialize_async(
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
-extern "system" fn initialize_result(
+extern "win64" fn initialize_result(
     _: This,
     block: *mut AsyncBlock,
     out: *mut *mut Provider,
 ) -> HRESULT {
     xasync::result(block, (&raw const INIT).cast(), out)
 }
-extern "system" fn close_provider(_: This, provider: *mut Provider) {
+extern "win64" fn close_provider(_: This, provider: *mut Provider) {
     take(provider);
 }
 
-extern "system" fn quota_async(
+extern "win64" fn quota_async(
     _: This,
     provider: *const Provider,
     block: *mut AsyncBlock,
@@ -641,11 +641,11 @@ extern "system" fn quota_async(
         .map(|p| xasync::bytes(p.remaining() as i64));
     xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
 }
-extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
+extern "win64" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
 }
 
-extern "system" fn delete_async(
+extern "win64" fn delete_async(
     _: This,
     provider: *const Provider,
     name: *const c_char,
@@ -658,14 +658,14 @@ extern "system" fn delete_async(
     };
     xasync::finished(block, (&raw const DELETE).cast(), hr)
 }
-extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+extern "win64" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const DELETE).cast(), 0, none, none.cast())
 }
 
 /// Reports the container if it exists; a missing one is no error, the
 /// callback just does not run.
-extern "system" fn container_info(
+extern "win64" fn container_info(
     _: This,
     provider: *const Provider,
     name: *const c_char,
@@ -682,7 +682,7 @@ extern "system" fn container_info(
     S_OK
 }
 
-extern "system" fn enumerate_containers(
+extern "win64" fn enumerate_containers(
     _: This,
     provider: *const Provider,
     context: *mut c_void,
@@ -696,7 +696,7 @@ extern "system" fn enumerate_containers(
 }
 
 /// The container exists once an update to it is submitted.
-extern "system" fn create_container(
+extern "win64" fn create_container(
     _: This,
     provider: *const Provider,
     name: *const c_char,
@@ -710,11 +710,11 @@ extern "system" fn create_container(
     }
     put(out, give(p.container(&name)))
 }
-extern "system" fn close_container(_: This, container: *mut Container) {
+extern "win64" fn close_container(_: This, container: *mut Container) {
     take(container);
 }
 
-extern "system" fn enumerate_blobs(
+extern "win64" fn enumerate_blobs(
     _: This,
     container: *const Container,
     prefix: *const c_char,
@@ -743,7 +743,7 @@ extern "system" fn enumerate_blobs(
     S_OK
 }
 
-extern "system" fn read_blobs(
+extern "win64" fn read_blobs(
     _: This,
     container: *const Container,
     blob_names: *const *const c_char,
@@ -771,7 +771,7 @@ extern "system" fn read_blobs(
 
 /// Read at once; the result holds the layout with pointers relative to the
 /// title's buffer, fixed up when the title takes it.
-extern "system" fn read_async(
+extern "win64" fn read_async(
     _: This,
     container: *const Container,
     blob_names: *const *const c_char,
@@ -784,7 +784,7 @@ extern "system" fn read_async(
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
 }
-extern "system" fn read_result(
+extern "win64" fn read_result(
     _: This,
     block: *mut AsyncBlock,
     size: usize,
@@ -820,7 +820,7 @@ extern "system" fn read_result(
     put(count, blobs as u32)
 }
 
-extern "system" fn create_update(
+extern "win64" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
@@ -839,11 +839,11 @@ extern "system" fn create_update(
         }),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "win64" fn close_update(_: This, update: *mut Update) {
     take(update);
 }
 
-extern "system" fn write_blob(
+extern "win64" fn write_blob(
     _: This,
     update: *mut Update,
     name: *const c_char,
@@ -870,7 +870,7 @@ extern "system" fn write_blob(
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "win64" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
@@ -881,11 +881,11 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+extern "win64" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
-extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+extern "win64" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
 }

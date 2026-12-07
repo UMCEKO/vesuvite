@@ -29,7 +29,7 @@
 // translation's (README "The one rule"): user data b0 space0, 8 dwords (4: table 0, 5: table 1); t252, t253
 // space1; samplers s0-s3 (table 0 +0x340's, +0x300's, +0x320's, +0x400's); views from the heap typed as the
 // translation's handles at the slots it reads, with its clamps (min 999999; a constant view per README
-// "Descriptors"; the light grid a Texture3D<float4> read as .x's bits). The light loops' console code:
+// "Descriptors"; the light grid a Texture3D<uint4>). The light loops' console code:
 // 0xe14-0x10b0 and 0x10c8-0x1368.
 //
 // Each table slot is read from its list (t252) once, and each constant of table 0 +0xca0 once: the table's
@@ -97,8 +97,6 @@
 //   as a multiply and an add;
 // - the 8 bytes a cell of the store's buffer are the translation's stride for the view; the console's
 //   idxen store takes the stride from the descriptor, which the listing does not show;
-// - the light grid (table 0 +0x740) is a Texture3D<float4> whose .x is read as a word, as the translation
-//   types it; the console's image_load gives the word itself.
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
 
@@ -297,7 +295,7 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     Texture3D<float4> tex300 = ResourceDescriptorHeap[table_slot(table0, 0x300u)];
     Texture2D<float4> tex320 = ResourceDescriptorHeap[table_slot(table0, 0x320u)];
     Texture2D<float4> tex400 = ResourceDescriptorHeap[table_slot(table0, 0x400u)];
-    Texture3D<float4> tex740 = ResourceDescriptorHeap[table_slot(table0, 0x740u)];
+    Texture3D<uint4> tex740 = ResourceDescriptorHeap[table_slot(table0, 0x740u)];
     Buffer<float4> colours = ResourceDescriptorHeap[table_slot(table0, 0xa0u)];
 
     // 0x40-0x9c: the cell (group 4 x 4 x 4) and its position.
@@ -467,8 +465,8 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
                 precise float fly = fmin_t(s92, float(uint(mul_legacy(egrid.x, gyn))));
                 precise float flz = fmin_t(s92, float(uint(mul_legacy(egrid.x, gzn)))) * 2.0f;
                 uint lx = uint(flx), ly = uint(fly), lz = uint(flz);
-                m0 = asuint(tex740.Load(int4(uint3(lx, ly, lz), 0)).x);        // 0xe14
-                m1 = asuint(tex740.Load(int4(uint3(lx, ly, lz + 1u), 0)).x);   // 0x10c8
+                m0 = tex740.Load(int4(uint3(lx, ly, lz), 0)).x;        // 0xe14
+                m1 = tex740.Load(int4(uint3(lx, ly, lz + 1u), 0)).x;   // 0x10c8
             }
 
             // The meeting: the ORs of 0xe20-0xe68 and 0x10d4-0x111c, and the march's own test over the wave

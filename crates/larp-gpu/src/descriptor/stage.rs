@@ -128,6 +128,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::A
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
@@ -163,28 +164,20 @@ impl<T> std::ops::Deref for Apart<T> {
 }
 
 struct Heap {
-    /// Held for its slots.
+    #[cfg(windows)]
     _heap: ID3D12DescriptorHeap,
+    #[cfg(windows)]
     cpu: usize,
+    #[cfg(windows)]
     step: usize,
-    /// The heap's slot of staging slot 0 (the region's first slot in the
-    /// shader-visible view heap), and how many staging slots there are.
+    #[cfg(target_os = "linux")]
+    handle: larp_gpu_abi::DescHeapHandle,
     base: u32,
     slots: u32,
-    /// Slots never handed out start here.
     next: Apart<AtomicU32>,
-    /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
-    /// Slots given back.
     free: Apart<Mutex<Vec<u32>>>,
-    /// Of each staging slot, the serial of the set of views of per-frame
-    /// memory ([`FrameSet`]) that has it while the view there stands; 0:
-    /// none (a slot of a kept view, a free one, or a view a change met).
     owner: Box<[AtomicU64]>,
-    /// Of each staging slot, the view of per-frame memory a set made there
-    /// ([`FrameSet::add`], stored before the owner): what a record that
-    /// carries the slot is found by while its owner is the record's set.
-    /// Null once the slot went back.
     framed: Box<[AtomicPtr<Framed>]>,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -201,6 +194,7 @@ static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 /// apart) hold the staged views; its table of raw view shifts is
 /// `shifts`. The first view heap made gives them; a later one is told
 /// nothing.
+#[cfg(windows)]
 pub(crate) fn use_region(
     heap: &ID3D12DescriptorHeap,
     cpu: usize,
@@ -226,37 +220,59 @@ pub(crate) fn use_region(
     }
 }
 
-/// Whether `heap` is the view heap that holds the staged views.
+#[cfg(target_os = "linux")]
+pub(crate) fn use_region(
+    handle: larp_gpu_abi::DescHeapHandle,
+    base: u32,
+    slots: u32,
+    shifts: Option<Arc<super::host::Shifts>>,
+) {
+    let made = REGION.set(Heap {
+        handle,
+        next: Apart(AtomicU32::new(0)),
+        shifts,
+        free: Apart(Mutex::new(Vec::new())),
+        base,
+        slots,
+        owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+        framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
+    });
+    if made.is_err() {
+        tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
     REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn region_in(handle: larp_gpu_abi::DescHeapHandle) -> bool {
+    REGION.get().is_some_and(|r| r.handle == handle)
 }
 
 fn heap() -> Option<&'static Heap> {
     REGION.get()
 }
 
-/// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
-/// bits per slot); none outside the region.
 pub(crate) fn numbered(index: u32) -> Option<usize> {
     let heap = heap()?;
     index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
 }
 
-/// Where staging slot `slot` is.
+#[cfg(windows)]
 fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
 }
 
-/// A host view in a staging slot, with the host resource it shows. Its
-/// slot is given back and its resource let go when its kept view is
-/// dropped, which only the order of lists does ([`retire`]).
 pub(crate) struct Staged {
     slot: u32,
-    /// The slot's index in its heap.
     index: u32,
+    #[cfg(windows)]
     resource: Option<ID3D12Resource>,
-    /// Diagnostics: what its making noted (`crate::nullviews::last`), for
-    /// the stages that read it.
+    #[cfg(target_os = "linux")]
+    resource: super::host::Kept,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -298,8 +314,10 @@ unsafe impl Sync for FrameSet {}
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
+    #[cfg(windows)]
     resources: Vec<ID3D12Resource>,
-    /// Its views, by their place in the set (what a record carries).
+    #[cfg(target_os = "linux")]
+    resources: Vec<super::host::KeptResource>,
     framed: Vec<Arc<Framed>>,
 }
 
@@ -330,14 +348,10 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
+    #[cfg(windows)]
     fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
         use windows::core::Interface;
         let slot = framed.slot;
-        // Before it is among the set's views: a change that does not find
-        // it there, or that found its memory outside all the sets' views,
-        // was told before the making's check ([`Mine::frame`]).
-        // (Each only ever moves outward: one that holds the range already
-        // is left unwritten, as nearly every view finds it.)
         if framed.range.0 < FRAMED_FROM.load(SeqCst) {
             FRAMED_FROM.fetch_min(framed.range.0, SeqCst);
         }
@@ -351,6 +365,29 @@ impl FrameSet {
         inner.slots.push(slot);
         if let Some(resource) = resource
             && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
+        {
+            inner.resources.push(resource);
+        }
+        inner.framed.push(framed.clone());
+        (framed, inner.framed.len() as u32 - 1)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn add(&self, heap: &Heap, framed: Framed, resource: super::host::Kept) -> (Arc<Framed>, u32) {
+        let slot = framed.slot;
+        if framed.range.0 < FRAMED_FROM.load(SeqCst) {
+            FRAMED_FROM.fetch_min(framed.range.0, SeqCst);
+        }
+        if framed.range.1 > FRAMED_TO.load(SeqCst) {
+            FRAMED_TO.fetch_max(framed.range.1, SeqCst);
+        }
+        let framed = Arc::new(framed);
+        heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
+        heap.owner[slot as usize].store(self.serial, Release);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.slots.push(slot);
+        if let Some(resource) = resource
+            && !inner.resources.contains(&resource)
         {
             inner.resources.push(resource);
         }
@@ -1718,8 +1755,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
+    #[cfg(windows)]
     let at = cpu(heap, slot);
-    // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
     #[cfg(feature = "diagnostics")]
@@ -1727,21 +1764,24 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         crate::nullviews::clear();
         crate::nullviews::path(crate::nullviews::PATH_LIST);
     }
-    // With the bytes its raw view begins early by, for the slot's entry in
-    // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
+    #[cfg(windows)]
+    let made = super::host::make(&view, at);
+    #[cfg(target_os = "linux")]
+    let made = super::host::make(&view, heap.handle, heap.base + slot);
+    let resource = match made {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
-            #[cfg(feature = "diagnostics")]
+            #[cfg(all(windows, feature = "diagnostics"))]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
             resource
         }
-        // The title's own null view: the host's null view of its kind,
-        // staged like any other.
         None if null => {
+            #[cfg(windows)]
             super::host::null_for(&view, at);
+            #[cfg(target_os = "linux")]
+            super::host::null_for(&view, heap.handle, heap.base + slot);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
             None
         }
@@ -1768,34 +1808,38 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         let class = with_mine(|m| memory_class(&m.heap, range));
         count(N::PlacedClass + class);
     }
-    // The bind path's finds (`drawstat::FINDS`): a buffer view's making
-    // finds its copy, and resolving it below again.
     #[cfg(feature = "diagnostics")]
     if buffer {
         use super::host::drawstat;
         drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
     }
-    // The copy the view reads, as `readable` would resolve it now (after
-    // `stamp`: a change it does not see comes after), if the memory it was
-    // found by lies in `range`, whose changes make the view again (not so
-    // for a view that begins past its buffer's end, found by its own
-    // range).
+    #[cfg(windows)]
     let resolved = match range {
         Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
             .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
             .map(|((copy, at, len), _)| (copy.shared(), at, len)),
         _ => None,
     };
-    // Of a texture view, what a use of it finds it to be, as `readable`
-    // would find it now (after `stamp`, and after its host view made its
-    // host copy): kept if it holds no host resource but the one the view's
-    // own holds.
-    let shows = resource.as_ref().map(windows::core::Interface::as_raw);
-    let texture = if buffer || null { None } else { super::host::texture_use(&view) };
-    let texture = texture.filter(|t| {
-        t.side.twin.is_none()
-            && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
-    });
+    #[cfg(target_os = "linux")]
+    let resolved: Option<Resolved> = None;
+    #[cfg(windows)]
+    let texture = {
+        let shows = resource.as_ref().map(windows::core::Interface::as_raw);
+        let texture = if buffer || null { None } else { super::host::texture_use(&view) };
+        texture.filter(|t| {
+            t.side.twin.is_none()
+                && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let texture = {
+        let shows = match resource {
+            Some(super::host::KeptResource::Image(img)) => Some(img),
+            _ => None,
+        };
+        let texture = if buffer || null { None } else { super::host::texture_use(&view) };
+        texture.filter(|t| t.side.image.is_none_or(|img| Some(img) == shows))
+    };
     let staged = Staged {
         slot,
         index: heap.base + slot,
@@ -1974,13 +2018,17 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        #[cfg(windows)]
+        let made = super::host::make(&view, cpu(heap, slot));
+        #[cfg(target_os = "linux")]
+        let made = super::host::make(&view, heap.handle, heap.base + slot);
+        let Some((resource, shift)) = made else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(windows, feature = "diagnostics"))]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
         }
@@ -1989,10 +2037,12 @@ impl Mine {
             use super::host::drawstat;
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
-        // As for a kept view ([`make_kept`]).
+        #[cfg(windows)]
         let resolved = super::host::buffer_copy_by(&view)
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        #[cfg(target_os = "linux")]
+        let resolved: Option<Resolved> = None;
         let framed = Framed {
             view,
             slot,

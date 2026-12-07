@@ -16,6 +16,7 @@
 //!
 //! In a build without diagnostics the functions are empty.
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
 
 #[cfg(feature = "diagnostics")]
@@ -23,6 +24,7 @@ pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
 
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
 /// of no host object (a null view, a constant view, a structure's).
+#[cfg(windows)]
 #[inline]
 pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
     #[cfg(feature = "diagnostics")]
@@ -31,12 +33,35 @@ pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resou
     let _ = (at, object, by);
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn wrote(at: usize, object: Option<u64>, by: &'static str) {
+    #[cfg(feature = "diagnostics")]
+    on::wrote_raw(at, object.unwrap_or(0) as usize, by);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (at, object, by);
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn wrote_buffer(at: usize, buffer: Option<larp_gpu_abi::BufferId>, by: &'static str) {
+    wrote(at, buffer.map(larp_gpu_abi::BufferId::raw), by);
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn wrote_image(at: usize, image: Option<larp_gpu_abi::ImageId>, by: &'static str) {
+    wrote(at, image.map(larp_gpu_abi::ImageId::raw), by);
+}
+
 #[cfg(feature = "diagnostics")]
 mod on {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+    #[cfg(windows)]
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    #[cfg(windows)]
     use windows::core::Interface;
 
     use crate::host::FastMap;
@@ -143,39 +168,11 @@ mod on {
         format!("a descriptor of another heap at {at:#x}")
     }
 
+    #[cfg(windows)]
     pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {
         let frame = crate::frame::current();
         let raw = object.map_or(0, |o| o.as_raw() as usize);
-        let first = {
-            let mut guard = record();
-            let r = guard.get_or_insert_with(Default::default);
-            if r.stale.remove(&at).is_some() {
-                STALE.store(r.stale.len(), Relaxed);
-                N[N_REWRITTEN].fetch_add(1, Relaxed);
-            }
-            let old = if raw == 0 { r.shown.remove(&at) } else { r.shown.insert(at, Shown { object: raw, by, frame }) };
-            if old.is_some_and(|o| o.object == raw) {
-                return;
-            }
-            if let Some(n) = old.and_then(|o| r.objects.get_mut(&o.object)) {
-                *n = n.saturating_sub(1);
-            }
-            if raw == 0 {
-                return;
-            }
-            match r.objects.get_mut(&raw) {
-                Some(n) => {
-                    *n += 1;
-                    false
-                }
-                None => {
-                    r.objects.insert(raw, 1);
-                    true
-                }
-            }
-        };
-        // The object's first descriptor: its end is told from here on. (The
-        // caller holds the object, so it does not end before this.)
+        let first = track_write(at, raw, by, frame);
         if first && let Some(object) = object {
             // SAFETY: a plain query of a live object.
             let d = unsafe { object.GetDesc() };
@@ -186,6 +183,40 @@ mod on {
                     d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, d.Dimension.0
                 ),
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn wrote_raw(at: usize, raw: usize, by: &'static str) {
+        let _ = track_write(at, raw, by, crate::frame::current());
+    }
+
+    fn track_write(at: usize, raw: usize, by: &'static str, frame: u64) -> bool {
+        let mut guard = record();
+        let r = guard.get_or_insert_with(Default::default);
+        if r.stale.remove(&at).is_some() {
+            STALE.store(r.stale.len(), Relaxed);
+            N[N_REWRITTEN].fetch_add(1, Relaxed);
+        }
+        let old = if raw == 0 { r.shown.remove(&at) } else { r.shown.insert(at, Shown { object: raw, by, frame }) };
+        if old.is_some_and(|o| o.object == raw) {
+            return false;
+        }
+        if let Some(n) = old.and_then(|o| r.objects.get_mut(&o.object)) {
+            *n = n.saturating_sub(1);
+        }
+        if raw == 0 {
+            return false;
+        }
+        match r.objects.get_mut(&raw) {
+            Some(n) => {
+                *n += 1;
+                false
+            }
+            None => {
+                r.objects.insert(raw, 1);
+                true
+            }
         }
     }
 

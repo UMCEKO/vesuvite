@@ -60,7 +60,7 @@ const MASK: Why = "a wave OR over a mask a running lane may be outside";
 
 /// What [`find`] proved.
 #[derive(Debug, Default)]
-pub(super) struct OwnBits {
+pub(crate) struct OwnBits {
     /// Wave ORs (the values their sections leave) a host wave may take over its own lanes.
     pub totals: HashSet<Value>,
     /// VGPR values of those loops that every lane of a host wave holds alike (the bits still
@@ -742,7 +742,7 @@ impl Ctx<'_> {
 
 /// The wave ORs of `p` that only steer a loop over each lane's own bits (see the module
 /// notes).
-pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
+pub(crate) fn find(p: &Program, st: &Structured) -> OwnBits {
     let mut out = OwnBits::default();
     let mut ctx: Option<Ctx> = None;
     for b in 0..p.blocks.len() {

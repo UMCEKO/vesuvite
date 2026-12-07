@@ -23,16 +23,10 @@
 //! windows lists.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-};
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
@@ -93,7 +87,10 @@ const HINTS: [(&CStr, &CStr); 3] = [
 ];
 
 type Gamepad = *mut c_void;
+#[cfg(windows)]
 type Export = unsafe extern "system" fn() -> isize;
+#[cfg(not(windows))]
+type Export = *mut c_void;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
 macro_rules! api {
@@ -120,8 +117,9 @@ api! {
     get_version: c"SDL_GetVersion" => unsafe extern "C" fn() -> c_int,
     set_main_ready: c"SDL_SetMainReady" => unsafe extern "C" fn(),
     set_hint: c"SDL_SetHint" => unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
-    init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
+    init: c"SDL_InitSubSystem" => unsafe extern "C" fn(u32) -> bool,
     quit: c"SDL_Quit" => unsafe extern "C" fn(),
+    quit_subsystem: c"SDL_QuitSubSystem" => unsafe extern "C" fn(u32),
     get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
     free: c"SDL_free" => unsafe extern "C" fn(*mut c_void),
     set_joystick_events_enabled: c"SDL_SetJoystickEventsEnabled" => unsafe extern "C" fn(bool),
@@ -138,9 +136,10 @@ api! {
 }
 
 impl Api {
-    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
-    /// path.
+    #[cfg(windows)]
     fn load() -> Result<(Api, PathBuf), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
         let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
             Some(folder) => PathBuf::from(folder),
             None => std::env::current_exe()
@@ -151,7 +150,6 @@ impl Api {
         };
         let path = folder.join("SDL3.dll");
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
         if module.is_null() {
             return Err(format!(
@@ -161,9 +159,45 @@ impl Api {
             ));
         }
         let api = Api::bind(|name| {
-            // SAFETY: a loaded module and a terminated name.
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }
                 .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
+        })?;
+        Ok((api, path))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load() -> Result<(Api, PathBuf), String> {
+        use std::ffi::CString;
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(folder) = std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
+            candidates.push(PathBuf::from(folder).join("libSDL3.so.0"));
+        }
+        candidates.extend([
+            PathBuf::from("libSDL3.so.0"),
+            PathBuf::from("/usr/lib/libSDL3.so.0"),
+            PathBuf::from("libSDL3.so"),
+        ]);
+        let mut found = None;
+        for path in candidates {
+            let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if !handle.is_null() {
+                found = Some((handle, path));
+                break;
+            }
+        }
+        let Some((handle, path)) = found else {
+            return Err("libSDL3.so.0 not found".into());
+        };
+        let api = Api::bind(|name| {
+            let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+            if sym.is_null() {
+                Err(format!("{} has no {}", path.display(), name.to_string_lossy()))
+            } else {
+                Ok(sym)
+            }
         })?;
         Ok((api, path))
     }
@@ -294,10 +328,12 @@ fn sdl() -> Result<(Api, String), String> {
         }
         if !(api.init)(SDL_INIT_GAMEPAD) {
             let why = api.error();
+            #[cfg(windows)]
             (api.quit)();
+            #[cfg(not(windows))]
+            (api.quit_subsystem)(SDL_INIT_GAMEPAD);
             return Err(format!("SDL's gamepads did not start: {why}"));
         }
-        // Nothing reads SDL's events here: the state is read from the pads.
         (api.set_joystick_events_enabled)(false);
         (api.set_gamepad_events_enabled)(false);
     }
@@ -560,16 +596,21 @@ impl Thread<'_> {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
-        // SAFETY: SDL's call, on the thread that started it.
+        #[cfg(windows)]
         unsafe { (self.api.quit)() };
+        #[cfg(not(windows))]
+        unsafe { (self.api.quit_subsystem)(SDL_INIT_GAMEPAD) };
     }
 }
 
 /// The messages of this thread's windows: any window SDL made on it gets
 /// them here, as an app's event loop would give them.
 fn pump() {
-    // SAFETY: room for a message; a message taken is handed on as is.
+    #[cfg(windows)]
     unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
         let mut message: MSG = std::mem::zeroed();
         while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             TranslateMessage(&message);

@@ -89,13 +89,16 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
     D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap,
     ID3D12Resource,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+#[cfg(windows)]
 use windows::core::Interface;
 
 /// The mark at the start of a list ([`own`]): what the title records before
@@ -156,17 +159,30 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
-/// The timestamps of a list and where they are read.
+#[cfg(windows)]
 struct Stamps {
     heap: ID3D12QueryHeap,
-    /// Room for the heap's timestamps twice: a close reads them back into
-    /// the first half, and a close that measures the read-back
-    /// ([`PROBE_EVERY`]) into the second half first.
     back: ID3D12Resource,
-    /// `back`, mapped for as long as it lives.
     at: *const u64,
-    /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+}
+
+#[cfg(target_os = "linux")]
+struct Stamps {
+    pool: larp_gpu_abi::QueryPoolHandle,
+    back: larp_gpu_abi::BufferId,
+    at: *const u64,
+    count: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Stamps {
+    fn drop(&mut self) {
+        if let Some(backend) = crate::backend::backend() {
+            backend.destroy_buffer(self.back);
+            backend.destroy_query_pool(self.pool);
+        }
+    }
 }
 
 /// A place in a list where its work became another kind.
@@ -219,9 +235,7 @@ impl OnList {
     }
 }
 
-/// A heap of `count` timestamps for a list and its read-back buffer: one
-/// for each mark the list may take, the close's, and the one a close that
-/// measures its read-back takes.
+#[cfg(windows)]
 fn stamps(count: u32) -> Option<Stamps> {
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
@@ -238,7 +252,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         ..Default::default()
     };
     let mut at = std::ptr::null_mut();
-    // SAFETY: plain object creation; a read-back buffer may stay mapped.
+    // SAFETY: plain object creation; read-back buffer stays mapped.
     unsafe {
         device
             .CreateQueryHeap(
@@ -255,6 +269,28 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
+#[cfg(target_os = "linux")]
+fn stamps(count: u32) -> Option<Stamps> {
+    let backend = crate::backend::backend()?;
+    let pool = backend.create_query_pool(larp_gpu_abi::QueryKind::Timestamp, count).ok()?;
+    let Ok(back) = backend.create_buffer(
+        larp_gpu_abi::MemoryKind::ReadBack,
+        larp_gpu_abi::MemoryPool::Diagnostics,
+        u64::from(count) * 8 * 2,
+        false,
+        false,
+    ) else {
+        backend.destroy_query_pool(pool);
+        return None;
+    };
+    let Some(at) = backend.buffer_mapped_ptr(back) else {
+        backend.destroy_buffer(back);
+        backend.destroy_query_pool(pool);
+        return None;
+    };
+    Some(Stamps { pool, back, at: at.cast(), count })
+}
+
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
@@ -266,7 +302,10 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
+        #[cfg(windows)]
         marked(&list.list, &list.zones, key, scope, name());
+        #[cfg(target_os = "linux")]
+        marked(list.list, &list.zones, key, scope, name());
     }
 }
 
@@ -276,9 +315,14 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
-/// A mark of `zones`, the marks of `list`, open.
+#[cfg(windows)]
+type CmdRef<'a> = &'a ID3D12GraphicsCommandList;
+
+#[cfg(target_os = "linux")]
+type CmdRef<'a> = larp_gpu_abi::CmdListHandle;
+
 fn marked(
-    list: &ID3D12GraphicsCommandList,
+    list: CmdRef<'_>,
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
@@ -302,23 +346,29 @@ fn marked(
     }
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
-        // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        #[cfg(windows)]
+        unsafe {
+            list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at)
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(backend) = crate::backend::backend() {
+            backend.cmd_write_timestamp(list, stamps.pool, at);
+        }
     }
     m.marks.push(Mark { scope, name });
 }
 
-/// At the close of `list`, behind everything recorded into it: the last
-/// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
     }
+    #[cfg(windows)]
     close_on(&list.list, &list.zones);
+    #[cfg(target_os = "linux")]
+    close_on(list.list, &list.zones);
 }
 
-/// [`close`] of `list`, whose marks are `zones`.
-fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+fn close_on(list: CmdRef<'_>, zones: &OnList) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -327,11 +377,8 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let Some(stamps) = &m.stamps else {
         return;
     };
-    // One close in so many measures what the read-back takes: the same
-    // read-back first, into the buffer's second half, and a timestamp
-    // behind it. The read-back that counts then takes that timestamp too.
     let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
-    // SAFETY: an open list, its own heap and read-back buffer.
+    #[cfg(windows)]
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
         if probed {
@@ -340,6 +387,32 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
             list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count + 1);
         }
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(backend) = crate::backend::backend() {
+        backend.cmd_write_timestamp(list, stamps.pool, count);
+        if probed {
+            let half = u64::from(stamps.count) * 8;
+            backend.cmd_resolve_query_data(
+                list,
+                stamps.pool,
+                larp_gpu_abi::QueryKind::Timestamp,
+                0,
+                count + 1,
+                stamps.back,
+                half,
+            );
+            backend.cmd_write_timestamp(list, stamps.pool, count + 1);
+        }
+        backend.cmd_resolve_query_data(
+            list,
+            stamps.pool,
+            larp_gpu_abi::QueryKind::Timestamp,
+            0,
+            count + 1 + u32::from(probed),
+            stamps.back,
+            0,
+        );
     }
     (m.closed, m.probed) = (count as usize + 1, probed);
 }
@@ -386,12 +459,7 @@ thread_local! {
 /// used again by the next [`layer`].
 static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 
-/// At the start of `list`, a list of the layer's own, open and recorded
-/// while a submission is prepared on this thread (or, the present's copy,
-/// right before it): its first timestamp, under `name`. `ahead`: the list
-/// goes to the graphics queue at once, ahead of the submission's lists;
-/// else it runs among them. [`layer_close`] takes its last.
-pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+pub(crate) fn layer(list: CmdRef<'_>, ahead: bool, name: &'static str) {
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -399,7 +467,6 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     let mut layer = match spare {
         Some(layer) => layer,
         None => {
-            // One mark, the close's, and a measured read-back's.
             let Some(stamps) = stamps(3) else {
                 return;
             };
@@ -409,28 +476,36 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    #[cfg(windows)]
+    let raw = list.as_raw() as usize;
+    #[cfg(target_os = "linux")]
+    let raw = list.raw() as usize;
+    (layer.list, layer.queue, layer.ahead, layer.at) = (raw, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
     marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
-/// Before `list`, a list of the layer's own that [`layer`] began, is
-/// closed: [`close`] for it.
-pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+pub(crate) fn layer_close(list: CmdRef<'_>) {
     if !on() {
         return;
     }
+    #[cfg(windows)]
     let at = list.as_raw() as usize;
+    #[cfg(target_os = "linux")]
+    let at = list.raw() as usize;
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
-                && times()
-                && let Some(host) = crate::host::host()
-            {
-                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+            if layer.ahead && times() {
+                #[cfg(windows)]
+                if let Some(host) = crate::host::host() {
+                    layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    layer.sent = Sending::now_linux(crate::queues::GRAPHICS);
+                }
             }
         }
     });
@@ -479,13 +554,36 @@ pub(crate) struct Sending {
     behind: u8,
 }
 
+#[cfg(target_os = "linux")]
+fn queue_clock(queue: usize) -> Option<(u64, u64)> {
+    let kind = if queue == crate::queues::COMPUTE {
+        larp_gpu_abi::QueueKind::Compute
+    } else {
+        larp_gpu_abi::QueueKind::Graphics
+    };
+    crate::backend::backend()?.queue_clock(kind)
+}
+
 impl Sending {
-    /// A submission about to go to host queue `queue`.
-    fn now(host: &crate::host::Host, queue: usize) -> Self {
+    fn now(_host: &crate::host::Host, queue: usize) -> Self {
+        static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        #[cfg(windows)]
+        let clock = _host.queue_clock(queue).map_or(0, |(now, _)| now);
+        #[cfg(target_os = "linux")]
+        let clock = queue_clock(queue).map_or(0, |(now, _)| now);
+        Sending {
+            submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
+            clock,
+            behind: WAITS[queue].swap(0, Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn now_linux(queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock: queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
@@ -583,14 +681,21 @@ struct Row {
     synced: Mutex<std::time::Instant>,
 }
 
-/// Host queue `queue`'s row, made at its first use; the profiler is told
-/// the clock's reading again every second.
 fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
     static ROWS: [OnceLock<Option<Row>>; 2] = [const { OnceLock::new() }; 2];
-    let host = crate::host::host()?;
+    let clock = || {
+        #[cfg(windows)]
+        {
+            crate::host::host()?.queue_clock(queue)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            queue_clock(queue)
+        }
+    };
     let row = ROWS[queue]
         .get_or_init(|| {
-            let made = host.queue_clock(queue).and_then(|(now, hz)| {
+            let made = clock().and_then(|(now, hz)| {
                 let name = ["card: graphics queue", "card: compute queue"][queue];
                 larp_tracy::CardRow::new(name, now as i64, (1e9 / hz.max(1) as f64) as f32)
             });
@@ -602,7 +707,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
         .as_ref()?;
     let mut synced = row.synced.lock().unwrap_or_else(|e| e.into_inner());
     if synced.elapsed().as_secs() >= 1
-        && let Some((now, _)) = host.queue_clock(queue)
+        && let Some((now, _)) = clock()
     {
         row.row.sync(now as i64);
         *synced = std::time::Instant::now();
@@ -840,7 +945,10 @@ pub(crate) fn report() {
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
+        #[cfg(windows)]
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        #[cfg(target_os = "linux")]
+        let hz = queue_clock(queue).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;

@@ -29,7 +29,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
@@ -58,9 +57,6 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 256;
-
-const FILE_SHARE_READ: u32 = 1;
-const FILE_SHARE_WRITE: u32 = 2;
 
 /// Not opened yet, being read, serving, or failed to open (nothing served
 /// or stored).
@@ -186,7 +182,7 @@ struct Files {
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match crate::os::fs::file_read_at(file, out, at)? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -199,7 +195,7 @@ fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io
 
 fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        match file.seek_write(bytes, at)? {
+        match crate::os::fs::file_write_at(file, bytes, at)? {
             0 => return Err(std::io::ErrorKind::WriteZero.into()),
             n => {
                 bytes = &bytes[n..];
@@ -214,14 +210,10 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let open = |name: &str| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            // A second process does not write the same store.
-            .share_mode(FILE_SHARE_READ)
-            .open(dir.join(name))
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        crate::os::fs::open_shared(&mut opts, true, false);
+        opts.open(dir.join(name))
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
     let mut header = [0u8; HEADER as usize];
@@ -388,11 +380,12 @@ impl FileId {
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
+        let (size, time) = crate::os::fs::file_meta_size_and_mtime_100ns(&meta);
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
-            size: meta.file_size(),
-            time: meta.last_write_time(),
+            size,
+            time,
         })
     }
 }
@@ -530,11 +523,10 @@ impl Wanted<'_> {
         let mut record = vec![0u8; loc.record_len() as usize];
         let read = READER.with(|reader| {
             let file = reader.get_or_init(|| {
-                OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                    .open(&store.data)
-                    .ok()
+                let mut opts = OpenOptions::new();
+                opts.read(true);
+                crate::os::fs::open_shared(&mut opts, true, true);
+                opts.open(&store.data).ok()
             });
             file.as_ref().map(|f| read_all_at(f, &mut record, loc.offset).is_ok())
         });

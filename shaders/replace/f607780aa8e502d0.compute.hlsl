@@ -55,7 +55,7 @@ uniform RaytracingAccelerationStructure _31 : register(t248, space1);
 uniform RaytracingAccelerationStructure _32 : register(t249, space1);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
-Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint4> heap_buf_u32(uint i) { Buffer<uint4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 
@@ -78,20 +78,20 @@ void comp_main()
     uint _72 = _71.y;
     uint _73 = _71.z;
     uint _94 = ((gl_WorkGroupID.x + asuint(_38_m0[3u]).x) << 5u) + (((_60 & 4294967264u) + WaveGetLaneIndex()) % 32u);
-    if (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_72 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_73, 134217727u)).x) > _94)
+    if (heap_buf_u32(min(asuint(asfloat(table_lists.Load<uint>((min((((_72 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_73, 134217727u)).x > _94)
     {
         uint _108 = min((((_72 + 32u) >> 5u) << 2u), 2147483584u);
         uint _228;
         uint _229;
         if (_73 != 16u)
         {
-            uint _223 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_72 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_94, 134217727u)).x);
+            uint _223 = heap_buf_u32(min(asuint(asfloat(table_lists.Load<uint>((min(((_72 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_94, 134217727u)).x;
             _228 = 268435455u & _223;
             _229 = _223 >> 29u;
         }
         else
         {
-            uint _137 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_72 + 160u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_94, 134217727u)).x);
+            uint _137 = heap_buf_u32(min(asuint(asfloat(table_lists.Load<uint>((min((((_72 + 160u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_94, 134217727u)).x;
             uint _147 = asuint(asfloat(table_lists.Load<uint>((min((((_72 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
             bool _150 = (_147 >> 31u) != 0u;
             uint _156 = min((_150 ? 606783u : _147), 999999u);

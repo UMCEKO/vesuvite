@@ -69,12 +69,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{BufferId, QueueKind, SparseBindOp};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+#[cfg(windows)]
 use windows::core::Interface;
 
 /// D3D12's tile.
-const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+const TILE: u64 = 65536;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
@@ -108,8 +113,20 @@ impl Class {
     /// the pieces' buffers), the second.
     fn tier(self) -> i32 {
         match self {
-            Class::Positions | Class::Structures => D3D12_TILED_RESOURCES_TIER_1.0,
-            Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
+            Class::Positions | Class::Structures => 1,
+            Class::Geometry => 2,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct DropBuffer(BufferId);
+
+#[cfg(target_os = "linux")]
+impl Drop for DropBuffer {
+    fn drop(&mut self) {
+        if let Some(b) = crate::backend::backend() {
+            b.destroy_buffer(self.0);
         }
     }
 }
@@ -118,7 +135,10 @@ impl Class {
 /// it: the owner and every [`Span`] of it.
 pub(crate) struct Sparse {
     id: u64,
+    #[cfg(windows)]
     resource: ID3D12Resource,
+    #[cfg(target_os = "linux")]
+    resource: BufferId,
     width: u64,
     /// A chunk's bytes: whole tiles.
     chunk: u64,
@@ -150,7 +170,10 @@ struct Chunk {
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
 /// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes.
 struct Entry {
+    #[cfg(windows)]
     resource: ID3D12Resource,
+    #[cfg(target_os = "linux")]
+    resource: BufferId,
     chunk: u64,
     width: u64,
     class: Class,
@@ -198,6 +221,7 @@ static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
 /// The device's tiled resources tier (0 where it is not known).
+#[cfg(windows)]
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
@@ -240,6 +264,20 @@ fn tier(device: &ID3D12Device) -> i32 {
     tier
 }
 
+#[cfg(target_os = "linux")]
+fn tier() -> i32 {
+    let known = TIER.load(Ordering::Relaxed);
+    if known >= 0 {
+        return known;
+    }
+    let mut tier = crate::backend::backend().map_or(0, |b| b.capabilities().tiled_resources_tier as i32);
+    if tier >= 1 && std::env::var_os("LARP_RT_WHOLE").is_some() {
+        tier = 0;
+    }
+    TIER.store(tier, Ordering::Relaxed);
+    tier
+}
+
 /// A buffer of `class` was made whole where a reserved one was asked for (counted).
 pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
@@ -250,6 +288,7 @@ impl Sparse {
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
     /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
     /// whole.
+    #[cfg(windows)]
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
@@ -295,9 +334,40 @@ impl Sparse {
         Some(Arc::new(Sparse { id, resource, width, chunk, class }))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn new(size: u64, chunk: u64, state: u32, class: Class) -> Option<Arc<Sparse>> {
+        let backend = crate::backend::backend()?;
+        if tier() < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+            return None;
+        }
+        let width = size.max(1).next_multiple_of(chunk);
+        if width / chunk > u64::from(u32::MAX) {
+            return None;
+        }
+        let Ok(resource) = backend.create_reserved_buffer(width, state) else {
+            return None;
+        };
+        let id = {
+            let mut r = registry();
+            let id = r.next;
+            r.next += 1;
+            r.buffers.insert(id, Entry { resource, chunk, width, class, chunks: BTreeMap::new(), dead: false });
+            id
+        };
+        BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
+        RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
+        Some(Arc::new(Sparse { id, resource, width, chunk, class }))
+    }
+
     /// The buffer (its width the size asked for, on its chunk).
+    #[cfg(windows)]
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.resource
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resource(&self) -> BufferId {
+        self.resource
     }
 
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
@@ -310,6 +380,7 @@ impl Sparse {
         }
         let end = (at + len.max(1)).min(self.width);
         let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        #[cfg(windows)]
         let host = crate::host::host()?;
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
@@ -320,7 +391,11 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            #[cfg(windows)]
+            let got = crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk);
+            #[cfg(target_os = "linux")]
+            let got = crate::heaps::tiles(crate::heaps::Kind::Card, self.class.pool(), self.chunk);
+            match got {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -375,7 +450,10 @@ impl Drop for Sparse {
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
+            #[cfg(windows)]
             crate::host::retire(resource);
+            #[cfg(target_os = "linux")]
+            crate::host::retire(DropBuffer(resource));
         }
     }
 }
@@ -420,6 +498,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
 
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
+#[cfg(windows)]
 struct Op {
     resource: ID3D12Resource,
     tile: u32,
@@ -431,6 +510,7 @@ struct Op {
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
+#[cfg(windows)]
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
@@ -512,6 +592,7 @@ pub(crate) fn send(host: &crate::host::Host) {
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+#[cfg(windows)]
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
@@ -543,6 +624,85 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn send(host: &crate::host::Host) {
+    if !PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let now = crate::host::now_us();
+    let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+    let mut geometry = false;
+    let mut back: Vec<crate::heaps::Tiles> = Vec::new();
+    let mut ended: Vec<DropBuffer> = Vec::new();
+    {
+        let mut r = registry();
+        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        for (id, c) in std::mem::take(to_map) {
+            let Some(e) = buffers.get_mut(&id) else { continue };
+            let Some(k) = e.chunks.get_mut(&c) else { continue };
+            if k.mapped {
+                continue;
+            }
+            k.mapped = true;
+            geometry |= e.class == Class::Geometry;
+            let tiles = (e.chunk / TILE) as u32;
+            maps.push(SparseBindOp {
+                buffer: e.resource,
+                tile_offset: c * tiles,
+                tile_count: tiles,
+                heap: Some((k.tiles.heap(), (k.tiles.at() / TILE) as u32)),
+            });
+            MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
+            MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        while let Some(&(at, id, c)) = idle.front() {
+            if at + IDLE_US > now {
+                break;
+            }
+            idle.pop_front();
+            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
+            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                continue;
+            }
+            let Some(k) = e.chunks.remove(&c) else { continue };
+            let tiles = (e.chunk / TILE) as u32;
+            unmaps.push(SparseBindOp { buffer: e.resource, tile_offset: c * tiles, tile_count: tiles, heap: None });
+            back.push(k.tiles);
+            let class = e.class as usize;
+            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+        }
+        for id in std::mem::take(dead) {
+            let Some(e) = buffers.remove(&id) else { continue };
+            let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+            for (c, k) in e.chunks {
+                unmaps.push(SparseBindOp { buffer: e.resource, tile_offset: c * tiles, tile_count: tiles, heap: None });
+                back.push(k.tiles);
+                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            }
+            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
+            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
+            ended.push(DropBuffer(e.resource));
+        }
+        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+    }
+    if !unmaps.is_empty() {
+        let _ = host.bind_sparse(QueueKind::Graphics, &unmaps);
+    }
+    if !maps.is_empty() {
+        let _ = host.bind_sparse(QueueKind::Graphics, &maps);
+    }
+    if geometry {
+        host.geometry_tiles_sent();
+    }
+    if !back.is_empty() || !ended.is_empty() {
+        crate::host::retire((ended, back));
     }
 }
 

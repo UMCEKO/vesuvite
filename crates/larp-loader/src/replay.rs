@@ -36,7 +36,10 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+};
 
 use crate::detour::{DetourError, detour};
 
@@ -80,14 +83,16 @@ struct Entry {
 fn block() -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
 }
 
 /// Called by the thunk with the flag 0, before the function's first run:
 /// how many more runs follow it.
-extern "C" fn begin(entry: *const Entry) -> u32 {
+extern "win64" fn begin(entry: *const Entry) -> u32 {
     // SAFETY: an entry of `replay_install`, never freed.
     if unsafe { (*entry).dirty } != 0 {
         // Not a call under way in the sense of the others: what it calls
@@ -104,9 +109,11 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
-extern "C" fn pass(_entry: *const Entry, left: u32) {
+extern "win64" fn pass(_entry: *const Entry, left: u32) {
     let count = ADDED_COUNT.load(Ordering::Relaxed);
-    let Some(slot) = count.checked_sub(left as usize) else { return };
+    let Some(slot) = count.checked_sub(left as usize) else {
+        return;
+    };
     let block = block();
     // SAFETY: the title's TLS block of this thread, which a thread running
     // title code has, at the offsets of the title's two bytes.
@@ -125,7 +132,7 @@ extern "C" fn pass(_entry: *const Entry, left: u32) {
 /// After the added runs, before the function runs as the title called it
 /// (last, so what it leaves in the calling thread's own state is what the
 /// title left there): the thread's two bytes as they were.
-extern "C" fn restore(_entry: *const Entry) {
+extern "win64" fn restore(_entry: *const Entry) {
     if !FAKED.replace(false) {
         return;
     }
@@ -137,7 +144,7 @@ extern "C" fn restore(_entry: *const Entry) {
     }
 }
 
-extern "C" fn end(entry: *const Entry) {
+extern "win64" fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
     if dirty == 0 {
@@ -150,7 +157,10 @@ extern "C" fn end(entry: *const Entry) {
             // SAFETY: a dirty word of an added slot, in memory the caller
             // of `replay_dirty` keeps for good; its thread clears bits in
             // it meanwhile.
-            unsafe { (*((row.load(Ordering::Relaxed) + slot * 4) as *const std::sync::atomic::AtomicU32)).fetch_or(dirty, Ordering::Relaxed) };
+            unsafe {
+                (*((row.load(Ordering::Relaxed) + slot * 4) as *const std::sync::atomic::AtomicU32))
+                    .fetch_or(dirty, Ordering::Relaxed)
+            };
         }
     }
 }
@@ -180,6 +190,7 @@ macro_rules! run {
 // In: r11 = the function's `Entry`; everything else as the function's
 // caller left it. rax and r11 carry nothing between functions in the
 // title's calling convention.
+#[cfg(windows)]
 std::arch::global_asm!(
     concat!(
         "
@@ -264,6 +275,82 @@ std::arch::global_asm!(
     end = sym end,
 );
 
+#[cfg(target_os = "linux")]
+std::arch::global_asm!(
+    concat!(
+        "
+        .globl larp_replay_thunk
+        .type larp_replay_thunk, @function
+    larp_replay_thunk:
+        mov rax, gs:[0x58]
+        add rax, [rip + {tls_slot}]
+        mov rax, [rax]
+        add rax, [rip + {flag_at}]
+        cmp byte ptr [rax], 0
+        je 2f
+        jmp qword ptr [r11]
+    2:
+        push rbp
+        mov rbp, rsp
+        push rbx
+        push rsi
+        push rdi
+        push r12
+        sub rsp, 0x100
+        mov [rsp + 0x80], rcx
+        mov [rsp + 0x88], rdx
+        mov [rsp + 0x90], r8
+        mov [rsp + 0x98], r9
+        mov [rsp + 0xA0], r10
+        movaps [rsp + 0xB0], xmm0
+        movaps [rsp + 0xC0], xmm1
+        movaps [rsp + 0xD0], xmm2
+        movaps [rsp + 0xE0], xmm3
+        mov rbx, r11
+        mov rcx, rbx
+        call {begin}
+        mov r12d, eax
+    3:
+        test r12d, r12d
+        jz 4f
+        mov rcx, rbx
+        mov edx, r12d
+        call {pass}
+        ",
+        run!(),
+        "
+        dec r12d
+        jmp 3b
+    4:
+        mov rcx, rbx
+        call {restore}
+        ",
+        run!(),
+        "
+        mov [rsp + 0xA8], rax
+        movaps [rsp + 0xF0], xmm0
+        mov rcx, rbx
+        call {end}
+        mov rax, [rsp + 0xA8]
+        movaps xmm0, [rsp + 0xF0]
+        add rsp, 0x100
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        pop rbp
+        ret
+        .size larp_replay_thunk, .-larp_replay_thunk
+        "
+    ),
+    tls_slot = sym TLS_SLOT,
+    flag_at = sym FLAG_AT,
+    begin = sym begin,
+    pass = sym pass,
+    restore = sym restore,
+    end = sym end,
+);
+
 unsafe extern "C" {
     fn larp_replay_thunk();
 }
@@ -308,7 +395,10 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
         if ins.is_invalid() {
             break;
         }
-        if matches!(ins.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) {
+        if matches!(
+            ins.flow_control(),
+            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+        ) {
             let to = ins.near_branch_target() as usize;
             if to > target && to < target + len {
                 return None;
@@ -324,7 +414,12 @@ unsafe fn displaced(target: usize, end: usize) -> Option<(Vec<u8>, Vec<usize>)> 
 ///
 /// # Safety
 /// As [`detour`]; `[target, end)` is a whole function of mapped code.
-pub unsafe fn detour_found(target: usize, end: usize, hook: usize, original: &AtomicUsize) -> Result<(), DetourError> {
+pub unsafe fn detour_found(
+    target: usize,
+    end: usize,
+    hook: usize,
+    original: &AtomicUsize,
+) -> Result<(), DetourError> {
     // SAFETY: by contract.
     unsafe {
         match displaced(target, end) {
@@ -375,13 +470,45 @@ pub fn replayed() -> usize {
 pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
     // One stub per function: `mov r11, entry; mov rax, thunk; jmp rax`.
     const STUB: usize = 24;
-    let entries: &'static [Entry] = Vec::leak(functions.iter().map(|&(.., dirty)| Entry { original: AtomicUsize::new(0), dirty }).collect());
+    let entries: &'static [Entry] = Vec::leak(
+        functions
+            .iter()
+            .map(|&(.., dirty)| Entry {
+                original: AtomicUsize::new(0),
+                dirty,
+            })
+            .collect(),
+    );
     let bytes = (functions.len() * STUB).max(1);
-    // SAFETY: a fresh allocation of ours.
-    let stubs = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+    #[cfg(windows)]
+    let stubs = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            bytes,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    } as usize;
+    #[cfg(target_os = "linux")]
+    let alloc_len = bytes.next_multiple_of(4096);
+    #[cfg(target_os = "linux")]
+    let stubs = unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            alloc_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p == libc::MAP_FAILED { 0 } else { p as usize }
+    };
     let mut failed = Vec::new();
     if stubs == 0 {
-        return functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect();
+        return functions
+            .iter()
+            .map(|&(target, ..)| (target, DetourError::NoRoom(target)))
+            .collect();
     }
     for (i, entry) in entries.iter().enumerate() {
         let mut code = [0xCCu8; STUB];
@@ -391,18 +518,36 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         code[12..20].copy_from_slice(&(larp_replay_thunk as *const () as u64).to_le_bytes());
         code[20..22].copy_from_slice(&[0xFF, 0xE0]);
         // SAFETY: inside the allocation above, still writable.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB)
+        };
     }
-    let mut old = 0u32;
-    // SAFETY: the allocation above.
-    unsafe { VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) };
+    #[cfg(windows)]
+    {
+        let mut old = 0u32;
+        unsafe { VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) };
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::mprotect(
+            stubs as *mut libc::c_void,
+            alloc_len,
+            libc::PROT_READ | libc::PROT_EXEC,
+        );
+    }
     for (i, &(target, end, _)) in functions.iter().enumerate() {
         // SAFETY: a whole function of mapped code, by contract; the detour
         // displaces whole instructions with no branch among them and none
         // into them, found by decoding.
         let placed = unsafe {
             match displaced(target, end) {
-                Some((bytes, relative)) => detour(target, &bytes, &relative, stubs + i * STUB, &entries[i].original),
+                Some((bytes, relative)) => detour(
+                    target,
+                    &bytes,
+                    &relative,
+                    stubs + i * STUB,
+                    &entries[i].original,
+                ),
                 None => Err(DetourError::OtherCode(target)),
             }
         };

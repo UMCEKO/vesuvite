@@ -453,6 +453,7 @@ static HEAP: Counting = Counting;
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
+#[cfg(windows)]
 fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -467,8 +468,15 @@ fn process_memory() -> (u64, u64) {
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
+#[cfg(target_os = "linux")]
+fn process_memory() -> (u64, u64) {
+    let rss = crate::os::process_rss_bytes();
+    (rss, rss)
+}
+
 /// The PC's memory in bytes: physical memory free, and what is left to
 /// commit.
+#[cfg(windows)]
 fn system_memory() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
@@ -479,8 +487,15 @@ fn system_memory() -> (u64, u64) {
     (m.ullAvailPhys, m.ullAvailPageFile)
 }
 
+#[cfg(target_os = "linux")]
+fn system_memory() -> (u64, u64) {
+    let avail = crate::os::avail_ram_bytes();
+    (avail, avail)
+}
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
+#[cfg(windows)]
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -515,6 +530,7 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// query of a region of gigabytes holds up other threads' memory calls
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
+#[cfg(windows)]
 fn log_memory_map() {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
@@ -663,6 +679,9 @@ fn log_memory_map() {
         biggest.join("; ")
     );
 }
+
+#[cfg(target_os = "linux")]
+fn log_memory_map() {}
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
@@ -960,16 +979,24 @@ thread_local! {
     static UNSENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+#[cfg(windows)]
 fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
+#[cfg(target_os = "linux")]
+fn thread_id() -> u32 {
+    crate::os::current_tid()
+}
+
+#[cfg(windows)]
 fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10
 }
 
 /// This thread's processor time so far (user, kernel), in microseconds.
+#[cfg(windows)]
 fn thread_times() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
@@ -980,7 +1007,16 @@ fn thread_times() -> (u64, u64) {
     (micros(user), micros(kernel))
 }
 
+#[cfg(target_os = "linux")]
+fn thread_times() -> (u64, u64) {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+    let us = |tv: libc::timeval| (tv.tv_sec as u64) * 1_000_000 + (tv.tv_usec as u64);
+    (us(ru.ru_utime), us(ru.ru_stime))
+}
+
 /// The process's processor time so far (user, kernel), in microseconds.
+#[cfg(windows)]
 fn process_times() -> (u64, u64) {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -989,6 +1025,14 @@ fn process_times() -> (u64, u64) {
     // SAFETY: our own process and four valid out pointers.
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
     (micros(user), micros(kernel))
+}
+
+#[cfg(target_os = "linux")]
+fn process_times() -> (u64, u64) {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let us = |tv: libc::timeval| (tv.tv_sec as u64) * 1_000_000 + (tv.tv_usec as u64);
+    (us(ru.ru_utime), us(ru.ru_stime))
 }
 
 fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
@@ -1081,6 +1125,7 @@ pub(crate) fn presented() {
     SUBMITTED_SINCE.store(false, Relaxed);
 }
 
+#[cfg(windows)]
 fn page_faults() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
@@ -1093,6 +1138,13 @@ fn page_faults() -> u64 {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     u64::from(c.PageFaultCount)
+}
+
+#[cfg(target_os = "linux")]
+fn page_faults() -> u64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    (ru.ru_minflt + ru.ru_majflt) as u64
 }
 
 /// Logs the counters per frame, and the ranges that took most bytes. The
@@ -1358,6 +1410,7 @@ pub(crate) fn log(frames: f64) {
     }
     crate::draw::window_report(frames);
     crate::barriers::stats::report(frames);
+    #[cfg(windows)]
     crate::passes::report(frames);
     crate::rootsize::report(frames);
     crate::pipeline::blobs_report();
@@ -1460,12 +1513,17 @@ pub(crate) fn log(frames: f64) {
     }
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-        // SAFETY: plain data filled in by the query.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a valid out pointer of the right size.
-        unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
-        let kind = info.Type;
+        #[cfg(windows)]
+        let kind = {
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(src as *const _, &mut info, size_of_val(&info)) };
+            info.Type
+        };
+        #[cfg(target_os = "linux")]
+        let kind = 0u32;
         tracing::debug!(
             "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
             n as f64 / frames,

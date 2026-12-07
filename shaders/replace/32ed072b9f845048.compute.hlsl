@@ -45,7 +45,7 @@ cbuffer _36_38 : register(b0, space0)
 uniform RaytracingAccelerationStructure _32 : register(t248, space1);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
-Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint4> heap_buf_u32(uint i) { Buffer<uint4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
@@ -77,7 +77,7 @@ void comp_main()
     uint _64 = _51.y;
     uint _67 = ((gl_WorkGroupID.x + _51.z) << 5u) + (((_56 & 4294967264u) + WaveGetLaneIndex()) % 32u);
     uint _264;
-    if (0u != (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_64 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min((_67 >> 5u), 134217727u)).x) & (1u << (_67 & 31u))))
+    if (0u != (heap_buf_u32(min(asuint(asfloat(table_lists.Load<uint>((min(((_64 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min((_67 >> 5u), 134217727u)).x & (1u << (_67 & 31u))))
     {
         uint _108 = min((((_51.x + 160u) >> 5u) << 2u), 2147483584u);
         uint _113 = asuint(asfloat(table_lists.Load<uint>((_108 >> 2u) * 4 + 0)));

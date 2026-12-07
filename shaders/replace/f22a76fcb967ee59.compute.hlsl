@@ -194,8 +194,10 @@ uniform RaytracingAccelerationStructure _38 : register(t250, space1);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint4> heap_buf_u32(uint i) { Buffer<uint4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWBuffer<float4> heap_RWBuffer_float4(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint4> heap_rwbuf_u32(uint i) { RWBuffer<uint4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
@@ -229,14 +231,14 @@ void comp_main()
     uint view_T5_40 = min(slot_T5_40, 999999u);
     // A word read at the same index for the whole wave (`buffer_load_format_x` at 0x38: descriptor s[0:3], index v5 = s8
     // at 0x24), which the console takes into s6 (`v_readfirstlane_b32` at 0x48).
-    uint _103 = asuint(heap_Buffer_float4(view_T5_40).Load(min((gl_WorkGroupID.x + _61.x), 134217727u)).x);
+    uint _103 = heap_buf_u32(view_T5_40).Load(min((gl_WorkGroupID.x + _61.x), 134217727u)).x;
     uint _136;
     uint _137;
     if (((_103 >> 27u) + 4294967295u) >= _73)
     {
         uint slot_T5_0 = table_lists.Load<uint>((_79 >> 5u) << 2u);
         uint view_T5_0 = min(slot_T5_0, 999999u);
-        uint _131 = asuint(heap_Buffer_float4(view_T5_0).Load(min(((_103 & 134217727u) + _73), 134217727u)).x);
+        uint _131 = heap_buf_u32(view_T5_0).Load(min(((_103 & 134217727u) + _73), 134217727u)).x;
         _136 = _131 >> 16u;
         _137 = 65535u & _131;
     }
@@ -261,7 +263,7 @@ void comp_main()
         uint _197 = asuint(_196);
         uint slot_T4_e0 = table_lists.Load<uint>(((_110 + 224u) >> 5u) << 2u);
         uint view_T4_e0 = min(slot_T4_e0, 999999u);
-        uint _203 = asuint(heap_Buffer_float4(view_T4_e0).Load(_175).x);
+        uint _203 = heap_buf_u32(view_T4_e0).Load(_175).x;
         uint _3492;
         uint _3493;
         uint _3494;
@@ -3280,7 +3282,7 @@ void comp_main()
                                             {
                                                 uint slot_T5_120 = table_lists.Load<uint>(((_79 + 288u) >> 5u) << 2u);
                                                 uint view_T5_120 = min(slot_T5_120, 999999u);
-                                                heap_RWBuffer_float4(view_T5_120)[min((((_2506 + (((_2464 * uint(float(_2379))) * _2464) * _2474)) + (_2474 * _2508)) + ((_2474 * _2510) * _2464)), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                                heap_rwbuf_u32(view_T5_120)[min((((_2506 + (((_2464 * uint(float(_2379))) * _2464) * _2474)) + (_2474 * _2508)) + ((_2474 * _2510) * _2464)), 134217727u)] = 64u.xxxx;
                                             }
                                         }
                                         precise float _2815 = _2363 + _562;
@@ -4003,9 +4005,9 @@ void comp_main()
         uint _3634 = (_175 << 1u) + _175;
         uint slot_T5_160 = table_lists.Load<uint>(((_79 + 352u) >> 5u) << 2u);
         uint view_T5_160 = min(slot_T5_160, 999999u);
-        heap_RWBuffer_float4(view_T5_160)[_3634] = asfloat((((_3493 << 27u) | ((0u != _3506) ? 32768u : 0u)) | (uint((_3570 == 0.0f) ? 0.0f : _3571) << 16u)) | (32767u & ((_3492 & 4294901760u) | ((((_3518 > 2139095040u) ? (((_3518 >> 13u) & 1023u) | 32256u) : ((_3518 < 947912704u) ? (_3543 + (((_3542 >> _3544) & 1u) & (uint((_3542 & ((1u << _3544) - 1u)) != 0u) | (_3543 & 1u)))) : ((_3518 == 2139095040u) ? 31744u : ((_3526 >= 31744u) ? 31744u : _3526)))) | ((_3501 >> 16u) & 32768u)) & 65535u)))).xxxx;
-        heap_RWBuffer_float4(view_T5_160)[1u + _3634] = asfloat(((130048u & (_3504 << 10u)) | (_3497 << 17u)) | (1023u & _3496)).xxxx;
-        heap_RWBuffer_float4(view_T5_160)[2u + _3634] = asfloat(((((((0u != _3505) ? 268435456u : 0u) | ((0u != _3502) ? 1073741824u : 0u)) | ((0u != _3507) ? 2147483648u : 0u)) | uint((_3510 == 0.0f) ? 0.0f : _3511)) | (268433408u & (_3500 << 11u))) | ((0u != _3499) ? 536870912u : 0u)).xxxx;
+        heap_rwbuf_u32(view_T5_160)[_3634] = (((_3493 << 27u) | ((0u != _3506) ? 32768u : 0u)) | (uint((_3570 == 0.0f) ? 0.0f : _3571) << 16u)) | (32767u & ((_3492 & 4294901760u) | ((((_3518 > 2139095040u) ? (((_3518 >> 13u) & 1023u) | 32256u) : ((_3518 < 947912704u) ? (_3543 + (((_3542 >> _3544) & 1u) & (uint((_3542 & ((1u << _3544) - 1u)) != 0u) | (_3543 & 1u)))) : ((_3518 == 2139095040u) ? 31744u : ((_3526 >= 31744u) ? 31744u : _3526)))) | ((_3501 >> 16u) & 32768u)) & 65535u))).xxxx;
+        heap_rwbuf_u32(view_T5_160)[1u + _3634] = ((130048u & (_3504 << 10u)) | (_3497 << 17u)) | (1023u & _3496).xxxx;
+        heap_rwbuf_u32(view_T5_160)[2u + _3634] = ((((((0u != _3505) ? 268435456u : 0u) | ((0u != _3502) ? 1073741824u : 0u)) | ((0u != _3507) ? 2147483648u : 0u)) | uint((_3510 == 0.0f) ? 0.0f : _3511)) | (268433408u & (_3500 << 11u))) | ((0u != _3499) ? 536870912u : 0u).xxxx;
         uint slot_T5_180 = table_lists.Load<uint>(((_79 + 384u) >> 5u) << 2u);
         uint view_T5_180 = min(slot_T5_180, 999999u);
         heap_RWBuffer_float4(view_T5_180)[_175] = asfloat(_3495).xxxx;
@@ -4020,7 +4022,7 @@ void comp_main()
     {
         uint slot_T5_140 = table_lists.Load<uint>(((_79 + 320u) >> 5u) << 2u);
         uint view_T5_140 = min(slot_T5_140, 999999u);
-        heap_RWBuffer_float4(view_T5_140)[(_137 << 7u) + _136] = asfloat(_3652).xxxx;
+        heap_rwbuf_u32(view_T5_140)[(_137 << 7u) + _136] = _3652.xxxx;
     }
     uint slot_T5_100 = table_lists.Load<uint>(((_79 + 256u) >> 5u) << 2u);
     uint view_T5_100 = min(slot_T5_100, 999999u);

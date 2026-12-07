@@ -21,8 +21,14 @@ larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
+larp-win32-linux = { path = "crates/larp-win32-linux" }
+larp-gpu-abi = { path = "crates/larp-gpu-abi" }
+larp-gpu-vk = { path = "crates/larp-gpu-vk" }
 
 # External crates
+ash = "0.38"
+libloading = "0.8"
+libc = "0.2.191"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }

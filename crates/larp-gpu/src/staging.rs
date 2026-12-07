@@ -24,9 +24,18 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{BufferId, MemoryKind, MemoryPool};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+#[cfg(windows)]
 use crate::host::host;
+
+#[cfg(windows)]
+pub(crate) type HostBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+pub(crate) type HostBuffer = crate::host::OwnedBuffer;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
@@ -36,7 +45,7 @@ const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
 pub(crate) struct Piece {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: HostBuffer,
     /// Where the piece begins in `buffer`.
     pub(crate) offset: u64,
     /// Where the CPU writes it (`buffer`'s mapping at `offset`).
@@ -47,7 +56,7 @@ pub(crate) struct Piece {
 
 /// One arena of upload memory.
 struct Arena {
-    buffer: ID3D12Resource,
+    buffer: HostBuffer,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -185,6 +194,7 @@ pub(crate) struct Want {
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
+    #[cfg(windows)]
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
@@ -196,11 +206,27 @@ impl Want {
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn make(self) -> Option<Made> {
+        let backend = crate::backend::backend()?;
+        let bytes = if self.own { self.len } else { ARENA };
+        let buffer = backend.create_buffer(MemoryKind::Upload, MemoryPool::Upload, bytes, false, false).ok()?;
+        let Some(data) = backend.buffer_mapped_ptr(buffer) else {
+            backend.destroy_buffer(buffer);
+            return None;
+        };
+        if !self.own {
+            backend.set_buffer_debug_name(buffer, self.name);
+        }
+        (self.made)(!self.own, bytes);
+        Some(Made { buffer: crate::host::OwnedBuffer::new(buffer), data, own: self.own, len: bytes })
+    }
 }
 
 /// Upload memory made for a [`Want`], for [`Staging::cut_with`].
 pub(crate) struct Made {
-    buffer: ID3D12Resource,
+    buffer: HostBuffer,
     data: *mut u8,
     own: bool,
     len: u64,

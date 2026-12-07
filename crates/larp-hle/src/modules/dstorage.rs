@@ -26,8 +26,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -52,6 +50,7 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
@@ -62,7 +61,7 @@ type Out = *mut *mut c_void;
 
 static FACTORY_OBJECT: Object = Object::new("dstorage factory", &FACTORY_VTABLE);
 
-pub extern "system" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+pub extern "win64" fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
     // SAFETY: the title passes a GUID (null tolerated).
     match unsafe { iid.as_ref() } {
         Some(&iid) if iid == FACTORY => {
@@ -95,12 +94,12 @@ impl<T> Instance<T> {
     }
 }
 
-extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
+extern "win64" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
     // SAFETY: an instance we created and the title still holds.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
+extern "win64" fn release<T>(this: *mut Instance<T>) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
@@ -117,6 +116,12 @@ fn iid_text(iid: *const Guid) -> String {
 
 /// `HRESULT_FROM_WIN32` of a host error.
 fn from_win32(error: &std::io::Error) -> HRESULT {
+    #[cfg(target_os = "linux")]
+    {
+        let code = larp_win32_linux::kernel_fs::io_err_to_win32(error);
+        (0x8007_0000 | (code & 0xffff)) as i32
+    }
+    #[cfg(not(target_os = "linux"))]
     error
         .raw_os_error()
         .map_or(E_INVALIDARG, |e| (0x8007_0000 | (e as u32 & 0xffff)) as i32)
@@ -127,43 +132,71 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
-extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
+extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
-    // SAFETY: the title passes a NUL-terminated path.
-    let name = unsafe {
+    let slice = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+        std::slice::from_raw_parts(path, len)
     };
-    if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(path = name, %error, "dstorage: opening a file failed");
-        return from_win32(&error);
-    }
+    let name = String::from_utf16_lossy(slice);
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::io::FromRawHandle;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        const OPEN_EXISTING: u32 = 3;
+        let handle = super::files::CreateFileW(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if handle as isize == -1 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(path = name, %error, "dstorage: opening a file failed");
+            return from_win32(&error);
+        }
+        unsafe { std::fs::File::from_raw_handle(handle) }
+    };
+    #[cfg(not(windows))]
+    let file = {
+        let raw_path = match super::files::translate(slice) {
+            Some(translated) => {
+                String::from_utf16_lossy(&translated[..translated.len().saturating_sub(1)])
+            }
+            None => name.replace('\\', "/"),
+        };
+        #[cfg(target_os = "linux")]
+        let host_path =
+            larp_win32_linux::kernel_fs::resolve_case_insensitive(std::path::Path::new(&raw_path));
+        #[cfg(not(target_os = "linux"))]
+        let host_path = std::path::PathBuf::from(raw_path);
+        match std::fs::File::open(&host_path) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    path = name,
+                    host_path = %host_path.display(),
+                    %error,
+                    "dstorage: opening a file failed"
+                );
+                return from_win32(&error);
+            }
+        }
+    };
     tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
-    // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
     put(out, file)
 }
 
 /// `(capacity, name, iid, out)`.
-extern "system" fn create_status_array(
+extern "win64" fn create_status_array(
     _: Factory,
     capacity: u32,
     name: *const c_char,
@@ -195,7 +228,7 @@ struct QueueDesc {
     unknown: u64,
 }
 
-extern "system" fn create_queue(
+extern "win64" fn create_queue(
     _: Factory,
     desc: *const QueueDesc,
     iid: *const Guid,
@@ -242,7 +275,7 @@ fn staging_override() -> Option<u64> {
 }
 
 /// The title asks for 32 MiB and stops if this fails.
-extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
+extern "win64" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -310,7 +343,7 @@ type Array = *mut Instance<StatusArray>;
 
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
-extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
+extern "win64" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
     let entries = &unsafe { &*this }.state.entries;
     entries
@@ -320,7 +353,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
-extern "system" fn is_complete(this: Array, index: u32) -> bool {
+extern "win64" fn is_complete(this: Array, index: u32) -> bool {
     status_result(this, index) != E_PENDING
 }
 
@@ -654,8 +687,7 @@ impl Lane {
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    if request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
@@ -675,10 +707,17 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        match command {
+            Command::Read(r, _) => destinations.remove(r.address_destination()),
+            Command::Status(status) => {
+                status.entry().store(E_ABORT, Ordering::Release);
+            }
+        }
     }
     for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
-    lane.statuses.clear(); // releases their arrays
+    for (_, status) in lane.statuses.drain(..) {
+        status.entry().store(E_ABORT, Ordering::Release);
+    }
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -778,7 +817,7 @@ impl Status {
     }
 }
 
-extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -789,7 +828,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     queue(this, Command::Read(request, into));
 }
 
-extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+extern "win64" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
         return;
@@ -869,7 +908,7 @@ fn queue(this: QueueRef, command: Command) {
     lane.unsubmitted.push(command);
 }
 
-extern "system" fn submit(this: QueueRef) {
+extern "win64" fn submit(this: QueueRef) {
     let _zone = larp_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -886,7 +925,7 @@ extern "system" fn submit(this: QueueRef) {
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
 /// finished. The title calls this, not `Release`.
-extern "system" fn close(this: QueueRef) {
+extern "win64" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
 }
@@ -1156,7 +1195,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match crate::os::fs::file_read_at(file, &mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),

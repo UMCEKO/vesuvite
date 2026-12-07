@@ -230,10 +230,45 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{
+    BufferId, DxgiFormat, ImageId, MemoryKind, MemoryPool, PlacedSubresourceFootprint, QueueKind, ResourceDesc,
+    TextureCopyLocation,
+};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
+
+#[cfg(windows)]
+type HostBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostBuffer = crate::host::OwnedBuffer;
+
+#[cfg(windows)]
+type HostImage = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostImage = ImageId;
+
+#[cfg(windows)]
+type HostFootprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+#[cfg(target_os = "linux")]
+type HostFootprint = PlacedSubresourceFootprint;
+
+#[cfg(target_os = "linux")]
+fn linux_rows_and_row_bytes(format: DxgiFormat, width: u32, height: u32, row_pitch: u32) -> (u32, u64) {
+    let (w, h) = (width.max(1), height.max(1));
+    match format.0 {
+        70..=72 | 79..=81 => (h.div_ceil(4), u64::from(w.div_ceil(4)) * 8),
+        73..=78 | 82..=84 | 94..=99 => (h.div_ceil(4), u64::from(w.div_ceil(4)) * 16),
+        _ => {
+            let row_bytes = crate::resource::element(format.0)
+                .map_or(u64::from(row_pitch), |(bpe, _)| (u64::from(w) * bpe).min(u64::from(row_pitch)));
+            (h, row_bytes)
+        }
+    }
+}
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -521,7 +556,7 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload { into: Arc<Hosted>, buffer: HostBuffer, copies: Vec<(u32, HostFootprint)> },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -862,7 +897,7 @@ fn let_go(store: &mut Store, r: &Record) {
 /// # Safety
 /// `resource` and `desc` are readable for the call; `slot` is a descriptor
 /// slot the title owns, or 0.
-pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
+pub unsafe extern "win64" fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
     if resource.is_null() || desc.is_null() {
         premise(UNKNOWN, || "a view of a handle with no description".into());
         return;
@@ -1152,12 +1187,16 @@ struct Detiled {
 ///
 /// # Safety
 /// `data` holds the footprint.
-unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, row_bytes: u64) -> u64 {
+unsafe fn piece_hash(data: *const u8, f: &HostFootprint, rows: u32, row_bytes: u64) -> u64 {
     let mut h = blake3::Hasher::new();
-    let (rows, pitch) = (rows as usize, f.Footprint.RowPitch as usize);
-    for row in 0..f.Footprint.Depth as usize * rows {
+    #[cfg(windows)]
+    let (offset, pitch, depth) = (f.Offset as usize, f.Footprint.RowPitch as usize, f.Footprint.Depth as usize);
+    #[cfg(target_os = "linux")]
+    let (offset, pitch, depth) = (f.offset as usize, f.footprint.row_pitch as usize, f.footprint.depth as usize);
+    let rows = rows as usize;
+    for row in 0..depth * rows {
         // SAFETY: the caller's.
-        h.update(unsafe { std::slice::from_raw_parts(data.add(f.Offset as usize + row * pitch), row_bytes as usize) });
+        h.update(unsafe { std::slice::from_raw_parts(data.add(offset + row * pitch), row_bytes as usize) });
     }
     let bytes = h.finalize();
     u64::from_le_bytes(bytes.as_bytes()[..8].try_into().expect("eight bytes"))
@@ -1198,13 +1237,22 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
         return None;
     }
     let d = hosted.desc();
-    let mips = u32::from(d.MipLevels).max(1);
-    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    #[cfg(windows)]
+    let (mips, slices) = (
+        u32::from(d.MipLevels).max(1),
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) },
+    );
+    #[cfg(target_os = "linux")]
+    let (mips, slices) = (
+        u32::from(d.mip_levels).max(1),
+        if d.dimension == 4 { 1 } else { u32::from(d.depth_or_array_size).max(1) },
+    );
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
+#[cfg(windows)]
 fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -1223,6 +1271,19 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
         );
     }
     (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+}
+
+#[cfg(target_os = "linux")]
+fn footprint(d: &ResourceDesc, sub: u32) -> Option<(PlacedSubresourceFootprint, u32, u64, u64)> {
+    let backend = crate::backend::backend()?;
+    let mut fps = [PlacedSubresourceFootprint::default()];
+    let bytes = backend.copyable_footprints(d, sub, 1, 0, &mut fps);
+    if bytes == u64::MAX || bytes == 0 {
+        return None;
+    }
+    let f = fps[0];
+    let (rows, row_bytes) = linux_rows_and_row_bytes(f.footprint.format, f.footprint.width, f.footprint.height, f.footprint.row_pitch);
+    Some((f, rows, row_bytes, bytes))
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
@@ -1326,7 +1387,14 @@ fn detile(
             continue;
         };
         total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
+        #[cfg(windows)]
+        {
+            f.Offset = total;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            f.offset = total;
+        }
         total += n;
         parts.push((level, slice, sub, f, rows, row_bytes));
     }
@@ -1343,7 +1411,7 @@ fn detile(
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
         let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
+        let these: Vec<&(u32, u32, u32, HostFootprint, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
@@ -1360,9 +1428,19 @@ fn detile(
                 // the detiling just now.
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
+            #[cfg(windows)]
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            #[cfg(target_os = "linux")]
+            add(count, u64::from(f.footprint.row_pitch) * u64::from(rows) * u64::from(f.footprint.depth));
             let mut f = f;
-            f.Offset += at;
+            #[cfg(windows)]
+            {
+                f.Offset += at;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                f.offset += at;
+            }
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
@@ -1693,7 +1771,15 @@ impl Store {
         if asked == 0 {
             return;
         }
+        #[cfg(windows)]
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        #[cfg(target_os = "linux")]
+        let Some([heaps, taken]) = crate::backend::backend()
+            .and_then(|b| b.streamed_allocator_stats())
+            .map(|s| [s.heaps_bytes, s.taken_bytes])
+        else {
+            return;
+        };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -1814,10 +1900,10 @@ struct Loading {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    _buffer: HostBuffer,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
-    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    copies: Vec<(u32, HostFootprint)>,
 }
 // SAFETY: the mapping of a live upload buffer the card only reads; it is
 // read under the handles' lock.
@@ -1967,7 +2053,7 @@ pub(crate) enum AtHandle {
     Mip,
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
-    Loaded(ID3D12Resource, u32),
+    Loaded(HostImage, u32),
     /// Refused (said).
     Refused,
 }
@@ -2043,7 +2129,11 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     match hosted.texture(crate::texevents::Maker::Slot) {
         Some(texture) => {
             add(OBJECTS_MADE, 1);
-            AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
+            #[cfg(windows)]
+            let rest = hosted.rest().0 as u32;
+            #[cfg(target_os = "linux")]
+            let rest = hosted.rest();
+            AtHandle::Loaded(texture.clone(), rest)
         }
         None => {
             premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
@@ -2235,9 +2325,12 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
+    #[cfg(windows)]
     let read = crate::host::host()
         .zip(hosted.made())
         .and_then(|(host, texture)| host.read_now(texture, &plan.parts, plan.total));
+    #[cfg(target_os = "linux")]
+    let read = hosted.made().and_then(|&texture| linux_read_now(texture, &plan.parts, plan.total));
     add(WAIT_US, began.elapsed().as_micros() as u64);
     let Some(bytes) = read else {
         premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} could not be read back from the card"));
@@ -2301,7 +2394,7 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
 /// read-back buffer of `total` bytes; the rows of each depth slice of a
 /// subresource and the bytes of a row with no padding; the level's size.
 struct Plan {
-    parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    parts: Vec<(u32, HostFootprint)>,
     total: u64,
     rows: u32,
     row_bytes: u32,
@@ -2323,7 +2416,45 @@ impl Plan {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_read_now(texture: ImageId, parts: &[(u32, PlacedSubresourceFootprint)], total: u64) -> Option<Vec<u8>> {
+    let backend = crate::backend::backend()?;
+    let buffer = backend.create_buffer(MemoryKind::ReadBack, MemoryPool::ReadBack, total, false, false).ok()?;
+    let cmd = match backend.create_cmd_list(QueueKind::Graphics, true) {
+        Ok(c) => c,
+        Err(_) => {
+            backend.destroy_buffer(buffer);
+            return None;
+        }
+    };
+    for &(sub, footprint) in parts {
+        let dst = TextureCopyLocation::PlacedFootprint { buffer, footprint };
+        let src = TextureCopyLocation::SubresourceIndex { image: texture, subresource: sub };
+        backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+    }
+    let ok = backend.close_cmd_list(cmd).is_ok();
+    let out = if ok {
+        backend.create_fence(0).ok().and_then(|fence| {
+            let ran = backend.queue_submit(QueueKind::Graphics, &[cmd], &[], &[(fence, 1)]).is_ok()
+                && backend.fence_wait_cpu(fence, 1, u64::MAX).unwrap_or(false);
+            backend.destroy_fence(fence);
+            if !ran {
+                return None;
+            }
+            let ptr = backend.buffer_mapped_ptr(buffer)?;
+            // SAFETY: GPU copy finished and `buffer` is mapped for `total` bytes.
+            Some(unsafe { std::slice::from_raw_parts(ptr, total as usize) }.to_vec())
+        })
+    } else {
+        None
+    };
+    backend.destroy_cmd_list(cmd);
+    backend.destroy_buffer(buffer);
+    out
+}
+
 /// The [`Plan`] of title level `level` of `hosted` (of `shape`).
+#[cfg(windows)]
 fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     let host = crate::host::host()?;
     let d = hosted.desc();
@@ -2360,19 +2491,63 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
+    let backend = crate::backend::backend()?;
+    let d = hosted.desc();
+    let three_d = d.dimension == 4;
+    let slices = if three_d { 1 } else { u32::from(d.depth_or_array_size).max(1) };
+    let (base, _) = shape.levels();
+    let mut parts = Vec::with_capacity(slices as usize);
+    let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
+    for slice in 0..slices {
+        let sub = subresource(shape, hosted, level, slice)?;
+        let mut fps = [PlacedSubresourceFootprint::default()];
+        total = total.next_multiple_of(PLACEMENT);
+        let bytes = backend.copyable_footprints(d, sub, 1, total, &mut fps);
+        if bytes == u64::MAX || bytes == 0 {
+            return None;
+        }
+        let f = fps[0];
+        let (r, rb) = linux_rows_and_row_bytes(f.footprint.format, f.footprint.width, f.footprint.height, f.footprint.row_pitch);
+        rows = r;
+        row_bytes = rb;
+        total += bytes;
+        parts.push((sub, f));
+    }
+    let host_level = level.checked_sub(base)?;
+    let depth = if three_d { (u32::from(d.depth_or_array_size) >> host_level).max(1) } else { slices };
+    Some(Plan {
+        parts,
+        total,
+        rows,
+        row_bytes: u32::try_from(row_bytes).ok()?,
+        width: u32::try_from((d.width >> host_level).max(1)).ok()?,
+        height: (d.height >> host_level).max(1),
+        depth,
+    })
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
 /// # Safety
 /// `base` holds every footprint.
-unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
+unsafe fn tight(base: *const u8, parts: &[(u32, HostFootprint)], rows: u32, row_bytes: u32) -> Vec<u8> {
     let (rows, row_bytes) = (rows as usize, row_bytes as usize);
-    let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());
+    #[cfg(windows)]
+    let cap: usize = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
+    #[cfg(target_os = "linux")]
+    let cap: usize = parts.iter().map(|(_, f)| f.footprint.depth as usize * rows * row_bytes).sum();
+    let mut out = Vec::with_capacity(cap);
     for (_, f) in parts {
-        let pitch = f.Footprint.RowPitch as usize;
-        for row in 0..f.Footprint.Depth as usize * rows {
+        #[cfg(windows)]
+        let (offset, pitch, depth) = (f.Offset as usize, f.Footprint.RowPitch as usize, f.Footprint.Depth as usize);
+        #[cfg(target_os = "linux")]
+        let (offset, pitch, depth) = (f.offset as usize, f.footprint.row_pitch as usize, f.footprint.depth as usize);
+        for row in 0..depth * rows {
             // SAFETY: the caller's.
-            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
+            let from = unsafe { std::slice::from_raw_parts(base.add(offset + row * pitch), row_bytes) };
             out.extend_from_slice(from);
         }
     }
@@ -2639,7 +2814,13 @@ pub(crate) fn line(frames: f64) {
         let found = [FROM_SHOWN, FROM_KEPT, NOT_FOUND, KEPT_ENTERED, DROPPED, CHECK_COMPARED, CHECK_UNCOMPARED];
         if kept > 0 || found.iter().any(|&i| c[i] > 0.0) {
             let card = crate::cardmem::figures().map_or("not reported".to_owned(), |f| {
-                let heaps = crate::texheap::bytes().map_or(String::new(), |[heaps, taken]| {
+                #[cfg(windows)]
+                let stats = crate::texheap::bytes();
+                #[cfg(target_os = "linux")]
+                let stats = crate::backend::backend()
+                    .and_then(|b| b.streamed_allocator_stats())
+                    .map(|s| [s.heaps_bytes, s.taken_bytes]);
+                let heaps = stats.map_or(String::new(), |[heaps, taken]| {
                     format!(
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,

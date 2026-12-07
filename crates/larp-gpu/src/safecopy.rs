@@ -40,7 +40,7 @@
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", windows))]
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
@@ -72,25 +72,52 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+std::arch::global_asm!(
+    ".section .text,\"ax\",@progbits",
+    ".p2align 4",
+    ".globl larp_read_in_place",
+    ".type larp_read_in_place, @function",
+    "larp_read_in_place:",
+    "push rdi",
+    "push rsi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    ".globl larp_read_in_place_at",
+    "larp_read_in_place_at:",
+    "rep movsb",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl larp_read_in_place_fault",
+    "larp_read_in_place_fault:",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".size larp_read_in_place, . - larp_read_in_place",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "win64" {
+    fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+}
+
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
-    fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", windows))]
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched and the
-        // faulting thread's context.
         unsafe {
             let r = &*(*info).ExceptionRecord;
             let code = r.ExceptionCode;
@@ -101,17 +128,42 @@ fn install() {
             if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
             context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
             EXCEPTION_CONTINUE_EXECUTION
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_fault));
+    });
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn install() {
+    use larp_loader::linux::seh::ExceptionPointers;
+    use larp_loader::linux::signal::{
+        EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, add_vectored_exception_handler,
+    };
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+    unsafe extern "win64" fn on_fault(info: *mut ExceptionPointers) -> i32 {
+        unsafe {
+            let r = &*(*info).exception_record;
+            let code = r.exception_code;
+            if code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_IN_PAGE_ERROR {
+                return CONTINUE_SEARCH;
+            }
+            let context = &mut *(*info).context_record;
+            if context.rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+                return CONTINUE_SEARCH;
+            }
+            context.rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+            CONTINUE_EXECUTION
+        }
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        add_vectored_exception_handler(1, on_fault);
     });
 }
 

@@ -24,7 +24,7 @@ fn immediate(op: Operand) -> Option<u32> {
     }
 }
 
-pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize, usize)> {
+pub(crate) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize, usize)> {
     let mut constants = HashMap::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {

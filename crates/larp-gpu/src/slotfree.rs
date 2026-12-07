@@ -193,7 +193,7 @@ pub(crate) fn send() {
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
-    let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
+    let push: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
         #[cfg(feature = "diagnostics")]
         if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {

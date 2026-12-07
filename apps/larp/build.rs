@@ -32,7 +32,11 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
-    replacements();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        replacements_spirv();
+    } else {
+        replacements();
+    }
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -117,7 +121,7 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = None;
+    let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
@@ -153,4 +157,174 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+fn find_linux_dxc() -> Option<PathBuf> {
+    let candidate = if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        PathBuf::from(named)
+    } else if Path::new("/usr/bin/dxc").is_file() {
+        PathBuf::from("/usr/bin/dxc")
+    } else {
+        PathBuf::from("dxc")
+    };
+    Command::new(&candidate)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|_| candidate)
+}
+
+fn compile_spirv(dxc: &Path, from: &Path, to: &Path, profile: &str, include_dir: &Path) -> Result<(), String> {
+    let part = to.with_extension("spv.part");
+    let mut temp_src: Option<PathBuf> = None;
+    let src_path = if let Ok(text) = std::fs::read_to_string(from)
+        && text.contains("Tex.GetDimensions(Level, ret.x, Param);")
+    {
+        // Work around DXC SPIR-V crash on scalar `.x` out-param in Texture1D::GetDimensions.
+        let fixed = text.replace("Tex.GetDimensions(Level, ret.x, Param);", "Tex.GetDimensions(Level, ret, Param);");
+        let tmp = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"))
+            .join(from.file_name().expect("shader filename"));
+        std::fs::write(&tmp, fixed).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        temp_src = Some(tmp.clone());
+        tmp
+    } else {
+        from.to_path_buf()
+    };
+    let run_dxc = |unknown_fmt: bool| {
+        let mut cmd = Command::new(dxc);
+        cmd.args([
+            "-nologo",
+            "-T",
+            profile,
+            "-E",
+            "main",
+            "-HV",
+            "2021",
+            "-O3",
+            "-spirv",
+            "-fspv-target-env=vulkan1.3",
+            "-fvk-use-dx-layout",
+            "-fvk-bind-resource-heap",
+            "0",
+            "0",
+            "-fvk-bind-sampler-heap",
+            "4",
+            "0",
+            "-fvk-b-shift",
+            "100",
+            "0",
+            "-fvk-s-shift",
+            "200",
+            "0",
+            "-fvk-t-shift",
+            "0",
+            "1",
+            "-fvk-u-shift",
+            "300",
+            "1",
+        ]);
+        if unknown_fmt {
+            cmd.arg("-fspv-use-unknown-image-format");
+        }
+        if profile.starts_with("ps_") {
+            cmd.arg("-fvk-use-dx-position-w");
+        } else if profile.starts_with("vs_") {
+            cmd.args(["-fvk-support-nonzero-base-vertex", "-fvk-support-nonzero-base-instance"]);
+        }
+        cmd.arg("-I")
+            .arg(include_dir)
+            .arg(&src_path)
+            .arg("-Fo")
+            .arg(&part)
+            .output()
+            .map_err(|e| format!("dxc ({}) did not start: {e}", dxc.display()))
+    };
+    let mut run = run_dxc(true);
+    // Vulkan forbids Unknown image format on OpImageTexelPointer (image atomics); retry with explicit format.
+    if let Ok(ref out) = run
+        && !out.status.success()
+        && String::from_utf8_lossy(&out.stderr).contains("OpImageTexelPointer-04658")
+    {
+        run = run_dxc(false);
+    }
+    if let Some(tmp) = temp_src {
+        let _ = std::fs::remove_file(tmp);
+    }
+    let run = run?;
+    if !run.status.success() {
+        return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
+    }
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn replacements_spirv() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let shaders = repo.join("shaders");
+    let sources = shaders.join("replace");
+    let out = repo.join("target").join("shader-replace-spv");
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    let Ok(entries) = std::fs::read_dir(&sources) else {
+        return;
+    };
+    let Some(compiler) = find_linux_dxc() else {
+        println!("cargo:warning=dxc not found; skipping Linux SPIR-V replacement shader build");
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    files.sort();
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
+    newest_include(&shaders, &mut include);
+    let mut failed: Vec<String> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+    for path in &files {
+        let (Some(name), Some(kind)) =
+            (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+        else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "views" | "interface") {
+            continue;
+        }
+        let Some(profile) = profile(name) else {
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
+            continue;
+        };
+        let from = modified(path);
+        if kind != "hlsl" {
+            let to = out.join(format!("{name}.{kind}"));
+            if modified(&to) < from
+                && let Err(e) = std::fs::copy(path, &to)
+            {
+                failed.push(format!("{}: {e}", to.display()));
+            }
+            continue;
+        }
+        let to = out.join(format!("{name}.spv"));
+        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            continue;
+        }
+        jobs.push((path.clone(), to, profile));
+    }
+    if !jobs.is_empty() {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let errs = std::sync::Mutex::new(Vec::<String>::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((from, to, prof)) = jobs.get(i) else { break };
+                    if let Err(e) = compile_spirv(&compiler, from, to, prof, &sources) {
+                        errs.lock().unwrap().push(e);
+                    }
+                });
+            }
+        });
+        failed.extend(errs.into_inner().unwrap());
+    }
+    assert!(failed.is_empty(), "SPIR-V replacement shaders:\n{}", failed.join("\n"));
 }

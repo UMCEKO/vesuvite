@@ -14,7 +14,7 @@ use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
 /// title images and our console modules are found by name.
-pub extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
+pub extern "win64" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
@@ -22,7 +22,7 @@ pub extern "system" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
 }
 
 /// See [`GetModuleHandleW`].
-pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
+pub extern "win64" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
@@ -48,7 +48,7 @@ fn wide(text: *const u16) -> String {
 
 /// A title image's path is its original file, not our cache copy;
 /// `NULL` means the title's exe.
-pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
+pub extern "win64" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_w(module, out, size);
     };
@@ -60,7 +60,7 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
 }
 
 /// See [`GetModuleFileNameW`].
-pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
+pub extern "win64" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
@@ -102,7 +102,7 @@ const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 /// Console-only DLLs we implement load as a pseudo handle (titles load
 /// `xgameruntime.dll` this way), the title's DLLs as the images we map
 /// (on first use if nothing imports them); anything else loads on the host.
-pub extern "system" fn LoadLibraryExA(
+pub extern "win64" fn LoadLibraryExA(
     name: *const u8,
     file: *mut c_void,
     flags: u32,
@@ -116,7 +116,7 @@ pub extern "system" fn LoadLibraryExA(
 }
 
 /// See [`LoadLibraryExA`].
-pub extern "system" fn LoadLibraryExW(
+pub extern "win64" fn LoadLibraryExW(
     name: *const u16,
     file: *mut c_void,
     flags: u32,
@@ -136,17 +136,17 @@ fn runs_code(flags: u32) -> bool {
     flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
 }
 
-pub extern "system" fn LoadLibraryA(name: *const u8) -> *mut c_void {
+pub extern "win64" fn LoadLibraryA(name: *const u8) -> *mut c_void {
     LoadLibraryExA(name, std::ptr::null_mut(), 0)
 }
 
-pub extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
+pub extern "win64" fn LoadLibraryW(name: *const u16) -> *mut c_void {
     LoadLibraryExW(name, std::ptr::null_mut(), 0)
 }
 
 /// Looks up our implementations behind a pseudo handle; real modules go to
 /// the host.
-pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
+pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
     // `NULL` is the process's exe, which for the title is its own image.
     let module = if module.is_null() {
         runtime::main_image().unwrap_or(0) as *mut c_void
@@ -194,13 +194,13 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
-    let file = path.rsplit('\\').next()?;
+    let file = path.rsplit(['\\', '/']).next()?;
     crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.
-pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
+pub extern "win64" fn FreeLibrary(module: *mut c_void) -> i32 {
     if registry().iter().any(|m| handle(m) == module)
         || runtime::image_path(module as usize).is_some()
     {
@@ -211,12 +211,12 @@ pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
 
 /// Title images hear of thread starts and ends from us, not from the
 /// Windows loader (`larp_loader::disable_thread_calls`).
-pub extern "system" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
+pub extern "win64" fn DisableThreadLibraryCalls(module: *mut c_void) -> i32 {
     host::disable_thread_library_calls(module)
 }
 
 /// Title debug output goes to our log (no debugger needs to be attached).
-pub extern "system" fn OutputDebugStringA(text: *const u8) {
+pub extern "win64" fn OutputDebugStringA(text: *const u8) {
     if !text.is_null() {
         let text = narrow(text);
         host::note_title_output(text.trim());
@@ -225,7 +225,7 @@ pub extern "system" fn OutputDebugStringA(text: *const u8) {
 }
 
 /// See [`OutputDebugStringA`].
-pub extern "system" fn OutputDebugStringW(text: *const u16) {
+pub extern "win64" fn OutputDebugStringW(text: *const u16) {
     if !text.is_null() {
         let text = wide(text);
         host::note_title_output(text.trim());
@@ -235,48 +235,35 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
-pub extern "C" fn exit(code: i32) -> ! {
+pub extern "win64" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     host::exit(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
-pub extern "C" fn abort() -> ! {
+pub extern "win64" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
     host::abort()
 }
 
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
-pub extern "C" fn terminate() -> ! {
+pub extern "win64" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title: calls terminate");
     host::abort()
 }
 
 /// See [`terminate`].
-pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+pub extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
     host::abort()
 }
 
-/// Logs where the host C runtime's `abort` was called from: an exit with
-/// code 3 that the title's own hooks above never see, from inside a host
-/// DLL the title passes through to (its C++ runtime terminating on an
-/// exception nothing catches, a library's own fatal check) or from ours.
-/// Under Proton the title vanished this way during its first load with
-/// nothing in any log. The handler returns, and the abort goes on.
 pub fn report_host_aborts() {
-    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-    unsafe extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-    }
-    extern "C" fn on_abort(_: i32) {
+    fn log_abort() {
         let mut frames = [std::ptr::null_mut(); 40];
-        // SAFETY: fills at most `frames.len()` return addresses.
-        let n = unsafe {
-            RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
-        };
-        let stack: Vec<_> = frames[..usize::from(n)]
+        let n = crate::os::sys::capture_backtrace(0, &mut frames);
+        let stack: Vec<_> = frames[..n]
             .iter()
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
@@ -288,26 +275,39 @@ pub fn report_host_aborts() {
             stack.join(" < ")
         ));
     }
-    const SIGABRT: i32 = 22;
-    // SAFETY: the C runtime's `signal` with a handler of the right type.
-    unsafe { signal(SIGABRT, on_abort) };
+    #[cfg(windows)]
+    {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        extern "C" fn on_abort(_: i32) {
+            log_abort();
+        }
+        const SIGABRT: i32 = 22;
+        unsafe { signal(SIGABRT, on_abort) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        larp_loader::linux::signal::set_abort_hook(log_abort);
+        larp_loader::linux::signal::install_signal_handlers();
+    }
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
 /// reports the crash first; the title still gets its own back.
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
+pub extern "win64" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     host::set_unhandled_exception_filter(report_unhandled);
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
 }
 
-extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+extern "win64" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
-            type Filter = extern "system" fn(*const c_void) -> i32;
+            type Filter = extern "win64" fn(*const c_void) -> i32;
             // SAFETY: the title registered this filter.
             let filter: Filter = unsafe { std::mem::transmute(filter) };
             filter(info)
@@ -316,7 +316,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 }
 
 /// See [`exit`]; only the current process is logged.
-pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
+pub extern "win64" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
     }
@@ -421,32 +421,25 @@ pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
 }
 
 /// `int* __p___argc()`: the address of the title's argument count.
-pub extern "C" fn __p___argc() -> *mut i32 {
+pub extern "win64" fn __p___argc() -> *mut i32 {
     match TITLE_ARGS.get() {
         Some(args) => args.argc as *mut i32,
-        None => host!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut i32)(),
+        None => host!("ucrtbase.dll", "__p___argc": extern "win64" fn() -> *mut i32)(),
     }
 }
 
 /// `char*** __p___argv()`: the address of the title's argument vector.
-pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
+pub extern "win64" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
     match TITLE_ARGS.get() {
         Some(args) => args.argv as *mut *mut *mut std::ffi::c_char,
         None => {
-            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)()
+            host!("ucrtbase.dll", "__p___argv": extern "win64" fn() -> *mut *mut *mut std::ffi::c_char)(
+            )
         }
     }
 }
 
-/// `_register_thread_local_exe_atexit_callback`, which the title's C runtime
-/// calls at its start with what runs the destructors of its executable's
-/// thread-local objects: taken here and not handed to the host's C runtime.
-/// That one keeps a single callback for the process and ends the process
-/// at a second (`terminate`), and the host program's own start-up may have
-/// registered one first (the build with the Tracy client does). The
-/// title's is not called: it would run at the title's return from `main`,
-/// where the process ends.
-pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
+pub extern "win64" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
@@ -496,6 +489,7 @@ pub(crate) fn callers() -> String {
     host::callers()
 }
 
+#[cfg(windows)]
 mod host {
     use std::ffi::c_void;
 
@@ -589,12 +583,12 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
-    pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
+    pub(super) fn set_unhandled_exception_filter(filter: extern "win64" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
             windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(
                 std::mem::transmute::<
-                    extern "system" fn(*const c_void) -> i32,
+                    extern "win64" fn(*const c_void) -> i32,
                     windows_sys::Win32::System::Diagnostics::Debug::LPTOP_LEVEL_EXCEPTION_FILTER,
                 >(filter),
             )
@@ -623,6 +617,111 @@ mod host {
             )
         };
         let names: Vec<_> = frames[..usize::from(n)]
+            .iter()
+            .map(|&f| larp_loader::locate(f as usize))
+            .collect();
+        names.join(" < ")
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod host {
+    use std::ffi::c_void;
+
+    use crate::modules::files::host;
+
+    pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
+        host!("kernel32.dll", "GetModuleHandleW": extern "win64" fn(*const u16) -> *mut c_void)(
+            name,
+        )
+    }
+
+    pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
+        host!("kernel32.dll", "GetModuleHandleA": extern "win64" fn(*const u8) -> *mut c_void)(name)
+    }
+
+    pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
+        host!("kernel32.dll", "GetModuleFileNameW": extern "win64" fn(*mut c_void, *mut u16, u32) -> u32)(
+            module, out, size,
+        )
+    }
+
+    pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
+        host!("kernel32.dll", "GetModuleFileNameA": extern "win64" fn(*mut c_void, *mut u8, u32) -> u32)(
+            module, out, size,
+        )
+    }
+
+    pub(super) fn set_last_error(code: u32) {
+        crate::os::sys::set_last_error(code);
+    }
+
+    pub(super) fn load_library_ex_a(name: *const u8, file: *mut c_void, flags: u32) -> *mut c_void {
+        host!("kernel32.dll", "LoadLibraryExA": extern "win64" fn(*const u8, *mut c_void, u32) -> *mut c_void)(
+            name, file, flags,
+        )
+    }
+
+    pub(super) fn load_library_ex_w(
+        name: *const u16,
+        file: *mut c_void,
+        flags: u32,
+    ) -> *mut c_void {
+        host!("kernel32.dll", "LoadLibraryExW": extern "win64" fn(*const u16, *mut c_void, u32) -> *mut c_void)(
+            name, file, flags,
+        )
+    }
+
+    pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
+        host!("kernel32.dll", "GetProcAddress": extern "win64" fn(*mut c_void, *const u8) -> *mut c_void)(
+            module, name,
+        )
+    }
+
+    pub(super) fn free_library(module: *mut c_void) -> i32 {
+        host!("kernel32.dll", "FreeLibrary": extern "win64" fn(*mut c_void) -> i32)(module)
+    }
+
+    pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {
+        match larp_loader::disable_thread_calls(module as usize) {
+            Some(done) => i32::from(done),
+            None => 1,
+        }
+    }
+
+    pub(super) fn exit(code: i32) -> ! {
+        unsafe { libc::exit(code) }
+    }
+
+    pub(super) fn abort() -> ! {
+        unsafe { libc::abort() }
+    }
+
+    pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        if process as isize == -1 {
+            unsafe { libc::_exit(code as i32) };
+        }
+        0
+    }
+
+    pub(super) fn set_unhandled_exception_filter(filter: extern "win64" fn(*const c_void) -> i32) {
+        let handler: larp_loader::linux::signal::VehHandler =
+            unsafe { std::mem::transmute(filter) };
+        larp_loader::linux::signal::set_unhandled_exception_filter(Some(handler));
+    }
+
+    pub(super) fn report_unhandled(info: *const c_void) {
+        unsafe { larp_loader::report_unhandled(info.cast()) };
+    }
+
+    pub(super) fn note_title_output(line: &str) {
+        larp_loader::note_title_output(line);
+    }
+
+    pub(super) fn callers() -> String {
+        let mut frames = [std::ptr::null_mut(); 12];
+        let n = crate::os::sys::capture_backtrace(2, &mut frames);
+        let names: Vec<_> = frames[..n]
             .iter()
             .map(|&f| larp_loader::locate(f as usize))
             .collect();

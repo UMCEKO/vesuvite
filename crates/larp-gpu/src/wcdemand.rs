@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc, VirtualFree};
 
 /// The host's page.
@@ -100,12 +101,13 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let mut live = live();
     live.insert(at, len);
     let started = std::time::Instant::now();
-    // SAFETY: pages of the heap's reservation; committing a committed page
-    // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+    #[cfg(windows)]
+    let ok = !unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null();
+    #[cfg(target_os = "linux")]
+    let ok = unsafe { crate::os::commit(from as *mut std::ffi::c_void, to - from) };
     COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     COUNTS[COMMITS].fetch_add(1, Relaxed);
-    if done.is_null() {
+    if !ok {
         let error = std::io::Error::last_os_error();
         COUNTS[3].fetch_add(1, Relaxed);
         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
@@ -135,10 +137,12 @@ pub fn freeing(allocator: usize, at: usize) {
     COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
     if from < to {
         let started = std::time::Instant::now();
-        // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches; the allocator has not freed the range yet,
-        // so none is handed it meanwhile.
+        #[cfg(windows)]
         unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
+        #[cfg(target_os = "linux")]
+        unsafe {
+            crate::os::decommit(from as *mut std::ffi::c_void, to - from);
+        }
         COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         COUNTS[DECOMMITS].fetch_add(1, Relaxed);
     }
@@ -165,6 +169,7 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
 
 /// Installs the handler for an access of the heap outside a live
 /// allocation, once.
+#[cfg(windows)]
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -181,9 +186,6 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let page = at & !(PAGE - 1);
-        // SAFETY: a page of the heap's reservation. No lock is taken: a
-        // free giving the same page back at this moment leaves it to fault
-        // once more.
         if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -198,9 +200,42 @@ fn install() {
         EXCEPTION_CONTINUE_EXECUTION
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: a handler that reads the record it is given and commits
-    // memory of ours.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(outside));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn install() {
+    use larp_loader::linux::seh::ExceptionPointers;
+    use larp_loader::linux::signal::{EXCEPTION_ACCESS_VIOLATION, add_vectored_exception_handler};
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+    unsafe extern "win64" fn outside(info: *mut ExceptionPointers) -> i32 {
+        let r = unsafe { &*(*info).exception_record };
+        if r.exception_code != EXCEPTION_ACCESS_VIOLATION || r.number_parameters < 2 {
+            return CONTINUE_SEARCH;
+        }
+        let (what, at) = (r.exception_information[0], r.exception_information[1]);
+        if what > 1 || !in_range(at) {
+            return CONTINUE_SEARCH;
+        }
+        let page = at & !(PAGE - 1);
+        if !unsafe { crate::os::commit(page as *mut std::ffi::c_void, PAGE) } {
+            return CONTINUE_SEARCH;
+        }
+        if COUNTS[2].fetch_add(1, Relaxed) < 8 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                code = format_args!("{:#x}", r.exception_address as usize),
+                write = what == 1,
+                "write-combined heap: an access outside a live allocation, its page committed"
+            );
+        }
+        CONTINUE_EXECUTION
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        add_vectored_exception_handler(1, outside);
     });
 }

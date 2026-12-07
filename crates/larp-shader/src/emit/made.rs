@@ -46,7 +46,7 @@ use crate::structure::{Atom, Bool, LaneExit, Meets, Structured};
 
 /// What [`find`] proved.
 #[derive(Debug, Default)]
-pub(super) struct Made {
+pub(crate) struct Made {
     /// Values for which the lowering keeps what the scalars make beside the register's value.
     pub needed: HashSet<Value>,
     /// Compares (block, instruction) of such values that a select among them reads: lowered
@@ -123,7 +123,7 @@ fn kind(inst: &Inst) -> Option<Kind> {
 }
 
 /// Whether `name` writes 16 bits of its destination and keeps the rest.
-pub(super) fn partial(name: &str) -> bool {
+pub(crate) fn partial(name: &str) -> bool {
     if name.starts_with("v_pk_") || name.starts_with("v_cvt_pk") {
         return false;
     }
@@ -139,7 +139,7 @@ pub(super) fn partial(name: &str) -> bool {
 /// The registers an instruction reads as operands ([`crate::ir::operand_reads`]) and, for
 /// one that adds into its destination (`v_fmac_f32` and the like), the destination: its old
 /// value is an operand there, which the lowering reads as one.
-pub(super) fn operands(p: &Program, inst: &Inst) -> Vec<Reg> {
+pub(crate) fn operands(p: &Program, inst: &Inst) -> Vec<Reg> {
     let mut regs = crate::ir::operand_reads(p, inst);
     let name = inst.name();
     let accumulates = name.contains("mac_") || name.starts_with("v_dot") && name.contains("c_");
@@ -313,7 +313,7 @@ fn implied(
 
 /// The values made of scalars and the first-lane reads they serve. `all`: per block, whether
 /// every lane runs it (`lower::all_lane_blocks`).
-pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
+pub(crate) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {

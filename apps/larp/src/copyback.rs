@@ -88,14 +88,14 @@ impl At {
     /// `rva` is a title function of no argument.
     unsafe fn call0(&self, rva: usize) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f()
     }
     /// # Safety
     /// `rva` is a title function of this argument.
     unsafe fn call1(&self, rva: usize, a: u64) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f(a)
     }
     /// `d3dx_format_bits_per_element_q(format) -> bits`.
@@ -138,7 +138,7 @@ fn buffer_of(resource: usize, case: Case) -> u64 {
 /// is +0 the rtgt, +8 the texture's readback buffer, +0x10 bytes per texel,
 /// +0x14 and +0x18 the level's width and height. Only caller
 /// `tex_water_region_map_create_q`.
-extern "system" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
+extern "win64" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
     let t = at();
     let (view, rtgt) = (view as usize, rtgt as usize);
     let id = t.thread_id();
@@ -166,7 +166,7 @@ extern "system" fn view_init(view: u64, rtgt: u64, _c: u64) -> u64 {
 /// address. A view with no address takes its texture's readback buffer,
 /// where the title took the texture's memory. Its one caller
 /// (`tex_water_query_cpu_views_pick_slots`) drops the result.
-extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -> u64 {
+extern "win64" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -> u64 {
     let t = at();
     let (calls, g) = (&t.c.calls, &t.c.globals);
     let (query, slots) = (query as usize, slots as usize);
@@ -237,13 +237,13 @@ extern "system" fn views_setup(query: u64, slots: u64, a: f32, b: f32, c: f32) -
 /// 0)`), then, unless it has one, its CPU pointer (+0x10) is the texture's
 /// readback buffer. Callers `tex_water_targets_a_create_q` (set A) and
 /// `tex_water_targets_b_create_q` (set B); the result is dropped.
-extern "system" fn target_create(object: u64, format: u64, width: u64, height: u64, cpu: u64) -> u64 {
+extern "win64" fn target_create(object: u64, format: u64, width: u64, height: u64, cpu: u64) -> u64 {
     let t = at();
     // SAFETY: the title's function of seven arguments, the arguments as the
     // title passes them on (the fifth a qword 0, the sixth the byte, the
     // seventh a dword 0).
     unsafe {
-        let f: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 =
+        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 =
             std::mem::transmute(t.f(t.c.calls.uav_target_create));
         f(object, format, width, height, 0, cpu & 0xFF, 0);
     }
@@ -266,7 +266,7 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
 /// The title zeroes set A's ten targets through their CPU pointers once,
 /// when it has made them; those pointers are readback buffers, zeros
 /// until their first copy. Its one caller tail-jumps to it.
-extern "system" fn targets_a_clear() -> u64 {
+extern "win64" fn targets_a_clear() -> u64 {
     0
 }
 
@@ -278,7 +278,7 @@ extern "system" fn targets_a_clear() -> u64 {
 /// target is followed by its copy: made at the step's first read, the
 /// buffer would hold zeros for that read, the dispatch it reads sent before
 /// the ask. Only caller `tex_water_query_items_init_q` (32 items).
-extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
+extern "win64" fn query_item_create(item: u64, layout: u64) -> u64 {
     let t = at();
     let at = item as usize;
     // SAFETY: the title's item in its making; its functions of two and of
@@ -286,10 +286,10 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
     unsafe {
         put::<u32>(at + 0x38, 0);
         put::<u32>(at + 0x30, 2);
-        let buffer: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(t.f(t.c.calls.query_item_buffer));
+        let buffer: extern "win64" fn(u64, u64) -> u64 = std::mem::transmute(t.f(t.c.calls.query_item_buffer));
         buffer(item, layout);
         buffer(item + 0x18, layout);
-        let create: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+        let create: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 =
             std::mem::transmute(t.f(t.c.calls.uav_target_create_square));
         create(item + 0x278, 0x32, 0x40, 0, 0);
         let texture = get::<usize>(get::<usize>(at + 0x278) + 8);
@@ -302,7 +302,7 @@ extern "system" fn query_item_create(item: u64, layout: u64) -> u64 {
 /// In place of the call of `tex_cpu_address_of_q(memory, resource)` at
 /// 0x141491356 in `tex_water_query_readback_step_q` (state 3): the query
 /// target's readback buffer, which the step reads right after.
-extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
+extern "win64" fn query_target(_memory: u64, resource: u64) -> u64 {
     let address = buffer_of(resource as usize, Case::QueryTarget);
     #[cfg(feature = "diagnostics")]
     larp_hle::copyback::check::read_buffer(address as usize);
@@ -317,7 +317,7 @@ extern "system" fn query_target(_memory: u64, resource: u64) -> u64 {
 /// pitch (`buffers::item_copy`); any other destination, the title's copy of
 /// the texture's memory (`CopyMemoryToMemoryX`, list vt+0x1F0, of the
 /// texture's GPU address, item+0x24 bytes).
-extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
+extern "win64" fn copy_from_texture(context: u64, item: u64) -> u64 {
     let t = at();
     let g = &t.c.globals;
     let (context, item) = (context as usize, item as usize);
@@ -339,7 +339,7 @@ extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
         let size = u64::from(get::<u32>(item + 0x24));
         let source = t.call1(t.c.calls.gpu_address, get::<u64>(item + 0x30));
         let destination = get::<u64>(item + 0x50);
-        let method: extern "system" fn(usize, u64, u64, u64, u32) -> u64 =
+        let method: extern "win64" fn(usize, u64, u64, u64, u32) -> u64 =
             std::mem::transmute(get::<usize>(get::<usize>(list) + 0x1F0));
         method(list, destination, source, size, 0);
     }
@@ -350,7 +350,7 @@ extern "system" fn copy_from_texture(context: u64, item: u64) -> u64 {
 /// item's copy destination (+0x50), if any, freed and cleared; a block of
 /// the layer's goes back to it (`buffers::item_free`), any other to the
 /// title's allocator (`j_j_xmem_free_any_allocator_0`).
-extern "system" fn free_copy_dest(item: u64) -> u64 {
+extern "win64" fn free_copy_dest(item: u64) -> u64 {
     let t = at();
     let item = item as usize;
     // SAFETY: the title's item; the title's function of one argument.
@@ -396,8 +396,8 @@ pub(crate) unsafe fn item_block(item: usize, resource: usize, layout: usize) -> 
     // SAFETY: by the caller: the item's fields and the layout's methods.
     unsafe {
         let methods = get::<usize>(layout);
-        let size: extern "system" fn(usize) -> u64 = std::mem::transmute(get::<usize>(methods + 56));
-        let offset: extern "system" fn(usize, u32, u32, u32, u32) -> u64 = std::mem::transmute(get::<usize>(methods + 16));
+        let size: extern "win64" fn(usize) -> u64 = std::mem::transmute(get::<usize>(methods + 56));
+        let offset: extern "win64" fn(usize, u32, u32, u32, u32) -> u64 = std::mem::transmute(get::<usize>(methods + 16));
         let pitch = get::<u32>(item + 0x58);
         let layout_size = size(layout) & 0xFFFF_FFFF;
         let row = offset(layout, 0, 1, 0, 0);
@@ -447,10 +447,10 @@ static SET_A_SAMPLE: AtomicUsize = AtomicUsize::new(0);
 /// In place of `tex_water_region_map_sample_q(query, out, xy)`: the check
 /// judges the read of the views' buffers.
 #[cfg(feature = "diagnostics")]
-extern "system" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 {
+extern "win64" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 {
     larp_hle::copyback::check::read_views(query as usize);
     // SAFETY: the function as it was; the fourth register is passed as found.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(REGION_SAMPLE.load(Ordering::Acquire)) };
     original(query, out, xy, d)
 }
@@ -459,7 +459,7 @@ extern "system" fn region_sampled(query: u64, out: u64, xy: u64, d: u64) -> u64 
 /// check judges the ring slot it reads, `(slot + 1) % 3`, as the function
 /// picks it (kind 1, both records of the slot; a kind past 1 reads as 2).
 #[cfg(feature = "diagnostics")]
-extern "system" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) -> u64 {
+extern "win64" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) -> u64 {
     let t = at();
     let b = &t.c.set_b;
     // SAFETY: the title's globals in its mapped image; the records'
@@ -478,7 +478,7 @@ extern "system" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) ->
         }
     }
     // SAFETY: the function as it was, which takes the four arguments.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(SET_B_SAMPLE.load(Ordering::Acquire)) };
     original(kind, cells, count, out)
 }
@@ -486,7 +486,7 @@ extern "system" fn set_b_sampled(kind: u64, cells: u64, count: u64, out: u64) ->
 /// In place of `tex_water_query_sample_set_a_q(entry, xy, out, out)`: the
 /// check judges the set A targets whose CPU pointers the entry holds.
 #[cfg(feature = "diagnostics")]
-extern "system" fn set_a_sampled(entry: u64, xy: u64, a: u64, b: u64) -> u64 {
+extern "win64" fn set_a_sampled(entry: u64, xy: u64, a: u64, b: u64) -> u64 {
     let pointers = at().c.set_a_pointers;
     if entry != 0 {
         let mut cpus = [0usize; 8];
@@ -501,7 +501,7 @@ extern "system" fn set_a_sampled(entry: u64, xy: u64, a: u64, b: u64) -> u64 {
         );
     }
     // SAFETY: as above.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(SET_A_SAMPLE.load(Ordering::Acquire)) };
     original(entry, xy, a, b)
 }

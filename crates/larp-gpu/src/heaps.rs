@@ -48,12 +48,22 @@
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{BufferId, HeapId, MemoryKind, MemoryPool};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+#[cfg(windows)]
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
@@ -83,10 +93,23 @@ impl Kind {
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
+
+    #[cfg(target_os = "linux")]
+    fn to_abi(self) -> MemoryKind {
+        match self {
+            Kind::Card => MemoryKind::Card,
+            Kind::Upload => MemoryKind::Upload,
+            Kind::ReadBack => MemoryKind::ReadBack,
+            Kind::Shared => MemoryKind::Shared,
+        }
+    }
 }
 
 struct Heap {
+    #[cfg(windows)]
     heap: ID3D12Heap,
+    #[cfg(target_os = "linux")]
+    heap: HeapId,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -137,6 +160,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
+#[cfg(windows)]
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
@@ -217,6 +241,68 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     Some((heap, number, 0))
 }
 
+#[cfg(target_os = "linux")]
+#[track_caller]
+fn take(kind: Kind, len: u64) -> Option<(HeapId, usize, u64)> {
+    {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        let fullest = pool
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref()?;
+                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                Some((h.free_bytes, i, at, n))
+            })
+            .min_by_key(|&(free, ..)| free);
+        if let Some((_, i, at, n)) = fullest
+            && let Some(h) = pool.heaps[i].as_mut()
+        {
+            h.free.remove(&at);
+            if n > len {
+                h.free.insert(at + len, n - len);
+            }
+            h.free_bytes -= len;
+            return Some((h.heap, i, at));
+        }
+        if pool.refused {
+            return None;
+        }
+    }
+    let backend = crate::backend::backend()?;
+    let Ok(heap) = backend.create_heap(kind.to_abi(), MemoryPool::Copies, HEAP, false) else {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        return None;
+    };
+    crate::made::at("heap of placed buffers", HEAP);
+    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    let mut free = BTreeMap::new();
+    if HEAP > len {
+        free.insert(len, HEAP - len);
+    }
+    let made = Heap { heap, free, free_bytes: HEAP - len };
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    let number = match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => {
+            pool.heaps[i] = Some(made);
+            i
+        }
+        None => {
+            pool.heaps.push(Some(made));
+            pool.heaps.len() - 1
+        }
+    };
+    Some((heap, number, 0))
+}
+
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
 fn give(kind: usize, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
@@ -256,14 +342,31 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if let Some(b) = crate::backend::backend() {
+            b.destroy_heap(h.heap);
+        }
         drop(h);
     }
 }
+
+#[cfg(target_os = "linux")]
+struct LinuxPiece {
+    pool: crate::hostmem::Pool,
+    kind: Kind,
+    heap: usize,
+    at: u64,
+    len: u64,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_PIECES: Mutex<Option<HashMap<BufferId, LinuxPiece>>> = Mutex::new(None);
 
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
 /// field the table of `IUnknown`'s three methods). Its bytes are counted in
 /// `pool` (`crate::hostmem`) while it is taken.
+#[cfg(windows)]
 #[repr(C)]
 struct Piece {
     methods: &'static Methods,
@@ -275,20 +378,24 @@ struct Piece {
     len: u64,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct Methods {
-    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    query: unsafe extern "win64" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut c_void) -> u32,
 }
 
+#[cfg(windows)]
 static METHODS: Methods = Methods { query: Piece::query, add_ref: Piece::add_ref, release: Piece::release };
 
 /// The key of a [`Piece`] in a buffer's private data.
+#[cfg(windows)]
 const KEY: GUID = GUID::from_u128(0x8f3a_2c51_6d0b_4e7a_9c14_5b2e_71d8_a6f3);
 
+#[cfg(windows)]
 impl Piece {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    unsafe extern "win64" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_POINTER;
         }
@@ -304,12 +411,12 @@ impl Piece {
         windows::Win32::Foundation::E_NOINTERFACE
     }
 
-    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
         // SAFETY: a live `Piece`.
         unsafe { &*this.cast::<Piece>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    unsafe extern "win64" fn release(this: *mut c_void) -> u32 {
         // SAFETY: a live `Piece`.
         let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
@@ -326,6 +433,7 @@ impl Piece {
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
 /// Its bytes are not zeroed.
+#[cfg(windows)]
 #[track_caller]
 pub(crate) fn buffer(
     device: &ID3D12Device,
@@ -394,6 +502,47 @@ pub(crate) fn buffer(
     Some(buffer)
 }
 
+#[cfg(target_os = "linux")]
+#[track_caller]
+pub(crate) fn buffer(kind: Kind, pool: crate::hostmem::Pool, size: u64, uav: bool) -> Option<BufferId> {
+    let len = size.max(1).next_multiple_of(STEP);
+    if len > MOST {
+        return None;
+    }
+    let backend = crate::backend::backend()?;
+    let (heap, number, at) = take(kind, len)?;
+    let Ok(buffer) = backend.create_placed_buffer(heap, at, size.max(1), uav) else {
+        give(kind as usize, number, at, len);
+        return None;
+    };
+    LINUX_PIECES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(buffer, LinuxPiece { pool, kind, heap: number, at, len });
+    crate::hostmem::piece(pool, kind.place(), len);
+    COUNT[0].fetch_add(1, Ordering::Relaxed);
+    Some(buffer)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn free_buffer(buffer: BufferId) -> bool {
+    let piece = LINUX_PIECES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&buffer));
+    let Some(piece) = piece else {
+        return false;
+    };
+    if let Some(b) = crate::backend::backend() {
+        b.destroy_buffer(buffer);
+    }
+    crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+    give(piece.kind as usize, piece.heap, piece.at, piece.len);
+    true
+}
+
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
 /// resource are mapped to (`crate::sparse`). Counted in its pool (`crate::hostmem`) while it is
 /// held, and given back when it is dropped: its holder drops it only once no tile is mapped to
@@ -403,7 +552,10 @@ pub(crate) fn buffer(
 /// aliasing barrier there ("the synchronization definition of ExecuteCommandLists is equivalent
 /// to an aliasing barrier", `CreatePlacedResource`), and a buffer needs no initialization.
 pub(crate) struct Tiles {
+    #[cfg(windows)]
     heap: ID3D12Heap,
+    #[cfg(target_os = "linux")]
+    heap: HeapId,
     number: usize,
     at: u64,
     len: u64,
@@ -418,8 +570,14 @@ unsafe impl Sync for Tiles {}
 
 impl Tiles {
     /// The heap it lies in.
+    #[cfg(windows)]
     pub(crate) fn heap(&self) -> &ID3D12Heap {
         &self.heap
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn heap(&self) -> HeapId {
+        self.heap
     }
 
     /// Its offset in the heap, in bytes (on 64 KiB, a tile's size).
@@ -438,11 +596,22 @@ impl Drop for Tiles {
 /// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
+#[cfg(windows)]
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
+    crate::hostmem::piece(pool, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tiles(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+        return None;
+    }
+    let (heap, number, at) = take(kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }

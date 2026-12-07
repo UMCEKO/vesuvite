@@ -24,7 +24,7 @@
 //! Windows interface; the rest is compiled for Windows only.
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 #[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
@@ -38,6 +38,35 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessorNumber};
+
+#[cfg(target_os = "linux")]
+use crate::linux::seh::{M128A, Win64Context};
+
+#[cfg(windows)]
+type CpuContext = CONTEXT;
+#[cfg(target_os = "linux")]
+type CpuContext = Win64Context;
+
+#[cfg(target_os = "linux")]
+const MEM_COMMIT: u32 = 0x1000;
+#[cfg(target_os = "linux")]
+const PAGE_READONLY: u32 = 0x02;
+#[cfg(target_os = "linux")]
+const PAGE_READWRITE: u32 = 0x04;
+#[cfg(target_os = "linux")]
+const PAGE_WRITECOPY: u32 = 0x08;
+#[cfg(target_os = "linux")]
+const PAGE_EXECUTE_READ: u32 = 0x20;
+#[cfg(target_os = "linux")]
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+#[cfg(target_os = "linux")]
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+#[cfg(target_os = "linux")]
+const PAGE_GUARD: u32 = 0x100;
+#[cfg(target_os = "linux")]
+const PAGE_NOCACHE: u32 = 0x200;
+#[cfg(target_os = "linux")]
+const PAGE_WRITECOMBINE: u32 = 0x400;
 
 /// The host's page size: the faulting instruction's page is readable, the
 /// next one need not be.
@@ -464,53 +493,170 @@ impl Answers {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 thread_local! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
 }
 
 /// Exceptions handled (diagnostics).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 static EMULATED: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// A thread is replacing a `clwb` (see [`jump_over`]).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
-/// Does the work of the instruction at `ctx.Rip` if it is one the console's
-/// processor has and this one may lack. Returns -1
-/// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
-/// state the instruction would have left; 0 when it did not, `ctx`
-/// unchanged.
-///
-/// # Safety
-/// `ctx` is the faulting thread's context, from the exception being dispatched.
 #[cfg(windows)]
-pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
-    let rip = ctx.Rip;
+fn ctx_rip(ctx: &CpuContext) -> u64 {
+    ctx.Rip
+}
+#[cfg(target_os = "linux")]
+fn ctx_rip(ctx: &CpuContext) -> u64 {
+    ctx.rip
+}
+
+#[cfg(windows)]
+fn ctx_set_rip(ctx: &mut CpuContext, v: u64) {
+    ctx.Rip = v;
+}
+#[cfg(target_os = "linux")]
+fn ctx_set_rip(ctx: &mut CpuContext, v: u64) {
+    ctx.rip = v;
+}
+
+#[cfg(windows)]
+fn ctx_rax(ctx: &CpuContext) -> u64 {
+    ctx.Rax
+}
+#[cfg(target_os = "linux")]
+fn ctx_rax(ctx: &CpuContext) -> u64 {
+    ctx.rax
+}
+
+#[cfg(windows)]
+fn ctx_set_rax(ctx: &mut CpuContext, v: u64) {
+    ctx.Rax = v;
+}
+#[cfg(target_os = "linux")]
+fn ctx_set_rax(ctx: &mut CpuContext, v: u64) {
+    ctx.rax = v;
+}
+
+#[cfg(windows)]
+fn ctx_rcx(ctx: &CpuContext) -> u64 {
+    ctx.Rcx
+}
+#[cfg(target_os = "linux")]
+fn ctx_rcx(ctx: &CpuContext) -> u64 {
+    ctx.rcx
+}
+
+#[cfg(windows)]
+fn ctx_set_rdx(ctx: &mut CpuContext, v: u64) {
+    ctx.Rdx = v;
+}
+#[cfg(target_os = "linux")]
+fn ctx_set_rdx(ctx: &mut CpuContext, v: u64) {
+    ctx.rdx = v;
+}
+
+#[cfg(windows)]
+fn ctx_eflags(ctx: &CpuContext) -> u32 {
+    ctx.EFlags
+}
+#[cfg(target_os = "linux")]
+fn ctx_eflags(ctx: &CpuContext) -> u32 {
+    ctx.eflags
+}
+
+#[cfg(windows)]
+fn ctx_set_eflags(ctx: &mut CpuContext, v: u32) {
+    ctx.EFlags = v;
+}
+#[cfg(target_os = "linux")]
+fn ctx_set_eflags(ctx: &mut CpuContext, v: u32) {
+    ctx.eflags = v;
+}
+
+#[cfg(windows)]
+unsafe fn xmm_get(ctx: &CpuContext, i: usize) -> Option<(u64, i64)> {
+    let xmm = unsafe { &ctx.Anonymous.FltSave.XmmRegisters };
+    xmm.get(i).map(|x| (x.Low, x.High))
+}
+#[cfg(target_os = "linux")]
+unsafe fn xmm_get(ctx: &CpuContext, i: usize) -> Option<(u64, i64)> {
+    ctx.xmm.get(i).map(|x| (x.low, x.high))
+}
+
+#[cfg(windows)]
+unsafe fn xmm_set(ctx: &mut CpuContext, i: usize, low: u64, high: i64) -> bool {
+    let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
+    let Some(d) = xmm.get_mut(i) else {
+        return false;
+    };
+    *d = M128A {
+        Low: low,
+        High: high,
+    };
+    true
+}
+#[cfg(target_os = "linux")]
+unsafe fn xmm_set(ctx: &mut CpuContext, i: usize, low: u64, high: i64) -> bool {
+    let Some(d) = ctx.xmm.get_mut(i) else {
+        return false;
+    };
+    *d = M128A { low, high };
+    true
+}
+
+#[cfg(windows)]
+unsafe fn read_rdpru_counter() -> u64 {
+    let mut count = 0i64;
+    unsafe { QueryPerformanceCounter(&mut count) };
+    count as u64
+}
+#[cfg(target_os = "linux")]
+unsafe fn read_rdpru_counter() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64)
+        .wrapping_mul(10_000_000)
+        .wrapping_add((ts.tv_nsec as u64) / 100)
+}
+
+#[cfg(windows)]
+unsafe fn current_processor_number() -> u32 {
+    unsafe { GetCurrentProcessorNumber() }
+}
+#[cfg(target_os = "linux")]
+unsafe fn current_processor_number() -> u32 {
+    unsafe { libc::sched_getcpu() }.max(0) as u32
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) unsafe fn emulate(ctx: &mut CpuContext) -> i32 {
+    let rip = ctx_rip(ctx);
     let mut bytes = [0u8; WINDOW];
     let room = (PAGE - (rip & (PAGE - 1))).min(WINDOW as u64) as usize;
-    // SAFETY: `room` bytes from `Rip` stay inside its page, which the
-    // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
-        // SAFETY: the rest of the window lies in the page after `Rip`'s,
-        // which Windows said is readable.
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else { return 0 };
-    // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
@@ -533,120 +679,87 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     -1
 }
 
-/// Does `op`'s work on `ctx`, `next` the address after it. False when it
-/// cannot be done (memory that may not be written), `ctx` then unchanged.
-///
-/// # Safety
-/// As [`emulate`].
-#[cfg(windows)]
-unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
+#[cfg(any(windows, target_os = "linux"))]
+unsafe fn apply(ctx: &mut CpuContext, op: Op, next: u64) -> bool {
     match op {
         Op::Clzero { addr32 } => {
-            let address = if addr32 {
-                ctx.Rax & 0xffff_ffff
-            } else {
-                ctx.Rax
-            };
+            let rax = ctx_rax(ctx);
+            let address = if addr32 { rax & 0xffff_ffff } else { rax };
             let line = address & !(LINE - 1);
             if writable_end(line).is_none() {
                 return false;
             }
-            // SAFETY: the line lies in a region Windows said is writable
-            // (lines are aligned, regions are whole pages).
             unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
         }
         Op::ZeroLoop { limit } => {
             let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
-            // SAFETY: forwarded from the caller.
             return unsafe { zero(ctx, limit, next) };
         }
         Op::Rdpru => {
-            // MPERF and APERF; any other register reads as zero.
-            let value = if ctx.Rcx as u32 <= 1 {
-                let mut count = 0i64;
-                // SAFETY: writes the counter to a local.
-                unsafe { QueryPerformanceCounter(&mut count) };
-                count as u64
+            let value = if ctx_rcx(ctx) as u32 <= 1 {
+                unsafe { read_rdpru_counter() }
             } else {
                 0
             };
-            ctx.Rax = value & 0xffff_ffff;
-            ctx.Rdx = value >> 32;
+            ctx_set_rax(ctx, value & 0xffff_ffff);
+            ctx_set_rdx(ctx, value >> 32);
         }
         Op::Rdpid { reg } => {
-            // SAFETY: no arguments; reads the thread's processor number.
-            let processor = unsafe { GetCurrentProcessorNumber() };
+            let processor = unsafe { current_processor_number() };
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
         Op::Monitorx => {}
         Op::Mwaitx => std::hint::spin_loop(),
         Op::Clwb { plain } => {
-            let len = next.saturating_sub(ctx.Rip) as usize;
-            // SAFETY: the instruction's bytes, which the processor fetched.
-            let replaced = unsafe { jump_over(ctx.Rip, len) };
-            // One that stays faults at every execution, and the title
-            // writes whole buffers back with a loop of them: the caller
-            // does such a loop in one exception, so it is left to the
-            // caller wherever the caller knows it: in its plain encoding,
-            // with enough of the page left for the caller to read.
-            if !replaced && plain && PAGE - (ctx.Rip & (PAGE - 1)) >= CALLER_READS {
+            let rip = ctx_rip(ctx);
+            let len = next.saturating_sub(rip) as usize;
+            let replaced = unsafe { jump_over(rip, len) };
+            if !replaced && plain && PAGE - (rip & (PAGE - 1)) >= CALLER_READS {
                 return false;
             }
         }
         Op::Extrq { dst, field } => {
-            // SAFETY: an exception's context carries the XMM registers.
-            let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let (len, index) = match field {
                 Field::Immediate { len, index } => (len, index),
-                Field::Register(src) => match xmm.get(src) {
-                    Some(s) => field_of(s.Low),
+                Field::Register(src) => match unsafe { xmm_get(ctx, src) } {
+                    Some((low, _)) => field_of(low),
                     None => return false,
                 },
             };
-            let Some(d) = xmm.get_mut(dst) else {
+            let Some((d_low, _)) = (unsafe { xmm_get(ctx, dst) }) else {
                 return false;
             };
-            *d = M128A {
-                Low: extrq(d.Low, len, index),
-                High: 0,
-            };
+            if !unsafe { xmm_set(ctx, dst, extrq(d_low, len, index), 0) } {
+                return false;
+            }
         }
         Op::Insertq { dst, src, field } => {
-            // SAFETY: as above.
-            let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
-            let Some(&s) = xmm.get(src) else { return false };
-            let (len, index) = match field {
-                Field::Immediate { len, index } => (len, index),
-                Field::Register(_) => field_of(s.High as u64),
-            };
-            let Some(d) = xmm.get_mut(dst) else {
+            let Some((s_low, s_high)) = (unsafe { xmm_get(ctx, src) }) else {
                 return false;
             };
-            *d = M128A {
-                Low: insertq(d.Low, s.Low, len, index),
-                High: 0,
+            let (len, index) = match field {
+                Field::Immediate { len, index } => (len, index),
+                Field::Register(_) => field_of(s_high as u64),
             };
+            let Some((d_low, _)) = (unsafe { xmm_get(ctx, dst) }) else {
+                return false;
+            };
+            if !unsafe { xmm_set(ctx, dst, insertq(d_low, s_low, len, index), 0) } {
+                return false;
+            }
         }
         Op::Replaced => return true,
     }
-    ctx.Rip = next;
+    ctx_set_rip(ctx, next);
     true
 }
 
-/// The zeroing loop at `ctx.Rip`, `end` the address after its `jb`: runs
-/// it to its end, region by region, or until a line that may not be written
-/// or [`ZERO_BUDGET`]; then `Rip` stays at the `clzero` and the loop goes on
-/// from there (with a fault of the processor's own at a line it may not
-/// write). False when not even the first line may be written.
-///
-/// # Safety
-/// As [`emulate`].
-#[cfg(windows)]
-unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
-    let mut rax = ctx.Rax;
+#[cfg(any(windows, target_os = "linux"))]
+unsafe fn zero(ctx: &mut CpuContext, limit: u64, end: u64) -> bool {
+    let mut rax = ctx_rax(ctx);
     let mut flags = None;
     let mut zeroed = 0u64;
     let mut done = false;
@@ -658,8 +771,6 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
         let fits = region_end.saturating_sub(line) / LINE;
         let run = zero_loop_run(rax, limit, fits.min((ZERO_BUDGET - zeroed) / LINE));
         let bytes = run.iterations * LINE;
-        // SAFETY: `run.iterations` lines from `line`'s, which fit in the
-        // writable region that holds it.
         unsafe { std::ptr::write_bytes(line as *mut u8, 0, bytes as usize) };
         zeroed += bytes;
         rax = run.rax;
@@ -671,17 +782,16 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
     }
     let Some(flags) = flags else { return false };
     ZEROED.fetch_add(zeroed, Relaxed);
-    ctx.Rax = rax;
-    ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
+    ctx_set_rax(ctx, rax);
+    ctx_set_eflags(ctx, (ctx_eflags(ctx) & !ARITHMETIC) | flags);
     if done {
-        ctx.Rip = end;
+        ctx_set_rip(ctx, end);
     }
     true
 }
 
-/// The general register of this number in `ctx`.
 #[cfg(windows)]
-fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
+fn gpr(ctx: &mut CpuContext, number: usize) -> Option<&mut u64> {
     Some(match number {
         0 => &mut ctx.Rax,
         1 => &mut ctx.Rcx,
@@ -703,22 +813,32 @@ fn gpr(ctx: &mut CONTEXT, number: usize) -> Option<&mut u64> {
     })
 }
 
-/// What Windows says of the region that holds `at`.
-#[cfg(windows)]
-fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
-    QUERIES.fetch_add(1, Relaxed);
-    // SAFETY: the structure is plain data, which VirtualQuery fills.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
-    // SAFETY: asks about an address, any address, into a local.
-    (unsafe { VirtualQuery(at as *const _, &mut info, size) } != 0).then_some(info)
+#[cfg(target_os = "linux")]
+fn gpr(ctx: &mut CpuContext, number: usize) -> Option<&mut u64> {
+    (number < 16).then(|| ctx.gpr_mut(number as u8))
 }
 
-/// The end of the writable region that holds `at`, or None if `at` may not
-/// be written. Writable: committed, read-write or execute-read-write (a
-/// caching modifier aside; a guard page is not). Asks Windows only when the
-/// thread remembers no such region.
 #[cfg(windows)]
+fn query_region(at: u64) -> Option<(u64, u64, u32, u32)> {
+    QUERIES.fetch_add(1, Relaxed);
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    (unsafe { VirtualQuery(at as *const _, &mut info, size) } != 0).then_some((
+        info.BaseAddress as u64,
+        info.RegionSize as u64,
+        info.State,
+        info.Protect,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn query_region(at: u64) -> Option<(u64, u64, u32, u32)> {
+    QUERIES.fetch_add(1, Relaxed);
+    crate::linux::mmap::query_vma(at as usize)
+        .map(|(base, size, state, protect)| (base as u64, size as u64, state, protect))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn writable_end(at: u64) -> Option<u64> {
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
@@ -729,14 +849,12 @@ fn writable_end(at: u64) -> Option<u64> {
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
-    let info = query(at)?;
-    let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
-    {
+    let (start, size, state, raw_protect) = query_region(at)?;
+    let protect = raw_protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    if state != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE) {
         return None;
     }
-    let start = info.BaseAddress as u64;
-    let end = start.saturating_add(info.RegionSize as u64);
+    let end = start.saturating_add(size);
     let _ = REGIONS.try_with(|r| {
         let mut regions = r.get();
         regions.remember(start, end);
@@ -745,15 +863,13 @@ fn writable_end(at: u64) -> Option<u64> {
     Some(end)
 }
 
-/// Whether the page after the one holding `rip` is readable, asked once per
-/// address and thread.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn next_page_readable(rip: u64) -> bool {
     if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.get().get(rip)) {
         return readable;
     }
     let page = (rip & !(PAGE - 1)).wrapping_add(PAGE);
-    let readable = query(page).is_some_and(|info| {
+    let readable = query_region(page).is_some_and(|(_, _, state, protect)| {
         let readable = [
             PAGE_READONLY,
             PAGE_READWRITE,
@@ -762,9 +878,7 @@ fn next_page_readable(rip: u64) -> bool {
             PAGE_EXECUTE_READWRITE,
             PAGE_EXECUTE_WRITECOPY,
         ];
-        info.State == MEM_COMMIT
-            && info.Protect & PAGE_GUARD == 0
-            && readable.contains(&(info.Protect & 0xff))
+        state == MEM_COMMIT && protect & PAGE_GUARD == 0 && readable.contains(&(protect & 0xff))
     });
     let _ = ANSWERS.try_with(|a| {
         let mut answers = a.get();
@@ -774,23 +888,10 @@ fn next_page_readable(rip: u64) -> bool {
     readable
 }
 
-/// Puts a short jump to the next instruction over the first two bytes of
-/// the `len`-byte instruction at `at`, so that a `clwb` there does not fault
-/// again. Another thread may be running the same code, so the two bytes
-/// change in one atomic store, which it sees whole or not at all (one that
-/// faulted before it finds the jump and resumes: [`Op::Replaced`]); that
-/// needs them inside one aligned 8-byte word, as they are at seven addresses
-/// of eight. One thread replaces at a time, so that each gives the page back
-/// the protection it found. False where any of this cannot be had: the
-/// instruction is as it was.
-///
-/// # Safety
-/// `len` bytes at `at` are code of the process.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 unsafe fn jump_over(at: u64, len: usize) -> bool {
     let word = at & !7;
     let shift = 8 * (at - word);
-    // `EB rel8`: the displacement counts from the jump's end.
     let Some(Ok(displacement)) = len.checked_sub(2).map(i8::try_from) else {
         return false;
     };
@@ -802,17 +903,30 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     }
     let jump = (0xeb | u64::from(displacement as u8) << 8) << shift;
     let mask = 0xffff << shift;
-    let mut old = 0;
-    // SAFETY: an aligned word of code, made writable while it changes and
-    // given its protection back; the store is atomic, so a thread running
-    // the code sees the old instruction or the jump.
+    #[cfg(windows)]
     let replaced = unsafe {
+        let mut old = 0;
         let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
         if writable {
             let cell = AtomicU64::from_ptr(word as *mut u64);
             let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
             VirtualProtect(word as *const _, 8, old, &mut old);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
+        }
+        writable
+    };
+    #[cfg(target_os = "linux")]
+    let replaced = unsafe {
+        let page = (word & !(PAGE - 1)) as *mut libc::c_void;
+        let writable = libc::mprotect(
+            page,
+            PAGE as usize,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+        ) == 0;
+        if writable {
+            let cell = AtomicU64::from_ptr(word as *mut u64);
+            let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
+            libc::mprotect(page, PAGE as usize, libc::PROT_READ | libc::PROT_EXEC);
         }
         writable
     };

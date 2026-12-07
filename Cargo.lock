@@ -74,6 +74,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "ash"
+version = "0.38.0+1.3.281"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,11 +223,15 @@ dependencies = [
  "clap",
  "larp-core",
  "larp-game",
+ "larp-gpu",
+ "larp-gpu-vk",
  "larp-hle",
  "larp-loader",
  "larp-pe",
  "larp-shader",
  "larp-tracy",
+ "larp-win32-linux",
+ "libc",
  "memchr",
  "tracing",
  "walkdir",
@@ -261,13 +274,37 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
+ "larp-gpu-abi",
+ "larp-loader",
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "larp-win32-linux",
+ "libc",
  "tracing",
  "windows",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "larp-gpu-abi"
+version = "0.1.0"
+
+[[package]]
+name = "larp-gpu-vk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "blake3",
+ "larp-core",
+ "larp-gpu-abi",
+ "larp-tracy",
+ "libc",
+ "libloading",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -282,6 +319,8 @@ dependencies = [
  "larp-loader",
  "larp-pe",
  "larp-tracy",
+ "larp-win32-linux",
+ "libc",
  "opus-pure",
  "tracing",
  "windows-sys",
@@ -298,6 +337,7 @@ dependencies = [
  "larp-core",
  "larp-pe",
  "larp-tracy",
+ "libc",
  "thiserror",
  "tracing",
  "windows-sys",
@@ -344,6 +384,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-win32-linux"
+version = "0.1.0"
+dependencies = [
+ "larp-core",
+ "larp-loader",
+ "larp-pe",
+ "libc",
+ "tracing",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -354,6 +405,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "log"

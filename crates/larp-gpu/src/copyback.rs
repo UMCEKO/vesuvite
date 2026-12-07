@@ -46,10 +46,18 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::CmdListHandle;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
+
+#[cfg(windows)]
+type HostCmdList = ID3D12CommandList;
+#[cfg(target_os = "linux")]
+type HostCmdList = CmdListHandle;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -224,7 +232,7 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
+) -> Option<HostCmdList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);

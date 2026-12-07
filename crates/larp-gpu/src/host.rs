@@ -6,6 +6,18 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
+#[cfg(windows)]
+pub use win::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine};
+#[cfg(windows)]
+pub(crate) use win::*;
+
+#[cfg(target_os = "linux")]
+pub use linux::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_wine};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::*;
+
+#[cfg(windows)]
+mod win {
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -429,7 +441,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// with one is held by its owner alone: no descriptor slot keeps it
 /// (`HostHeap::kept`) and no list (`HostList::keep`).
 pub(crate) fn references(object: &impl Interface) -> u32 {
-    type Method = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+    type Method = unsafe extern "win64" fn(*mut std::ffi::c_void) -> u32;
     let raw = object.as_raw();
     // SAFETY: a live COM object, whose first three methods are those of
     // `IUnknown` (query, add a reference, release one); the pair leaves the
@@ -536,9 +548,9 @@ struct Gone {
 
 #[repr(C)]
 struct GoneMethods {
-    query: unsafe extern "system" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
-    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
-    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    query: unsafe extern "win64" fn(*mut std::ffi::c_void, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT,
+    add_ref: unsafe extern "win64" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "win64" fn(*mut std::ffi::c_void) -> u32,
 }
 
 /// The key of [`Gone`] in an object's private data.
@@ -573,7 +585,7 @@ impl Gone {
         }
     }
 
-    unsafe extern "system" fn query(
+    unsafe extern "win64" fn query(
         this: *mut std::ffi::c_void,
         iid: *const windows::core::GUID,
         out: *mut *mut std::ffi::c_void,
@@ -593,12 +605,12 @@ impl Gone {
         windows::Win32::Foundation::E_NOINTERFACE
     }
 
-    unsafe extern "system" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
+    unsafe extern "win64" fn add_ref(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Gone`.
         unsafe { &*this.cast::<Gone>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
+    unsafe extern "win64" fn release(this: *mut std::ffi::c_void) -> u32 {
         // SAFETY: a live `Gone`.
         let left = unsafe { &*this.cast::<Gone>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
@@ -11482,7 +11494,7 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
+unsafe extern "win64" {
     /// The kernel's write into a process's memory, `(process, address,
     /// bytes, length, written out)`: an NTSTATUS, negative when a page of
     /// the range is not there or not writable. It changes no protection.
@@ -12647,11 +12659,11 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     #[link(name = "user32")]
-    unsafe extern "system" {
+    unsafe extern "win64" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
     #[link(name = "shcore")]
-    unsafe extern "system" {
+    unsafe extern "win64" {
         fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
@@ -13375,3 +13387,2570 @@ fn pump() {
         }
     }
 }
+} // mod win
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Instant;
+
+    use larp_gpu_abi::{
+        AccelStructHandle, BackendResult, BufferId, CmdListHandle, DeviceCapabilities, DxgiFormat, FenceHandle,
+        HeapId, HostBackend, ImageId, MemoryKind, MemoryPool, PipelineId, PlacedSubresourceFootprint, QueueKind,
+        SwapchainHandle,
+    };
+
+    static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn breadcrumbs_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_VK_BREADCRUMBS").is_ok_and(|v| v == "1"))
+    }
+
+    fn footprint_bytes(fp: &PlacedSubresourceFootprint) -> u64 {
+        u64::from(fp.footprint.row_pitch)
+            .saturating_mul(u64::from(fp.footprint.height))
+            .saturating_mul(u64::from(fp.footprint.depth.max(1)))
+    }
+
+    pub(crate) trait Reuse {
+        fn reuse(&mut self);
+    }
+
+    impl<T> Reuse for Vec<T> {
+        fn reuse(&mut self) {
+            if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+                *self = Vec::new();
+            } else {
+                self.clear();
+            }
+        }
+    }
+
+    impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+        fn reuse(&mut self) {
+            if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+                *self = Self::default();
+            } else {
+                self.clear();
+            }
+        }
+    }
+
+    impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
+        fn reuse(&mut self) {
+            if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+                *self = Self::default();
+            } else {
+                self.clear();
+            }
+        }
+    }
+
+    struct BufferGuard(BufferId);
+
+    impl Drop for BufferGuard {
+        fn drop(&mut self) {
+            if let Some(h) = host() {
+                h.retire_buffer(self.0);
+            } else if let Some(b) = crate::backend::backend() {
+                b.destroy_buffer(self.0);
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct OwnedBuffer(Arc<BufferGuard>);
+
+    impl PartialEq for OwnedBuffer {
+        fn eq(&self, other: &Self) -> bool {
+            self.id() == other.id()
+        }
+    }
+
+    impl Eq for OwnedBuffer {}
+
+    impl OwnedBuffer {
+        pub(crate) fn new(id: BufferId) -> Self {
+            Self(Arc::new(BufferGuard(id)))
+        }
+
+        pub(crate) fn id(&self) -> BufferId {
+            self.0.0
+        }
+
+        pub(crate) fn strong_count(&self) -> usize {
+            Arc::strong_count(&self.0)
+        }
+    }
+
+    static BUFFER_REFS: OnceLock<Mutex<FastMap<BufferId, u32>>> = OnceLock::new();
+
+    pub(crate) fn ref_buffer(id: BufferId) {
+        let mut map = BUFFER_REFS.get_or_init(|| Mutex::new(FastMap::default())).lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(id).or_insert(0) += 1;
+    }
+
+    pub(crate) fn unref_buffer(id: BufferId) {
+        let Some(m) = BUFFER_REFS.get() else { return };
+        let mut map = m.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = map.get_mut(&id) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                map.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn references(buffer: &BufferId) -> u32 {
+        let extra = BUFFER_REFS
+            .get()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).get(buffer).copied())
+            .unwrap_or(0);
+        1 + extra
+    }
+
+    pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>;
+    pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
+    pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+
+    pub(crate) const STAMPS: u32 = 4096;
+    pub(crate) const KEEP_BYTES: usize = 256 << 10;
+    pub(crate) const TEXTURE_READ: u32 = 0x20 | 0x40 | 0x80;
+    pub(crate) const INFLIGHT_SLOT: u64 = (64 << 10) + 16;
+    pub(crate) const INFLIGHT_NONE: u32 = 0xffff_ffff;
+
+    pub(crate) static PREPARING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    pub(crate) static MADE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    pub(crate) static ALIVE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub(crate) static LISTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    pub(crate) static SCRATCH_ON_CARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    static FINISHED: AtomicU64 = AtomicU64::new(0);
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    static TICK: AtomicU64 = AtomicU64::new(0);
+    static START_TIME: OnceLock<Instant> = OnceLock::new();
+    static FAILURE_HOOK: OnceLock<fn(&str) -> !> = OnceLock::new();
+    static REPORT_HOOK: OnceLock<fn()> = OnceLock::new();
+    static EVERY_REPORT_HOOK: OnceLock<fn()> = OnceLock::new();
+    static FRAME_THREAD_HOOK: OnceLock<fn()> = OnceLock::new();
+    static TRAIL: Mutex<VecDeque<(u64, u32, String)>> = Mutex::new(VecDeque::new());
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(usize)]
+    pub(crate) enum CopyClass {
+        Heap = 0,
+        Object = 1,
+        Taken = 2,
+        Pieces = 3,
+    }
+
+    pub(crate) struct CopyUp {
+        pub(crate) class: CopyClass,
+        pub(crate) to: BufferId,
+        pub(crate) from: OwnedBuffer,
+        pub(crate) offset: u64,
+        pub(crate) at: u64,
+        pub(crate) len: u64,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Repeat {
+        pub(crate) syncs: bool,
+        pub(crate) again: bool,
+        pub(crate) worked: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum StepFrom {
+        CopyRegion,
+        CopyResource,
+        FillTable,
+        FillRoot,
+        FillUpload,
+        FillFootprint,
+    }
+
+    impl StepFrom {
+        pub(crate) const N: usize = 6;
+        pub(crate) const ALL: [StepFrom; Self::N] = [
+            Self::CopyRegion,
+            Self::CopyResource,
+            Self::FillTable,
+            Self::FillRoot,
+            Self::FillUpload,
+            Self::FillFootprint,
+        ];
+        pub(crate) fn name(self) -> &'static str {
+            match self {
+                Self::CopyRegion => "title buffer-region copies",
+                Self::CopyResource => "title whole-buffer copies",
+                Self::FillTable => "fills for table constant views",
+                Self::FillRoot => "fills for root constant views not on 256 bytes",
+                Self::FillUpload => "fills of upload blocks",
+                Self::FillFootprint => "fills of texture copy footprints",
+            }
+        }
+    }
+
+    pub(crate) fn pc_state(state: u32) -> u32 {
+        state & 0x01ff_ffff
+    }
+
+    pub(crate) fn texture_state(state: u32) -> u32 {
+        const BUFFER_ONLY: u32 = 0x1 | 0x2 | 0x100 | 0x200;
+        pc_state(state) & !BUFFER_ONLY
+    }
+
+    pub(crate) fn use_class(state: u32) -> u32 {
+        state
+    }
+
+    pub(crate) fn legal_for(_flags: u32, state: u32) -> u32 {
+        pc_state(state)
+    }
+
+    pub(crate) fn submissions() -> (u64, u64) {
+        (STARTED.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn started() -> u64 {
+        STARTED.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn finished() -> u64 {
+        FINISHED.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn now_ms() -> u64 {
+        START_TIME.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    pub(crate) fn now_us() -> u64 {
+        START_TIME.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+
+    pub(crate) fn tick() {
+        TICK.fetch_add(1, Ordering::Relaxed);
+        if crate::capture::dump_frame_active() {
+            crate::capture::begin_dump_frame(crate::frame::current());
+        } else if crate::capture::is_dumping_now() {
+            crate::capture::flush_dump_frame();
+        }
+    }
+
+    pub(crate) fn moment() -> u64 {
+        now_ms()
+    }
+
+    pub(crate) fn fresh_id() -> u64 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_used(used: &AtomicU64) {
+        used.store(now_ms(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn long_ago(moment: u64, ms: u64, _frames: u64) -> bool {
+        now_ms().saturating_sub(moment) >= ms
+    }
+
+    pub(crate) fn thread_id() -> u32 {
+        crate::os::current_tid()
+    }
+
+    pub(crate) fn available_physical_ram() -> Option<u64> {
+        let bytes = crate::os::avail_ram_bytes();
+        (bytes > 0).then_some(bytes)
+    }
+
+    pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+        match avail_phys {
+            Some(b) if b < (2 << 30) => 2_000,
+            Some(b) if b < (4 << 30) => 5_000,
+            _ => 15_000,
+        }
+    }
+
+    pub(crate) fn private_bytes() -> u64 {
+        crate::os::process_rss_bytes()
+    }
+
+    pub(crate) fn private_resident() -> u64 {
+        crate::os::process_rss_bytes()
+    }
+
+    pub fn on_wine() -> bool {
+        false
+    }
+
+    pub fn on_failure(report: fn(&str) -> !) {
+        let _ = FAILURE_HOOK.set(report);
+    }
+
+    pub fn on_report(report: fn()) {
+        let _ = REPORT_HOOK.set(report);
+    }
+
+    pub fn on_every_report(report: fn()) {
+        let _ = EVERY_REPORT_HOOK.set(report);
+    }
+
+    pub fn on_frame_thread(start: fn()) {
+        let _ = FRAME_THREAD_HOOK.set(start);
+    }
+
+    pub(crate) fn frame_thread() {
+        if let Some(f) = FRAME_THREAD_HOOK.get() {
+            f();
+        }
+    }
+
+    pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+        let msg = format!("{what}");
+        tracing::error!("{msg}");
+        if let Some(f) = FAILURE_HOOK.get() {
+            f(&msg);
+        }
+        panic!("host GPU failure: {msg}");
+    }
+
+    pub fn alt_enter(_hwnd: *mut std::ffi::c_void, _message: u32, _wparam: usize, _lparam: isize) -> bool {
+        if let Some(h) = host() {
+            if let Some(sc) = h.swapchain.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.handle) {
+                h.backend.swapchain_toggle_fullscreen(sc);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn trail(what: impl FnOnce() -> String) {
+        let mut q = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 128 {
+            q.pop_front();
+        }
+        q.push_back((now_us(), thread_id(), what()));
+    }
+
+    pub(crate) fn submitting_now() -> String {
+        String::from("none")
+    }
+
+    pub(crate) fn removal_context() -> String {
+        host()
+            .and_then(|h| h.backend.device_removed_reason())
+            .unwrap_or_else(|| "device healthy".to_owned())
+    }
+
+    pub(crate) fn log_removal_context() {
+        tracing::warn!(context = %removal_context(), "host removal context");
+    }
+
+    pub(crate) fn names_on() -> bool {
+        cfg!(feature = "diagnostics") || std::env::var_os("LARP_GPU_NAMES").is_some()
+    }
+
+    pub(crate) fn dred_on() -> bool {
+        false
+    }
+
+    pub(crate) fn timing_run() -> bool {
+        false
+    }
+
+    pub(crate) fn late() -> bool {
+        false
+    }
+
+    pub(crate) fn settle_for_fence() {
+        if let Some(h) = host() {
+            let v = h.fence_value.load(Ordering::Acquire);
+            if v > 0 {
+                h.wait_fence(v);
+            }
+        }
+    }
+
+    pub(crate) fn late_signal(_fence: usize, _value: u64) -> bool {
+        false
+    }
+
+    pub(crate) fn late_met(_wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+        None
+    }
+
+    pub(crate) fn copy_line(_frames: f64) {}
+
+    pub(crate) fn watch_shown(_object: usize, _shape: String) {}
+
+    pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, _title_dst: bool) {
+        if len == 0 || (dst as usize) < 0x10000 || (src as usize) < 0x10000 {
+            return;
+        }
+        if !crate::safecopy::copy_known(src, dst, len) {
+            tracing::debug!(src = src as usize, dst = dst as usize, len, "copy_mapped: faulted");
+        }
+    }
+
+    pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+        copy_mapped(dst, src, len, false);
+    }
+
+    pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+        if dst.is_empty() {
+            return true;
+        }
+        if (src as usize) < 0x10000 {
+            return false;
+        }
+        crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len())
+    }
+
+    pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
+        read_into(src, dst)
+    }
+
+    struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
+    unsafe impl Send for Retired {}
+
+    pub(crate) fn retire<T: 'static>(object: T) {
+        if let Some(h) = host() {
+            h.retire_object(Retired(Box::new(object)));
+        } else {
+            drop(object);
+        }
+    }
+
+    pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+        let h = host()?;
+        let sc = h.swapchain.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.handle)?;
+        h.backend.swapchain_client_size(sc)
+    }
+
+    pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+        let h = host()?;
+        let sc = h.swapchain.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.handle)?;
+        h.backend.swapchain_dpi(sc)
+    }
+
+    struct SwapchainState {
+        handle: SwapchainHandle,
+        width: u32,
+        height: u32,
+        format: DxgiFormat,
+        hdr: bool,
+    }
+
+    fn swap_format(format: DxgiFormat) -> Option<DxgiFormat> {
+        Some(match format.0 {
+            27..=32 => DxgiFormat::R8G8B8A8_UNORM,
+            87 | 90 | 91 => DxgiFormat::B8G8R8A8_UNORM,
+            23..=25 => DxgiFormat::R10G10B10A2_UNORM,
+            9..=14 => DxgiFormat::R16G16B16A16_FLOAT,
+            _ => return None,
+        })
+    }
+
+    pub(crate) struct Host {
+        backend: &'static dyn HostBackend,
+        caps: DeviceCapabilities,
+        fence: FenceHandle,
+        fence_value: AtomicU64,
+        swapchain: Mutex<Option<SwapchainState>>,
+        retired_buffers: Mutex<VecDeque<(u64, BufferId)>>,
+        retired_images: Mutex<VecDeque<(u64, ImageId)>>,
+        retired_heaps: Mutex<VecDeque<(u64, HeapId)>>,
+        retired_pipelines: Mutex<VecDeque<(u64, PipelineId)>>,
+        retired_accel_structs: Mutex<VecDeque<(u64, AccelStructHandle)>>,
+        retired_cmd_lists: Mutex<VecDeque<(u64, CmdListHandle)>>,
+        retired_objects: Mutex<VecDeque<(u64, Retired)>>,
+        last_queue: Mutex<Option<QueueKind>>,
+        submit_lock: Mutex<()>,
+        execute_lock: Mutex<()>,
+    }
+
+    impl Host {
+        fn create() -> Option<Self> {
+            let backend = crate::backend::backend()?;
+            let caps = backend.capabilities();
+            let fence = match backend.create_fence(0) {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::error!(error = %e, "host: failed to create timeline fence");
+                    return None;
+                }
+            };
+            larp_shader::emit::set_host_max_wave(caps.max_wave_size.max(32));
+            crate::pipeline::prepare_host();
+            Some(Host {
+                backend,
+                caps,
+                fence,
+                fence_value: AtomicU64::new(0),
+                swapchain: Mutex::new(None),
+                retired_buffers: Mutex::new(VecDeque::new()),
+                retired_images: Mutex::new(VecDeque::new()),
+                retired_heaps: Mutex::new(VecDeque::new()),
+                retired_pipelines: Mutex::new(VecDeque::new()),
+                retired_accel_structs: Mutex::new(VecDeque::new()),
+                retired_cmd_lists: Mutex::new(VecDeque::new()),
+                retired_objects: Mutex::new(VecDeque::new()),
+                last_queue: Mutex::new(None),
+                submit_lock: Mutex::new(()),
+                execute_lock: Mutex::new(()),
+            })
+        }
+
+        pub(crate) fn backend(&self) -> &'static dyn HostBackend {
+            self.backend
+        }
+
+        pub(crate) fn caps(&self) -> DeviceCapabilities {
+            self.caps
+        }
+
+        pub(crate) fn is_amd(&self) -> bool {
+            self.caps.is_amd
+        }
+
+        pub(crate) fn mesh_shaders(&self) -> bool {
+            self.caps.mesh_shaders
+        }
+
+        pub(crate) fn depth_bounds(&self) -> bool {
+            self.caps.depth_bounds
+        }
+
+        fn retire_object(&self, obj: Retired) {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            self.retired_objects.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, obj));
+        }
+
+        pub(crate) fn retire_buffer(&self, id: BufferId) {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+        }
+
+        pub(crate) fn retire_image(&self, id: ImageId) {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            self.retired_images.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+        }
+
+        pub(crate) fn retire_accel_struct(&self, handle: AccelStructHandle) {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            self.retired_accel_structs.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, handle));
+        }
+
+        pub(crate) fn retire_heap(&self, id: HeapId) {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+        }
+
+        pub(crate) fn retire_pipeline(&self, id: PipelineId) {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
+            self.retired_pipelines.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+        }
+
+        pub(crate) fn sweep_retired(&self) {
+            let done = self.completed_fence_value();
+            {
+                let mut cmds = self.retired_cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+                while cmds.front().is_some_and(|&(v, _)| v <= done) {
+                    if let Some((_, cmd)) = cmds.pop_front() {
+                        self.backend.destroy_cmd_list(cmd);
+                    }
+                }
+            }
+            {
+                let mut pipes = self.retired_pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                while pipes.front().is_some_and(|&(v, _)| v <= done) {
+                    if let Some((_, id)) = pipes.pop_front() {
+                        self.backend.destroy_pipeline(id);
+                    }
+                }
+            }
+            {
+                let mut accels = self.retired_accel_structs.lock().unwrap_or_else(|e| e.into_inner());
+                while accels.front().is_some_and(|&(v, _)| v <= done) {
+                    if let Some((_, handle)) = accels.pop_front() {
+                        self.backend.destroy_accel_struct(handle);
+                    }
+                }
+            }
+            {
+                let mut bufs = self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner());
+                while bufs.front().is_some_and(|&(v, _)| v <= done) {
+                    if let Some((_, id)) = bufs.pop_front() {
+                        self.backend.destroy_buffer(id);
+                    }
+                }
+            }
+            {
+                let mut imgs = self.retired_images.lock().unwrap_or_else(|e| e.into_inner());
+                while imgs.front().is_some_and(|&(v, _)| v <= done) {
+                    if let Some((_, id)) = imgs.pop_front() {
+                        self.backend.destroy_image(id);
+                    }
+                }
+            }
+            {
+                let mut heaps = self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner());
+                while heaps.front().is_some_and(|&(v, _)| v <= done) {
+                    if let Some((_, id)) = heaps.pop_front() {
+                        self.backend.destroy_heap(id);
+                    }
+                }
+            }
+            let expired: Vec<Retired> = {
+                let mut objs = self.retired_objects.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::new();
+                while objs.front().is_some_and(|&(v, _)| v <= done) {
+                    if let Some((_, obj)) = objs.pop_front() {
+                        out.push(obj);
+                    }
+                }
+                out
+            };
+            drop(expired);
+        }
+
+        pub(crate) fn completed_fence_value(&self) -> u64 {
+            self.backend.fence_completed_value(self.fence)
+        }
+
+        pub(crate) fn wait_fence(&self, value: u64) -> bool {
+            self.wait_fence_lists(value, &[])
+        }
+
+        fn wait_fence_lists(&self, value: u64, lists: &[&HostList]) -> bool {
+            let mut ok = true;
+            if self.completed_fence_value() < value {
+                let mut warned = false;
+                loop {
+                    match self.backend.fence_wait_cpu(self.fence, value, 10_000_000_000) {
+                        Ok(true) => break,
+                        Ok(false) => {
+                            if !warned {
+                                warned = true;
+                                tracing::error!(fence = value, completed = self.completed_fence_value(), lists = lists.len(), "host: wait_fence stalled >10s");
+                                self.backend.dump_gpu_hang_diagnostics();
+                                for (i, l) in lists.iter().enumerate() {
+                                    let pipes = l.pipeline_names();
+                                    tracing::error!(list_index = i, count = pipes.len(), ?pipes, "host: stalled list pipelines");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(fence = value, error = %e, "host: fence_wait_cpu error");
+                            self.backend.dump_gpu_hang_diagnostics();
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.sweep_retired();
+            ok
+        }
+
+        pub(crate) fn submit(&self, queue: QueueKind, lists: &[CmdListHandle]) -> BackendResult<u64> {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = self.fence_value.load(Ordering::Acquire);
+            let next = cur + 1;
+            let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let wait_pair = [(self.fence, cur)];
+            let waits: &[(FenceHandle, u64)] = match *last_q {
+                Some(prev) if prev != queue && cur > 0 => &wait_pair,
+                _ => &[],
+            };
+            self.backend.queue_submit(queue, lists, waits, &[(self.fence, next)])?;
+            self.fence_value.store(next, Ordering::Release);
+            *last_q = Some(queue);
+            Ok(next)
+        }
+
+        pub(crate) fn bind_sparse(&self, queue: QueueKind, ops: &[larp_gpu_abi::SparseBindOp]) -> BackendResult<u64> {
+            let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = self.fence_value.load(Ordering::Acquire);
+            let next = cur + 1;
+            let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let wait = (cur > 0).then_some((self.fence, cur));
+            self.backend.queue_bind_sparse(queue, ops, wait, Some((self.fence, next)))?;
+            self.fence_value.store(next, Ordering::Release);
+            *last_q = Some(queue);
+            Ok(next)
+        }
+
+        pub(crate) fn geometry_tiles_sent(&self) {}
+
+        fn submit_cmd_async(&self, cmd: CmdListHandle) -> bool {
+            if let Err(e) = self.backend.close_cmd_list(cmd) {
+                tracing::warn!(error = %e, "host: async upload close failed");
+                self.backend.destroy_cmd_list(cmd);
+                return false;
+            }
+            match self.submit(QueueKind::Graphics, &[cmd]) {
+                Ok(v) => {
+                    self.retired_cmd_lists
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back((v, cmd));
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "host: async upload submit failed");
+                    self.backend.destroy_cmd_list(cmd);
+                    false
+                }
+            }
+        }
+
+        fn submit_and_wait_cmd(&self, cmd: CmdListHandle) {
+            let _ = self.backend.close_cmd_list(cmd);
+            if let Ok(v) = self.submit(QueueKind::Graphics, &[cmd]) {
+                self.wait_fence(v);
+            }
+            self.backend.destroy_cmd_list(cmd);
+        }
+
+        pub(crate) fn copy_send(&self, _number: u64, copies: &[CopyUp]) {
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, BufferBarrier, GlobalBarrier};
+            if copies.is_empty() {
+                return;
+            }
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                tracing::warn!("host: copy_send failed to create command list");
+                return;
+            };
+            let mut written = std::collections::BTreeSet::new();
+            for c in copies {
+                if !written.insert(c.to) {
+                    let waw = BufferBarrier {
+                        sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
+                        access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_DEST.0],
+                        buffer: c.to,
+                        offset: 0,
+                        size: u64::MAX,
+                    };
+                    self.backend.cmd_barrier(cmd, &[], &[], &[waw]);
+                }
+                self.backend.cmd_copy_buffer_region(cmd, c.to, c.at, c.from.id(), c.offset, c.len);
+                COPY_BYTES.fetch_add(c.len, Ordering::Relaxed);
+            }
+            let barrier = GlobalBarrier {
+                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+            };
+            self.backend.cmd_barrier(cmd, &[barrier], &[], &[]);
+            self.submit_cmd_async(cmd);
+        }
+
+        fn object_send(&self, _number: u64) {
+            use larp_gpu_abi::{BarrierAccess, BarrierLayout, BarrierSync, TextureBarrier, TextureCopyLocation};
+            let uploads = crate::texevents::take_objects();
+            if uploads.is_empty() {
+                return;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut to_copy = Vec::new();
+            let mut to_srv = Vec::new();
+            let mut hosts = Vec::new();
+            for u in &uploads {
+                if !seen.insert(Arc::as_ptr(&u.host) as usize) {
+                    continue;
+                }
+                hosts.push(u.host.clone());
+                for (sub, layout) in u.host.layouts() {
+                    let (sync, access, discard) = if layout == crate::barriers::LAYOUT_UNDEFINED {
+                        (BarrierSync::NONE.0, BarrierAccess::NO_ACCESS.0, true)
+                    } else {
+                        (BarrierSync::ALL.0, BarrierAccess::COMMON.0, false)
+                    };
+                    to_copy.push(TextureBarrier {
+                        sync: [sync, BarrierSync::COPY.0],
+                        access: [access, BarrierAccess::COPY_DEST.0],
+                        layout: [layout, BarrierLayout::COPY_DEST.0],
+                        image: u.host.image,
+                        sub,
+                        discard,
+                    });
+                    to_srv.push(TextureBarrier {
+                        sync: [BarrierSync::COPY.0, BarrierSync::ALL_SHADING.0],
+                        access: [BarrierAccess::COPY_DEST.0, BarrierAccess::SHADER_RESOURCE.0],
+                        layout: [BarrierLayout::COPY_DEST.0, BarrierLayout::SHADER_RESOURCE.0],
+                        image: u.host.image,
+                        sub,
+                        discard: false,
+                    });
+                }
+            }
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                tracing::warn!("host: object_send failed to create command list");
+                return;
+            };
+            self.backend.cmd_barrier(cmd, &[], &to_copy, &[]);
+            for u in &uploads {
+                for &(subresource, footprint) in &u.copies {
+                    let dst = TextureCopyLocation::SubresourceIndex { image: u.host.image, subresource };
+                    let src = TextureCopyLocation::PlacedFootprint { buffer: u.buffer.id(), footprint };
+                    self.backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+                    COPY_BYTES.fetch_add(footprint_bytes(&footprint), Ordering::Relaxed);
+                }
+            }
+            self.backend.cmd_barrier(cmd, &[], &to_srv, &[]);
+            if self.submit_cmd_async(cmd) {
+                for h in &hosts {
+                    h.stated(crate::barriers::WHOLE, BarrierLayout::SHADER_RESOURCE.0);
+                }
+            }
+        }
+
+        fn pieces_send(&self, number: u64) {
+            let copies = crate::pieces::take();
+            if copies.is_empty() {
+                return;
+            }
+            crate::sparse::send(self);
+            self.copy_send(number, &copies);
+            crate::pieces::sent(&copies);
+        }
+
+        fn mips_send(&self, number: u64) {
+            use crate::mips::Op;
+            use crate::texevents::Hosted;
+            use larp_gpu_abi::{
+                BarrierAccess, BarrierLayout, BarrierSync, LegacyBarrier, ResourceState, TextureBarrier,
+                TextureCopyLocation,
+            };
+            crate::mips::submission();
+            let ops = crate::mips::take();
+            if ops.is_empty() {
+                return;
+            }
+            struct Seen {
+                hosted: Arc<Hosted>,
+                image: ImageId,
+                state: u32,
+                initialized: bool,
+            }
+            fn init_layout_for_state(state: u32) -> (u32, u32) {
+                if state == ResourceState::COPY_DEST.0 {
+                    (BarrierLayout::COPY_DEST.0, BarrierAccess::COPY_DEST.0)
+                } else if state == ResourceState::COPY_SOURCE.0 {
+                    (BarrierLayout::COPY_SOURCE.0, BarrierAccess::COPY_SOURCE.0)
+                } else if state == ResourceState::ALL_SHADER_RESOURCE.0
+                    || state == ResourceState::PIXEL_SHADER_RESOURCE.0
+                    || state == ResourceState::NON_PIXEL_SHADER_RESOURCE.0
+                {
+                    (BarrierLayout::SHADER_RESOURCE.0, BarrierAccess::SHADER_RESOURCE.0)
+                } else {
+                    (BarrierLayout::COMMON.0, BarrierAccess::COMMON.0)
+                }
+            }
+            fn find(seen: &mut Vec<Seen>, hosted: &Arc<Hosted>) -> Option<usize> {
+                if let Some(i) = seen.iter().position(|s| Arc::ptr_eq(&s.hosted, hosted)) {
+                    return Some(i);
+                }
+                let &image = hosted.texture(crate::texevents::Maker::Drain)?;
+                let initialized = hosted.ready();
+                let state = if initialized { hosted.rest() } else { ResourceState::COPY_DEST.0 };
+                seen.push(Seen { hosted: hosted.clone(), image, state, initialized });
+                Some(seen.len() - 1)
+            }
+            fn move_to(
+                backend: &'static dyn HostBackend,
+                cmd: CmdListHandle,
+                seen: &mut [Seen],
+                i: usize,
+                state: u32,
+                barriers: &mut Vec<LegacyBarrier>,
+            ) {
+                if !seen[i].initialized {
+                    if !barriers.is_empty() {
+                        backend.cmd_legacy_barriers(cmd, &std::mem::take(barriers));
+                    }
+                    let (layout, access) = init_layout_for_state(state);
+                    let init = TextureBarrier {
+                        sync: [BarrierSync::ALL.0, BarrierSync::ALL.0],
+                        access: [BarrierAccess::COMMON.0, access],
+                        layout: [BarrierLayout::UNDEFINED.0, layout],
+                        image: seen[i].image,
+                        sub: crate::barriers::WHOLE,
+                        discard: true,
+                    };
+                    backend.cmd_barrier(cmd, &[], &[init], &[]);
+                    seen[i].initialized = true;
+                    seen[i].state = state;
+                } else if seen[i].state != state {
+                    barriers.push(LegacyBarrier::ImageTransition {
+                        image: seen[i].image,
+                        subresource: u32::MAX,
+                        before: seen[i].state,
+                        after: state,
+                    });
+                    seen[i].state = state;
+                }
+            }
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                tracing::warn!("host: mips_send failed to create command list");
+                return;
+            };
+            let mut seen: Vec<Seen> = Vec::new();
+            let mut shows = Vec::new();
+            let mut barriers: Vec<LegacyBarrier> = Vec::new();
+            for op in &ops {
+                match op {
+                    Op::Upload { into, buffer, copies } => {
+                        let Some(i) = find(&mut seen, into) else { continue };
+                        move_to(self.backend, cmd, &mut seen, i, ResourceState::COPY_DEST.0, &mut barriers);
+                        if !barriers.is_empty() {
+                            self.backend.cmd_legacy_barriers(cmd, &std::mem::take(&mut barriers));
+                        }
+                        for &(subresource, footprint) in copies {
+                            let dst = TextureCopyLocation::SubresourceIndex { image: seen[i].image, subresource };
+                            let src = TextureCopyLocation::PlacedFootprint { buffer: buffer.id(), footprint };
+                            self.backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+                            COPY_BYTES.fetch_add(footprint_bytes(&footprint), Ordering::Relaxed);
+                        }
+                    }
+                    Op::Copy { from, into, subresources } => {
+                        let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            continue;
+                        };
+                        move_to(self.backend, cmd, &mut seen, f, ResourceState::COPY_SOURCE.0, &mut barriers);
+                        move_to(self.backend, cmd, &mut seen, i, ResourceState::COPY_DEST.0, &mut barriers);
+                        if !barriers.is_empty() {
+                            self.backend.cmd_legacy_barriers(cmd, &std::mem::take(&mut barriers));
+                        }
+                        for &(source, destination) in subresources {
+                            let dst = TextureCopyLocation::SubresourceIndex {
+                                image: seen[i].image,
+                                subresource: destination,
+                            };
+                            let src = TextureCopyLocation::SubresourceIndex {
+                                image: seen[f].image,
+                                subresource: source,
+                            };
+                            self.backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+                        }
+                    }
+                    Op::Shows { handle, hosted } => {
+                        let _ = find(&mut seen, hosted);
+                        shows.push((*handle, hosted.clone()));
+                    }
+                }
+            }
+            for i in 0..seen.len() {
+                let rest = seen[i].hosted.rest();
+                move_to(self.backend, cmd, &mut seen, i, rest, &mut barriers);
+            }
+            if !barriers.is_empty() {
+                self.backend.cmd_legacy_barriers(cmd, &barriers);
+            }
+            if !self.submit_cmd_async(cmd) {
+                return;
+            }
+            for s in &seen {
+                s.hosted.drained();
+            }
+            for (handle, hosted) in &shows {
+                hosted.set_sent(number);
+                crate::texevents::handle_sent(*handle, hosted);
+                crate::mips::sent(*handle);
+            }
+            drop(seen);
+            drop(ops);
+            for (handle, _) in shows {
+                let slots = crate::texevents::slots_showing(handle);
+                crate::mips::remade(slots.len() as u64);
+                for slot in slots {
+                    crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                }
+            }
+        }
+
+        fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+            use larp_gpu_abi::{
+                BarrierAccess, BarrierLayout, BarrierSync, LegacyBarrier, ResourceState, TextureBarrier,
+                TextureCopyLocation,
+            };
+            for (handle, hosted) in drained.unbind {
+                crate::texevents::linger(handle, hosted, number);
+            }
+            if !drained.uploads.is_empty() {
+                let read = crate::texevents::shader_read();
+                let mut seen = std::collections::BTreeSet::new();
+                let textures: Vec<(&crate::texevents::Hosted, ImageId)> = drained
+                    .uploads
+                    .iter()
+                    .map(|u| &*u.hosted)
+                    .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+                    .filter_map(|h| Some((h, *h.texture(crate::texevents::Maker::Drain)?)))
+                    .collect();
+                if let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) {
+                    let mut init_barriers = Vec::new();
+                    let mut to_copy = Vec::new();
+                    for &(h, image) in &textures {
+                        if h.ready() {
+                            to_copy.push(LegacyBarrier::ImageTransition {
+                                image,
+                                subresource: u32::MAX,
+                                before: read,
+                                after: ResourceState::COPY_DEST.0,
+                            });
+                        } else {
+                            // Fresh Vulkan images start in UNDEFINED rather than COPY_DEST.
+                            init_barriers.push(TextureBarrier {
+                                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+                                layout: [BarrierLayout::UNDEFINED.0, BarrierLayout::COPY_DEST.0],
+                                image,
+                                sub: crate::barriers::WHOLE,
+                                discard: true,
+                            });
+                        }
+                    }
+                    if !init_barriers.is_empty() {
+                        self.backend.cmd_barrier(cmd, &[], &init_barriers, &[]);
+                    }
+                    if !to_copy.is_empty() {
+                        self.backend.cmd_legacy_barriers(cmd, &to_copy);
+                    }
+                    for upload in &drained.uploads {
+                        let Some((buffer, copies)) = upload.copies() else { continue };
+                        let Some(&image) = upload.hosted.made() else { continue };
+                        for (subresource, footprint) in copies {
+                            let dst = TextureCopyLocation::SubresourceIndex { image, subresource };
+                            let src = TextureCopyLocation::PlacedFootprint { buffer: buffer.id(), footprint };
+                            self.backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+                            COPY_BYTES.fetch_add(footprint_bytes(&footprint), Ordering::Relaxed);
+                        }
+                    }
+                    let to_read: Vec<LegacyBarrier> = textures
+                        .iter()
+                        .map(|&(_, image)| LegacyBarrier::ImageTransition {
+                            image,
+                            subresource: u32::MAX,
+                            before: ResourceState::COPY_DEST.0,
+                            after: read,
+                        })
+                        .collect();
+                    if !to_read.is_empty() {
+                        self.backend.cmd_legacy_barriers(cmd, &to_read);
+                    }
+                    if self.submit_cmd_async(cmd) {
+                        for (h, _) in &textures {
+                            h.set_sent(number);
+                        }
+                    }
+                } else {
+                    tracing::warn!("host: texture_drain failed to create command list");
+                }
+            }
+            for handle in drained.mirrors {
+                crate::descriptor::mirror_now(handle);
+            }
+        }
+
+        fn texture_send(&self, number: u64) {
+            self.mips_send(number);
+            if let Some(drained) = crate::texevents::take() {
+                self.texture_drain(number, drained);
+            }
+            let due = crate::texevents::due();
+            if !due.is_empty() {
+                let began = Instant::now();
+                for handle in due {
+                    crate::descriptor::mirror_now(handle);
+                    crate::texevents::tried(handle);
+                }
+                crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+            }
+            for (handle, hosted) in crate::texevents::lingered(finished()) {
+                if let Some(&image) = hosted.made()
+                    && crate::descriptor::unmake_shown(handle, image)
+                {
+                    crate::slotfree::nulled(
+                        handle,
+                        false,
+                        || "a released texture of the registry".to_string(),
+                        || "by the end of a linger".to_string(),
+                    );
+                    crate::texevents::nulled();
+                }
+            }
+        }
+
+        fn small_send(&self, number: u64) {
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier, LegacyBarrier};
+            let owned = if crate::shadow::owned_sends_waiting() {
+                crate::shadow::owned_sends(number)
+            } else {
+                Vec::new()
+            };
+            if owned.is_empty() {
+                return;
+            }
+            let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+            if !up.is_empty() {
+                let copies: Vec<CopyUp> = up
+                    .iter()
+                    .map(|send| CopyUp {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: send.copy.buffer,
+                        from: send.upload.clone(),
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    })
+                    .collect();
+                self.copy_send(number, &copies);
+            }
+            if owned.is_empty() {
+                return;
+            }
+            if let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) {
+                self.backend.cmd_legacy_barriers(cmd, &[LegacyBarrier::Uav { buffer: None }]);
+                for send in &owned {
+                    self.backend.cmd_copy_buffer_region(cmd, send.copy.buffer, 0, send.upload.id(), send.offset, send.len);
+                    COPY_BYTES.fetch_add(send.len, Ordering::Relaxed);
+                }
+                let barrier = GlobalBarrier {
+                    sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                    access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+                };
+                self.backend.cmd_barrier(cmd, &[barrier], &[], &[]);
+                self.submit_cmd_async(cmd);
+            } else {
+                tracing::warn!("host: small_send failed to create command list");
+            }
+        }
+
+        fn card_sync_before(&self) {
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
+            let dirty = crate::shadow::card_dirty(0);
+            if dirty.is_empty() {
+                return;
+            }
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                tracing::warn!("host: card_sync_before failed to create command list");
+                return;
+            };
+            let mut copied = false;
+            for (shadow, ranges) in &dirty {
+                let Some((&staging, _, _)) = shadow.card_sides() else {
+                    continue;
+                };
+                for &(a, b) in ranges {
+                    if b > a {
+                        let len = (b - a) as u64;
+                        self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, staging, a as u64, len);
+                        COPY_BYTES.fetch_add(len, Ordering::Relaxed);
+                        crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
+                        copied = true;
+                    }
+                }
+                crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            }
+            if copied {
+                let barrier = GlobalBarrier {
+                    sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                    access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+                };
+                self.backend.cmd_barrier(cmd, &[barrier], &[], &[]);
+                self.submit_cmd_async(cmd);
+            } else {
+                let _ = self.backend.close_cmd_list(cmd);
+                self.backend.destroy_cmd_list(cmd);
+            }
+        }
+
+        pub(crate) fn execute(&self, lists: &[&HostList]) {
+            if lists.is_empty() {
+                return;
+            }
+            let _exec_guard = self.execute_lock.lock().unwrap_or_else(|e| e.into_inner());
+            crate::shadow::let_go_idle();
+            crate::descriptor::make_waiting();
+            crate::slotfree::send();
+            let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+            self.object_send(this_submission);
+            crate::shadow::preparing(this_submission);
+            for l in lists {
+                l.run_before_submit();
+            }
+            crate::shadow::take_snapshots();
+            self.pieces_send(this_submission);
+            self.texture_send(this_submission);
+            for l in lists {
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
+                }
+            }
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission);
+            }
+            if crate::heapfeed::queued() {
+                crate::heapfeed::send(self, this_submission);
+            }
+            crate::sparse::send(self);
+            self.card_sync_before();
+            for l in lists {
+                l.layouts_submitted();
+            }
+            let mut moved = Vec::new();
+            let behind = crate::copyback::behind(self, lists, this_submission, &mut moved);
+            static SYNC_EACH_LIST: OnceLock<usize> = OnceLock::new();
+            let sync_min = *SYNC_EACH_LIST.get_or_init(|| {
+                std::env::var("LARP_SYNC_EACH_LIST")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0)
+            });
+            let submitted_ok = if sync_min > 0 && lists.len() >= sync_min {
+                let mut ok = true;
+                for (orig_idx, l) in lists.iter().enumerate() {
+                    match self.submit(QueueKind::Graphics, &[l.list]) {
+                        Ok(v) => {
+                            if !self.wait_fence_lists(v, &[*l]) {
+                                tracing::error!(fence = v, orig_idx, "host: per-list wait_fence failed");
+                                ok = false;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, orig_idx, "host: per-list submit failed");
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Some(b) = behind {
+                        match self.submit(QueueKind::Graphics, &[b]) {
+                            Ok(v) => {
+                                if !self.wait_fence_lists(v, &[]) {
+                                    tracing::error!(fence = v, "host: behind wait_fence failed");
+                                    ok = false;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, "host: behind submit failed");
+                                ok = false;
+                            }
+                        }
+                    }
+                }
+                ok
+            } else {
+                let mut handles: Vec<CmdListHandle> = lists.iter().map(|l| l.list).collect();
+                if let Some(b) = behind {
+                    handles.push(b);
+                }
+                match self.submit(QueueKind::Graphics, &handles) {
+                    Ok(v) => {
+                        let ok = self.wait_fence_lists(v, lists);
+                        if !ok {
+                            tracing::error!(fence = v, "host: wait_fence failed");
+                        }
+                        ok
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "host: submit failed");
+                        false
+                    }
+                }
+            };
+            if let Some(b) = behind {
+                self.backend.destroy_cmd_list(b);
+            }
+            if submitted_ok {
+                if let Some(target_frame) = crate::capture::dump_frame() {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut targets = Vec::new();
+                    for l in lists {
+                        for t in l.take_dump_targets() {
+                            if targets.len() < 256 && seen.insert(t.0) {
+                                targets.push(t);
+                            }
+                        }
+                    }
+                    if !targets.is_empty() {
+                        static DUMP_SEQ: AtomicU64 = AtomicU64::new(0);
+                        let dir = crate::capture::dump_dir(target_frame);
+                        let _ = std::fs::create_dir_all(&dir);
+                        for (img, w, h, fmt, label) in targets {
+                            if crate::capture::format_bpp(fmt).is_none() {
+                                continue;
+                            }
+                            let idx = DUMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                            if idx >= 256 {
+                                break;
+                            }
+                            let path = dir.join(format!("rt-{idx:02}-img{}-{w}x{h}.png", img.index()));
+                            crate::capture::capture_image_to_path(self, img, w, h, fmt, &label, &path);
+                        }
+                    }
+                    let mut probe_targets = Vec::new();
+                    let mut probe_buffers = Vec::new();
+                    for l in lists {
+                        probe_targets.extend(l.take_probe_targets());
+                        probe_buffers.extend(l.take_probe_buffers());
+                    }
+                    if !probe_targets.is_empty() {
+                        let dir = crate::capture::dump_dir(target_frame);
+                        let _ = std::fs::create_dir_all(&dir);
+                        for (img, w, h, fmt, label) in probe_targets {
+                            let path = dir.join(format!("{label}.png"));
+                            crate::capture::capture_image_to_path(self, img, w, h, fmt, &label, &path);
+                        }
+                    }
+                    for (label, addr, size, gpu_src, cpu_bytes) in probe_buffers {
+                        crate::capture::capture_buffer_probe(self, &label, addr, size, gpu_src, &cpu_bytes);
+                    }
+                }
+                for l in lists {
+                    l.run_after_submit(self.backend);
+                }
+                FINISHED.fetch_max(this_submission, Ordering::Release);
+            }
+        }
+
+        pub(crate) fn execute_late(
+            &self,
+            lists: Vec<crate::list::Detached>,
+            order: Vec<usize>,
+            _queue: usize,
+            _after: [u64; 2],
+        ) {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            self.execute(&runs);
+            crate::list::recycle(lists, &order);
+        }
+
+        pub(crate) fn present_image(&self, image: ImageId, width: u32, height: u32, format: DxgiFormat, frame: u64) -> bool {
+            let Some(fmt) = swap_format(format) else {
+                tracing::warn!(format = format.0, "present: unsupported format");
+                return false;
+            };
+            self.present_planes(image, width.max(1), height.max(1), fmt, &[], frame)
+        }
+
+        fn present_planes(
+            &self,
+            image: ImageId,
+            width: u32,
+            height: u32,
+            format: DxgiFormat,
+            over: &[(ImageId, DxgiFormat)],
+            frame: u64,
+        ) -> bool {
+            use larp_gpu_abi::{BarrierAccess, BarrierLayout, BarrierSync, TextureBarrier};
+            let sc = {
+                let mut guard = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
+                let hdr = crate::hdr::hdr_enabled() && self.caps.supports_hdr10;
+                match guard.as_mut() {
+                    Some(state) => {
+                        if (state.width, state.height, state.format, state.hdr) != (width, height, format, hdr) {
+                            let v = self.fence_value.load(Ordering::Acquire);
+                            if v > 0 {
+                                self.wait_fence(v);
+                            }
+                            if let Err(e) = self.backend.resize_swapchain(state.handle, width, height, format, hdr) {
+                                tracing::warn!(error = %e, width, height, format = format.0, "host: resize_swapchain failed");
+                                return false;
+                            }
+                            state.width = width;
+                            state.height = height;
+                            state.format = format;
+                            state.hdr = hdr;
+                            let _ = crate::hdr::apply_swap_chain(format);
+                            tracing::info!(width, height, format = format.0, hdr, frame, "host: swapchain resized");
+                        }
+                        state.handle
+                    }
+                    None => match self.backend.create_swapchain(width, height, format, hdr) {
+                        Ok(handle) => {
+                            *guard = Some(SwapchainState { handle, width, height, format, hdr });
+                            let _ = crate::hdr::apply_swap_chain(format);
+                            handle
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "host: create_swapchain failed");
+                            return false;
+                        }
+                    },
+                }
+            };
+            let (idx, back) = match self.backend.swapchain_acquire_next(sc) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let v = self.fence_value.load(Ordering::Acquire);
+                    if v > 0 {
+                        self.wait_fence(v);
+                    }
+                    let hdr = crate::hdr::hdr_enabled() && self.caps.supports_hdr10;
+                    if self.backend.resize_swapchain(sc, width, height, format, hdr).is_err() {
+                        return false;
+                    }
+                    let _ = crate::hdr::apply_swap_chain(format);
+                    let Ok(pair) = self.backend.swapchain_acquire_next(sc) else {
+                        return false;
+                    };
+                    pair
+                }
+            };
+            // WSI surfaces may clamp the swapchain extent below the title's requested size.
+            let back_desc = self.backend.image_desc(back);
+            let back_w = (back_desc.width as u32).max(1);
+            let back_h = back_desc.height.max(1);
+            let back_fmt = swap_format(back_desc.format).unwrap_or(format);
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                return false;
+            };
+            let to_rt = TextureBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::RENDER_TARGET.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::RENDER_TARGET.0],
+                layout: [BarrierLayout::UNDEFINED.0, BarrierLayout::RENDER_TARGET.0],
+                image: back,
+                sub: crate::barriers::WHOLE,
+                discard: true,
+            };
+            let base_to_srv = TextureBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::PIXEL_SHADING.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::SHADER_RESOURCE.0],
+                layout: [BarrierLayout::COMMON.0, BarrierLayout::SHADER_RESOURCE.0],
+                image,
+                sub: crate::barriers::WHOLE,
+                discard: false,
+            };
+            let base_to_common = TextureBarrier {
+                sync: [BarrierSync::PIXEL_SHADING.0, BarrierSync::ALL.0],
+                access: [BarrierAccess::SHADER_RESOURCE.0, BarrierAccess::COMMON.0],
+                layout: [BarrierLayout::SHADER_RESOURCE.0, BarrierLayout::COMMON.0],
+                image,
+                sub: crate::barriers::WHOLE,
+                discard: false,
+            };
+            self.backend.cmd_barrier(cmd, &[], &[to_rt, base_to_srv], &[]);
+            crate::planes::record(cmd, back, [back_w, back_h], back_fmt, image, format, false);
+            self.backend.cmd_barrier(cmd, &[], &[base_to_common], &[]);
+            for &(plane_img, plane_fmt) in over {
+                let back_between = TextureBarrier {
+                    sync: [BarrierSync::RENDER_TARGET.0, BarrierSync::RENDER_TARGET.0],
+                    access: [BarrierAccess::RENDER_TARGET.0, BarrierAccess::RENDER_TARGET.0],
+                    layout: [BarrierLayout::RENDER_TARGET.0, BarrierLayout::RENDER_TARGET.0],
+                    image: back,
+                    sub: crate::barriers::WHOLE,
+                    discard: false,
+                };
+                let plane_to_srv = TextureBarrier {
+                    sync: [BarrierSync::ALL.0, BarrierSync::PIXEL_SHADING.0],
+                    access: [BarrierAccess::COMMON.0, BarrierAccess::SHADER_RESOURCE.0],
+                    layout: [BarrierLayout::COMMON.0, BarrierLayout::SHADER_RESOURCE.0],
+                    image: plane_img,
+                    sub: crate::barriers::WHOLE,
+                    discard: false,
+                };
+                let plane_to_common = TextureBarrier {
+                    sync: [BarrierSync::PIXEL_SHADING.0, BarrierSync::ALL.0],
+                    access: [BarrierAccess::SHADER_RESOURCE.0, BarrierAccess::COMMON.0],
+                    layout: [BarrierLayout::SHADER_RESOURCE.0, BarrierLayout::COMMON.0],
+                    image: plane_img,
+                    sub: crate::barriers::WHOLE,
+                    discard: false,
+                };
+                self.backend.cmd_barrier(cmd, &[], &[back_between, plane_to_srv], &[]);
+                crate::planes::record(cmd, back, [back_w, back_h], back_fmt, plane_img, plane_fmt, true);
+                self.backend.cmd_barrier(cmd, &[], &[plane_to_common], &[]);
+            }
+            let mut back_layout = BarrierLayout::RENDER_TARGET.0;
+            let mut back_sync = BarrierSync::RENDER_TARGET.0;
+            let mut back_access = BarrierAccess::RENDER_TARGET.0;
+            if crate::overlay::shown() {
+                let to_copy = TextureBarrier {
+                    sync: [back_sync, BarrierSync::COPY.0],
+                    access: [back_access, BarrierAccess::COPY_DEST.0],
+                    layout: [back_layout, BarrierLayout::COPY_DEST.0],
+                    image: back,
+                    sub: crate::barriers::WHOLE,
+                    discard: false,
+                };
+                self.backend.cmd_barrier(cmd, &[], &[to_copy], &[]);
+                let _ = crate::overlay::record(cmd, back, back_fmt, back_w, back_h);
+                back_layout = BarrierLayout::COPY_DEST.0;
+                back_sync = BarrierSync::COPY.0;
+                back_access = BarrierAccess::COPY_DEST.0;
+            }
+            let want_capture = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let final_layout = if want_capture { BarrierLayout::COMMON.0 } else { BarrierLayout::DISPLAYED.0 };
+            let to_final = TextureBarrier {
+                sync: [back_sync, BarrierSync::ALL.0],
+                access: [back_access, BarrierAccess::COMMON.0],
+                layout: [back_layout, final_layout],
+                image: back,
+                sub: crate::barriers::WHOLE,
+                discard: false,
+            };
+            self.backend.cmd_barrier(cmd, &[], &[to_final], &[]);
+            let _ = self.backend.close_cmd_list(cmd);
+            if let Ok(v) = self.submit(QueueKind::Graphics, &[cmd]) {
+                self.wait_fence(v);
+            }
+            self.backend.destroy_cmd_list(cmd);
+            let mut is_black = false;
+            if want_capture {
+                if let Some(black) = crate::capture::capture_image(self, back, back_w, back_h, back_fmt, frame) {
+                    is_black = black;
+                }
+                if let Ok(pcmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) {
+                    let to_present = TextureBarrier {
+                        sync: [BarrierSync::ALL.0, BarrierSync::ALL.0],
+                        access: [BarrierAccess::COMMON.0, BarrierAccess::COMMON.0],
+                        layout: [BarrierLayout::COMMON.0, BarrierLayout::DISPLAYED.0],
+                        image: back,
+                        sub: crate::barriers::WHOLE,
+                        discard: false,
+                    };
+                    self.backend.cmd_barrier(pcmd, &[], &[to_present], &[]);
+                    let _ = self.backend.close_cmd_list(pcmd);
+                    if let Ok(v) = self.submit(QueueKind::Graphics, &[pcmd]) {
+                        self.wait_fence(v);
+                    }
+                    self.backend.destroy_cmd_list(pcmd);
+                }
+            }
+            if let Ok(larp_gpu_abi::PresentStatus::OutOfDate) =
+                self.backend.swapchain_present(sc, idx, false, frame)
+            {
+                let hdr = crate::hdr::hdr_enabled() && self.caps.supports_hdr10;
+                if self.backend.resize_swapchain(sc, width, height, format, hdr).is_ok() {
+                    let _ = crate::hdr::apply_swap_chain(format);
+                }
+            }
+            if crate::capture::is_dumping_now()
+                && crate::capture::dump_frame().is_some_and(|tf| frame >= tf)
+            {
+                crate::rt::log_stats("dump_frame");
+                tracing::info!(
+                    twins_alive = crate::resource::TWINS[0].load(Ordering::Relaxed),
+                    twins_failed = crate::resource::TWINS[1].load(Ordering::Relaxed),
+                    twins_to_depth = crate::resource::TWINS[2].load(Ordering::Relaxed),
+                    twins_to_colour = crate::resource::TWINS[3].load(Ordering::Relaxed),
+                    planes_drawn = crate::resource::PLANES[0].load(Ordering::Relaxed),
+                    planes_not_copied_back = crate::resource::PLANES[1].load(Ordering::Relaxed),
+                    "dump_frame: depth twin and plane stats"
+                );
+                crate::capture::flush_dump_frame();
+            }
+            crate::overlay::perf::frame();
+            crate::overlay::perf::presented();
+            static PERF_TICK: Mutex<(Option<std::time::Instant>, u64)> = Mutex::new((None, 0));
+            let tick_now = std::time::Instant::now();
+            let mut tick = PERF_TICK.lock().unwrap_or_else(|e| e.into_inner());
+            tick.1 += 1;
+            if tick.0.map_or(true, |t| tick_now.duration_since(t) >= std::time::Duration::from_secs(1)) {
+                let frames = tick.1.max(1) as f64;
+                *tick = (Some(tick_now), 0);
+                drop(tick);
+                let gpu_pct = self.backend.gpu_busy_percent_and_reset().unwrap_or(0.0) as f64;
+                let copy_mb = COPY_BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0) / frames;
+                crate::overlay::perf::second(gpu_pct, copy_mb);
+            }
+            crate::pipeline::save_lists_soon();
+            is_black
+        }
+
+        pub(crate) fn present(
+            &self,
+            texture: &Arc<crate::resource::HostTexture>,
+            over: &[Arc<crate::resource::HostTexture>],
+            frame: u64,
+        ) -> bool {
+            let desc = self.backend.image_desc(texture.image);
+            let Some(format) = swap_format(desc.format) else {
+                tracing::warn!(format = desc.format.0, "present: unsupported base plane format");
+                return false;
+            };
+            let mut width = (desc.width as u32).max(1);
+            let mut height = desc.height.max(1);
+            let mut over_planes = Vec::with_capacity(over.len());
+            for plane in over {
+                let pdesc = self.backend.image_desc(plane.image);
+                let Some(pfmt) = swap_format(pdesc.format) else {
+                    continue;
+                };
+                width = width.max((pdesc.width as u32).max(1));
+                height = height.max(pdesc.height.max(1));
+                over_planes.push((plane.image, pfmt));
+            }
+            self.present_planes(texture.image, width, height, format, &over_planes, frame)
+        }
+
+        pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+            let info = self.backend.video_memory_info()?;
+            Some([info.local_budget, info.local_usage, info.local_avail_res, info.local_cur_res])
+        }
+
+        pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
+            let info = self.backend.video_memory_info()?;
+            Some([
+                [info.local_budget, info.local_usage, info.local_avail_res, info.local_cur_res],
+                [info.non_local_budget, info.non_local_usage, info.non_local_avail_res, info.non_local_cur_res],
+            ])
+        }
+
+        pub(crate) fn log_video_memory(&self, when: &str) {
+            if let Some(info) = self.backend.video_memory_info() {
+                tracing::debug!(
+                    when,
+                    local_usage_mb = info.local_usage / (1 << 20),
+                    local_budget_mb = info.local_budget / (1 << 20),
+                    "host video memory"
+                );
+            }
+        }
+
+        pub(crate) fn upload_buffer(&self, pool: MemoryPool, size: u64) -> Option<(BufferId, *mut u8)> {
+            let id = self.backend.create_buffer(MemoryKind::Upload, pool, size, false, false).ok()?;
+            let ptr = self.backend.buffer_mapped_ptr(id)?;
+            Some((id, ptr))
+        }
+
+        pub(crate) fn card_mapped_buffer(&self, pool: MemoryPool, size: u64) -> Option<(BufferId, *mut u8)> {
+            let id = self.backend.create_buffer(MemoryKind::CardMapped, pool, size, false, false).ok()?;
+            let ptr = self.backend.buffer_mapped_ptr(id)?;
+            Some((id, ptr))
+        }
+
+        pub(crate) fn read_back_buffer(&self, pool: MemoryPool, size: u64) -> Option<BufferId> {
+            self.backend.create_buffer(MemoryKind::ReadBack, pool, size, false, false).ok()
+        }
+
+        pub(crate) fn uav_buffer(&self, pool: MemoryPool, size: u64) -> Option<BufferId> {
+            self.backend.create_buffer(MemoryKind::Card, pool, size, true, false).ok()
+        }
+
+        pub(crate) fn create_heap(&self, kind: MemoryKind, pool: MemoryPool, size: u64, allow_textures: bool) -> Option<HeapId> {
+            self.backend.create_heap(kind, pool, size, allow_textures).ok()
+        }
+
+        pub(crate) fn new_list(&self) -> BackendResult<HostList> {
+            let cmd = self.backend.create_cmd_list(QueueKind::Graphics, true)?;
+            Ok(HostList::new(cmd))
+        }
+
+        pub(crate) fn new_closed_list(&self) -> BackendResult<HostList> {
+            let cmd = self.backend.create_cmd_list(QueueKind::Graphics, false)?;
+            Ok(HostList::new(cmd))
+        }
+
+        pub(crate) fn flush_debug_messages(&self) {
+            self.backend.flush_debug_messages();
+        }
+    }
+
+    static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+    pub(crate) fn host() -> Option<&'static Host> {
+        HOST.get_or_init(Host::create).as_ref()
+    }
+
+    enum LinuxStep {
+        Copy(usize, usize, usize),
+        Fill(usize, usize, usize),
+        Refresh(Arc<crate::shadow::Shadow>, usize, usize, crate::askwhy::Ask),
+        Exact(Arc<crate::shadow::Shadow>, usize, usize, crate::askwhy::Ask),
+        GpuWrite(Arc<crate::shadow::Shadow>, usize, usize),
+    }
+
+    #[derive(Default)]
+    struct HeldDynSlots(Vec<(usize, u32)>);
+
+    impl Drop for HeldDynSlots {
+        fn drop(&mut self) {
+            for (heap, slot) in self.0.drain(..) {
+                crate::descriptor::release_dynamic(heap, slot, 1);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct LinuxDeferred {
+        held: Vec<Box<dyn std::any::Any + Send>>,
+        dyn_slots: HeldDynSlots,
+        copies_held: FastMap<usize, Arc<crate::shadow::Shadow>>,
+        open_objects: FastMap<usize, Arc<crate::bufobj::Object>>,
+        first_uses: FastSet<usize>,
+        refreshed: FastSet<(usize, usize, usize)>,
+        textures_held: FastMap<usize, Arc<crate::resource::HostTexture>>,
+        wrote: FastMap<usize, Arc<crate::resource::HostTexture>>,
+        readbacks: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+        texture_backs: Vec<crate::copyback::Back>,
+        readback_backs: Vec<crate::copyback::readbacks::Back>,
+        backs: Vec<(OwnedBuffer, usize, [usize; 3])>,
+        writes: Vec<(usize, crate::queue::Written, usize)>,
+        work: Vec<Box<dyn Fn() + Send + 'static>>,
+        steps: Vec<LinuxStep>,
+        entries: Vec<(Arc<crate::resource::HostTexture>, [u32; 6], u32)>,
+        pipelines: Vec<String>,
+        dump_targets: Vec<(ImageId, u32, u32, DxgiFormat, String)>,
+        probe_targets: Vec<(ImageId, u32, u32, DxgiFormat, String)>,
+        probe_buffers: Vec<(String, u64, u32, Option<(BufferId, u64)>, Vec<u8>)>,
+        indirect_used: u64,
+        indirect_budget_zeroed: bool,
+    }
+
+    impl LinuxDeferred {
+        fn clear(&mut self) {
+            self.held.reuse();
+            let _ = std::mem::take(&mut self.dyn_slots);
+            self.copies_held.reuse();
+            self.open_objects.reuse();
+            self.first_uses.reuse();
+            self.refreshed.reuse();
+            self.textures_held.reuse();
+            self.wrote.reuse();
+            self.readbacks.reuse();
+            self.texture_backs.reuse();
+            self.readback_backs.reuse();
+            self.backs.reuse();
+            self.writes.reuse();
+            self.work.reuse();
+            self.steps.reuse();
+            self.entries.reuse();
+            self.pipelines.clear();
+            self.dump_targets.clear();
+            self.probe_targets.clear();
+            self.probe_buffers.clear();
+            self.indirect_used = 0;
+            self.indirect_budget_zeroed = false;
+        }
+    }
+
+    #[derive(Default)]
+    struct LinuxIndirectScratch {
+        buffer: Option<OwnedBuffer>,
+        cap: u64,
+    }
+
+    fn zero_budget_src() -> Option<BufferId> {
+        static ZERO: OnceLock<Option<OwnedBuffer>> = OnceLock::new();
+        ZERO.get_or_init(|| {
+            let (id, ptr) = host()?.upload_buffer(MemoryPool::Bind, 64)?;
+            unsafe { std::ptr::write_bytes(ptr, 0, 64) };
+            Some(OwnedBuffer::new(id))
+        })
+        .as_ref()
+        .map(OwnedBuffer::id)
+    }
+
+    pub(crate) struct HostList {
+        pub(crate) list: CmdListHandle,
+        pub(crate) zones: crate::cardzones::OnList,
+        queries: crate::query::OnList,
+        id: AtomicU64,
+        untouched: AtomicBool,
+        ends_at_write: AtomicBool,
+        pass_state: AtomicBool,
+        repeat: AtomicU8,
+        deferred: Mutex<LinuxDeferred>,
+        indirect_budget: OnceLock<Option<OwnedBuffer>>,
+        indirect_scratch: Mutex<LinuxIndirectScratch>,
+        #[cfg(feature = "diagnostics")]
+        barrier_marks: Mutex<crate::barriers::Marks>,
+    }
+
+    impl HostList {
+        pub(crate) fn new(list: CmdListHandle) -> Self {
+            HostList {
+                list,
+                zones: crate::cardzones::OnList::default(),
+                queries: crate::query::OnList::default(),
+                id: AtomicU64::new(fresh_id()),
+                untouched: AtomicBool::new(true),
+                ends_at_write: AtomicBool::new(false),
+                pass_state: AtomicBool::new(false),
+                repeat: AtomicU8::new(0),
+                deferred: Mutex::new(LinuxDeferred::default()),
+                indirect_budget: OnceLock::new(),
+                indirect_scratch: Mutex::new(LinuxIndirectScratch::default()),
+                #[cfg(feature = "diagnostics")]
+                barrier_marks: Mutex::new(crate::barriers::Marks::default()),
+            }
+        }
+
+        pub(crate) fn cmd(&self) -> CmdListHandle {
+            self.list
+        }
+
+        pub(crate) fn id(&self) -> u64 {
+            self.id.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn note_pipeline(&self, name: &str) {
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if d.pipelines.len() < 256 && d.pipelines.last().map(String::as_str) != Some(name) {
+                d.pipelines.push(name.to_owned());
+            }
+        }
+
+        pub(crate) fn pipeline_names(&self) -> Vec<String> {
+            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).pipelines.clone()
+        }
+
+        pub(crate) fn note_dump_target(&self, image: ImageId, width: u32, height: u32, format: DxgiFormat, label: String) {
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if d.dump_targets.len() < 64 && !d.dump_targets.iter().any(|t| t.0 == image) {
+                d.dump_targets.push((image, width, height, format, label));
+            }
+        }
+
+        pub(crate) fn take_dump_targets(&self) -> Vec<(ImageId, u32, u32, DxgiFormat, String)> {
+            std::mem::take(&mut self.deferred.lock().unwrap_or_else(|e| e.into_inner()).dump_targets)
+        }
+
+        pub(crate) fn note_probe_target(
+            &self,
+            image: ImageId,
+            width: u32,
+            height: u32,
+            format: DxgiFormat,
+            label: String,
+        ) {
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            d.probe_targets.push((image, width, height, format, label));
+        }
+
+        pub(crate) fn take_probe_targets(&self) -> Vec<(ImageId, u32, u32, DxgiFormat, String)> {
+            std::mem::take(&mut self.deferred.lock().unwrap_or_else(|e| e.into_inner()).probe_targets)
+        }
+
+        pub(crate) fn note_probe_buffer(
+            &self,
+            label: String,
+            addr: u64,
+            size: u32,
+            gpu_src: Option<(BufferId, u64)>,
+            cpu_bytes: Vec<u8>,
+        ) {
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            d.probe_buffers.push((label, addr, size, gpu_src, cpu_bytes));
+        }
+
+        pub(crate) fn take_probe_buffers(&self) -> Vec<(String, u64, u32, Option<(BufferId, u64)>, Vec<u8>)> {
+            std::mem::take(&mut self.deferred.lock().unwrap_or_else(|e| e.into_inner()).probe_buffers)
+        }
+
+        pub(crate) fn open(&self) {
+            if let Some(b) = crate::backend::backend() {
+                let _ = b.open_cmd_list(self.list);
+            }
+        }
+
+        pub(crate) fn close(&self) {
+            if let Some(b) = crate::backend::backend() {
+                let _ = b.close_cmd_list(self.list);
+            }
+        }
+
+        pub(crate) fn reset(&self) {
+            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.zones.reset();
+            self.id.store(fresh_id(), Ordering::Relaxed);
+            self.untouched.store(true, Ordering::Relaxed);
+            self.ends_at_write.store(false, Ordering::Relaxed);
+            self.pass_state.store(false, Ordering::Relaxed);
+            self.repeat.store(0, Ordering::Relaxed);
+            self.open();
+        }
+
+        pub(crate) fn release(&self) {
+            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+
+        pub(crate) fn scratch_kept(&self) -> u64 {
+            self.indirect_scratch.lock().unwrap_or_else(|e| e.into_inner()).cap
+        }
+
+        pub(crate) fn indirect_budget_va(&self) -> Option<u64> {
+            let backend = crate::backend::backend()?;
+            let budget = self
+                .indirect_budget
+                .get_or_init(|| Some(OwnedBuffer::new(host()?.uav_buffer(MemoryPool::Bind, 64)?)))
+                .as_ref()?
+                .id();
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if !d.indirect_budget_zeroed {
+                let zero = zero_budget_src()?;
+                d.indirect_budget_zeroed = true;
+                drop(d);
+                self.untouched.store(false, Ordering::Relaxed);
+                backend.cmd_copy_buffer_region(self.list, budget, 0, zero, 0, 64);
+                backend.cmd_legacy_barriers(
+                    self.list,
+                    &[larp_gpu_abi::LegacyBarrier::BufferTransition {
+                        buffer: budget,
+                        before: larp_gpu_abi::ResourceState::COPY_DEST.0,
+                        after: larp_gpu_abi::ResourceState::UNORDERED_ACCESS.0,
+                    }],
+                );
+            }
+            Some(backend.buffer_gpu_address(budget))
+        }
+
+        pub(crate) fn indirect_slot(&self, size: u64) -> Option<(BufferId, u64)> {
+            let size = size.next_multiple_of(4);
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            let at = d.indirect_used;
+            let end = at.checked_add(size)?;
+            let mut s = self.indirect_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if s.buffer.is_none() || end > s.cap {
+                let cap = end.max(4096).next_power_of_two();
+                let fresh = OwnedBuffer::new(host()?.uav_buffer(MemoryPool::Bind, cap)?);
+                if let Some(old) = s.buffer.replace(fresh) {
+                    d.held.push(Box::new(old));
+                }
+                s.cap = cap;
+            }
+            let id = s.buffer.as_ref()?.id();
+            d.indirect_used = end;
+            self.untouched.store(false, Ordering::Relaxed);
+            Some((id, at))
+        }
+
+        pub(crate) fn untouched(&self) -> bool {
+            self.untouched.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn mark(&self, repeat: Repeat) {
+            let bits = (repeat.syncs as u8) | ((repeat.again as u8) << 1) | ((repeat.worked as u8) << 2);
+            self.repeat.store(bits, Ordering::Relaxed);
+        }
+
+        pub(crate) fn end_at_write(&self) {
+            self.ends_at_write.store(true, Ordering::Relaxed);
+        }
+
+        pub(crate) fn ends_at_write(&self) -> bool {
+            self.ends_at_write.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn uses(
+            &self,
+            resource: crate::object::This,
+            copy: &Arc<crate::resource::HostTexture>,
+            wanted: u32,
+        ) -> bool {
+            self.untouched.store(false, Ordering::Relaxed);
+            let write = (wanted & !TEXTURE_READ) != 0;
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            d.textures_held.entry(Arc::as_ptr(copy) as usize).or_insert_with(|| copy.clone());
+            if write {
+                d.wrote.insert(resource as usize, copy.clone());
+            }
+            true
+        }
+
+        pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
+            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).held.push(thing);
+        }
+
+        pub(crate) fn holds_twin(&self, twin: &Arc<crate::resource::Twin>) {
+            self.hold(Box::new(twin.clone()));
+        }
+
+        pub(crate) fn hold_dyn_slot(&self, heap: usize, slot: u32) {
+            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).dyn_slots.0.push((heap, slot));
+        }
+
+        pub(crate) fn hold_copy(&self, shadow: &Arc<crate::shadow::Shadow>) -> bool {
+            let key = Arc::as_ptr(shadow) as usize;
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if d.copies_held.contains_key(&key) {
+                return false;
+            }
+            d.copies_held.insert(key, shadow.clone());
+            true
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn holds_copy(&self, shadow: &Arc<crate::shadow::Shadow>) -> bool {
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .copies_held
+                .contains_key(&(Arc::as_ptr(shadow) as usize))
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn refresh_asked(&self, _shadow: &Arc<crate::shadow::Shadow>, _at: usize, _len: usize) -> bool {
+            false
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn fed_read(&self, _address: u64, _len: u64, _ask: crate::askwhy::Ask) {}
+
+        pub(crate) fn note_open_use(&self, object: &Arc<crate::bufobj::Object>) -> bool {
+            let key = Arc::as_ptr(object) as usize;
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if d.open_objects.contains_key(&key) {
+                return false;
+            }
+            d.open_objects.insert(key, object.clone());
+            true
+        }
+
+        fn take_open_uses(&self) -> Vec<Arc<crate::bufobj::Object>> {
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .open_objects
+                .drain()
+                .map(|(_, o)| o)
+                .collect()
+        }
+
+        pub(crate) fn first_use(&self, key: usize) -> bool {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).first_uses.insert(key)
+        }
+
+        pub(crate) fn queries(&self) -> &crate::query::OnList {
+            &self.queries
+        }
+
+        pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred.lock().unwrap_or_else(|e| e.into_inner()).work.push(Box::new(work));
+        }
+
+        pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, _from: StepFrom) {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .steps
+                .push(LinuxStep::Copy(dst as usize, src as usize, len));
+        }
+
+        pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize, _from: StepFrom) {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .steps
+                .push(LinuxStep::Fill(dst as usize, src as usize, len));
+        }
+
+        pub(crate) fn defer_refresh(
+            &self,
+            shadow: &Arc<crate::shadow::Shadow>,
+            address: usize,
+            len: usize,
+            ask: crate::askwhy::Ask,
+        ) {
+            self.untouched.store(false, Ordering::Relaxed);
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (Arc::as_ptr(shadow) as usize, address, len);
+            if d.refreshed.insert(key) {
+                d.steps.push(LinuxStep::Refresh(shadow.clone(), address, len, ask));
+            }
+        }
+
+        pub(crate) fn defer_exact(
+            &self,
+            shadow: &Arc<crate::shadow::Shadow>,
+            address: usize,
+            len: usize,
+            ask: crate::askwhy::Ask,
+        ) {
+            self.untouched.store(false, Ordering::Relaxed);
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (Arc::as_ptr(shadow) as usize, address, len | (1 << 63));
+            if d.refreshed.insert(key) {
+                d.steps.push(LinuxStep::Exact(shadow.clone(), address, len, ask));
+            }
+        }
+
+        pub(crate) fn defer_gpu_write(&self, shadow: &Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .steps
+                .push(LinuxStep::GpuWrite(shadow.clone(), address, len));
+        }
+
+        pub(crate) fn defer_read_back(&self, buffer: BufferId, dst: *mut u8, layout: [usize; 3]) {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .backs
+                .push((OwnedBuffer::new(buffer), dst as usize, layout));
+        }
+
+        pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .writes
+                .push((dst as usize, what, bytes));
+        }
+
+        pub(crate) fn wrote(&self) -> Vec<(usize, Arc<crate::resource::HostTexture>)> {
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .wrote
+                .iter()
+                .map(|(&k, c)| (k, c.clone()))
+                .collect()
+        }
+
+        pub(crate) fn record_behind(&self, record: impl FnOnce(CmdListHandle)) -> Option<CmdListHandle> {
+            let backend = crate::backend::backend()?;
+            let cmd = backend.create_cmd_list(QueueKind::Graphics, true).ok()?;
+            record(cmd);
+            let _ = backend.close_cmd_list(cmd);
+            Some(cmd)
+        }
+
+        pub(crate) fn defer_texture_backs(&self, backs: Vec<crate::copyback::Back>) {
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .texture_backs
+                .extend(backs);
+        }
+
+        pub(crate) fn note_readback(&self, shadow: &Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+            let end = address.saturating_add(len);
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            match d.readbacks.iter_mut().find(|(s, _, _)| Arc::ptr_eq(s, shadow)) {
+                Some(r) => {
+                    r.1 = r.1.min(address);
+                    r.2 = r.2.max(end);
+                }
+                None => d.readbacks.push((shadow.clone(), address, end)),
+            }
+        }
+
+        pub(crate) fn readback_writes(&self) -> Vec<(Arc<crate::shadow::Shadow>, usize, usize)> {
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .readbacks
+                .clone()
+        }
+
+        pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .readback_backs
+                .extend(backs);
+        }
+
+        fn run_before_submit(&self) {
+            let d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            for f in &d.work {
+                f();
+            }
+            for step in &d.steps {
+                match step {
+                    LinuxStep::Copy(dst, src, len) => copy_mapped(*dst as *mut u8, *src as *const u8, *len, true),
+                    LinuxStep::Fill(dst, src, len) => copy_mapped(*dst as *mut u8, *src as *const u8, *len, false),
+                    LinuxStep::Refresh(shadow, addr, len, _ask) => {
+                        shadow.update(*addr, *len);
+                    }
+                    LinuxStep::Exact(shadow, addr, len, _ask) => {
+                        shadow.take_exact(&[(*addr, addr.saturating_add(*len))]);
+                    }
+                    LinuxStep::GpuWrite(shadow, addr, len) => {
+                        shadow.writing(*addr, *len);
+                    }
+                }
+            }
+        }
+
+        fn layouts_submitted(&self) {
+            let d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            for (copy, sub, layout) in &d.entries {
+                copy.set_layout(*sub, *layout);
+            }
+        }
+
+        fn run_after_submit(&self, backend: &'static dyn HostBackend) {
+            let (writes, backs, texture_backs, readback_backs, gpu_writes, _dyn_slots) = {
+                let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+                let gpu_writes: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = d
+                    .steps
+                    .iter()
+                    .filter_map(|s| match s {
+                        LinuxStep::GpuWrite(sh, a, l) => Some((sh.clone(), *a, *l)),
+                        _ => None,
+                    })
+                    .collect();
+                (
+                    std::mem::take(&mut d.writes),
+                    d.backs.clone(),
+                    std::mem::take(&mut d.texture_backs),
+                    std::mem::take(&mut d.readback_backs),
+                    gpu_writes,
+                    std::mem::take(&mut d.dyn_slots),
+                )
+            };
+            let (carded, non_carded): (Vec<_>, Vec<_>) =
+                gpu_writes.into_iter().partition(|(sh, _, _)| sh.carded());
+            if !non_carded.is_empty() {
+                let work: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> =
+                    non_carded.iter().map(|(sh, a, l)| (sh.clone(), *a, a.saturating_add(*l))).collect();
+                let found = crate::shadow::find_all(&work);
+                for ((sh, from, to), f) in work.iter().zip(found) {
+                    sh.copy_back_with(*from, to - from, f);
+                    sh.copy_back_done(&[(*from, *to)]);
+                }
+            }
+            if !carded.is_empty() {
+                let mut total = 0u64;
+                let mut spans = Vec::with_capacity(carded.len());
+                for (sh, addr, len) in &carded {
+                    if let Some(span) = sh.card_span(*addr, addr.saturating_add(*len))
+                        && span.to > span.from
+                    {
+                        let n = (span.to - span.from) as u64;
+                        spans.push((sh.clone(), *addr, *len, span.from as usize, n as usize, total));
+                        total += n;
+                    } else {
+                        sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                    }
+                }
+                if total > 0
+                    && let Some(h) = host()
+                    && let Some(rb) = h.read_back_buffer(MemoryPool::Upload, total)
+                {
+                    if let Ok(cmd) = backend.create_cmd_list(QueueKind::Graphics, true) {
+                        for (sh, _, _, from, n, off) in &spans {
+                            backend.cmd_copy_buffer_region(cmd, rb, *off, sh.buffer, *from as u64, *n as u64);
+                        }
+                        h.submit_and_wait_cmd(cmd);
+                        if let Some(ptr) = backend.buffer_mapped_ptr(rb) {
+                            let mut title = Vec::new();
+                            for (sh, addr, len, from, n, off) in &spans {
+                                // SAFETY: readback buffer is mapped for `total` bytes and GPU copy finished.
+                                let gpu = unsafe { std::slice::from_raw_parts(ptr.add(*off as usize), *n) };
+                                sh.card_merge(*from, gpu, &mut title);
+                                sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                            }
+                        } else {
+                            for (sh, addr, len, _, _, _) in &spans {
+                                sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                            }
+                        }
+                    } else {
+                        for (sh, addr, len, _, _, _) in &spans {
+                            sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                        }
+                    }
+                    h.retire_buffer(rb);
+                } else {
+                    for (sh, addr, len, _, _, _) in &spans {
+                        sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                    }
+                }
+            }
+            for (buf, dst, [row, rows, pitch]) in backs {
+                if let Some(src) = backend.buffer_mapped_ptr(buf.id()) {
+                    let src_pitch = (row + 255) & !255;
+                    for r in 0..rows {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.add(r * src_pitch),
+                                (dst as *mut u8).add(r * pitch),
+                                row,
+                            );
+                        }
+                    }
+                }
+            }
+            for (dst, what, bytes) in writes {
+                what.write(dst as *mut u8, bytes);
+            }
+            if !texture_backs.is_empty() {
+                crate::copyback::ran(texture_backs);
+            }
+            if !readback_backs.is_empty() {
+                crate::copyback::readbacks::land(readback_backs);
+            }
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn barrier_marks(&self) -> std::sync::MutexGuard<'_, crate::barriers::Marks> {
+            self.barrier_marks.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn note_op(&self, _line: impl FnOnce() -> String) {}
+
+        pub(crate) fn stated(
+            &self,
+            texture: &Arc<crate::resource::HostTexture>,
+            sub: [u32; 6],
+            after: u32,
+            _written: bool,
+        ) {
+            self.untouched.store(false, Ordering::Relaxed);
+            self.deferred
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .push((texture.clone(), sub, after));
+        }
+
+        fn sub_planes(sub: [u32; 6], mips: u32, slices: u32) -> (bool, bool) {
+            if sub[1] == 0 {
+                if sub[0] == u32::MAX {
+                    return (true, true);
+                }
+                let plane = sub[0] / (mips * slices).max(1);
+                return (plane == 0, plane == 1);
+            }
+            let (first_plane, num_planes) = (sub[4], sub[5]);
+            if num_planes == 0 {
+                return (true, true);
+            }
+            (first_plane == 0, first_plane <= 1 && first_plane.saturating_add(num_planes) >= 2)
+        }
+
+        fn twin_copy(
+            &self,
+            depth: &Arc<crate::resource::HostTexture>,
+            twin: &Arc<crate::resource::Twin>,
+            sub: [u32; 6],
+            colour: bool,
+        ) -> bool {
+            use larp_gpu_abi::{
+                BarrierAccess, BarrierLayout, BarrierSync, LegacyBarrier, PlacedSubresourceFootprint, ResourceState,
+                TextureBarrier, TextureCopyLocation,
+            };
+            let Some(backend) = crate::backend::backend() else { return false };
+            let [mips, slices, _] = depth.shape();
+            if twin.through.is_some() && !Self::sub_planes(sub, mips, slices).1 {
+                return false;
+            }
+            self.untouched.store(false, Ordering::Relaxed);
+            self.hold(Box::new(twin.clone()));
+            let copy_state = if colour { ResourceState::COPY_DEST.0 } else { ResourceState::COPY_SOURCE.0 };
+            let depth_barrier = TextureBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                access: [
+                    BarrierAccess::COMMON.0,
+                    if colour { BarrierAccess::COPY_SOURCE.0 } else { BarrierAccess::COPY_DEST.0 },
+                ],
+                layout: [BarrierLayout::COMMON.0, BarrierLayout::COMMON.0],
+                image: depth.image,
+                sub: crate::barriers::WHOLE,
+                discard: false,
+            };
+            backend.cmd_barrier(self.list, &[], &[depth_barrier], &[]);
+            backend.cmd_legacy_barriers(
+                self.list,
+                &[LegacyBarrier::ImageTransition {
+                    image: twin.colour.image,
+                    subresource: u32::MAX,
+                    before: ResourceState::UNORDERED_ACCESS.0,
+                    after: copy_state,
+                }],
+            );
+            crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
+            if colour && twin.plane.is_some() {
+                crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+            }
+            let (from, to) = if colour { (depth.image, twin.colour.image) } else { (twin.colour.image, depth.image) };
+            let whole = sub == crate::barriers::WHOLE;
+            if let Some(through) = twin.through {
+                let desc = backend.image_desc(depth.image);
+                let planes = mips * slices;
+                let mut rows = vec![PlacedSubresourceFootprint::default(); planes as usize];
+                backend.copyable_footprints(&desc, planes, planes, 0, &mut rows);
+                let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
+                for (i, row) in rows.iter().enumerate() {
+                    let dst = TextureCopyLocation::PlacedFootprint { buffer: through, footprint: *row };
+                    let src = TextureCopyLocation::SubresourceIndex { image: from, subresource: first_from + i as u32 };
+                    backend.cmd_copy_texture_region(self.list, &dst, [0, 0, 0], &src, None);
+                }
+                backend.cmd_legacy_barriers(
+                    self.list,
+                    &[LegacyBarrier::BufferTransition {
+                        buffer: through,
+                        before: ResourceState::COPY_DEST.0,
+                        after: ResourceState::COPY_SOURCE.0,
+                    }],
+                );
+                for (i, row) in rows.iter().enumerate() {
+                    let dst = TextureCopyLocation::SubresourceIndex { image: to, subresource: first_to + i as u32 };
+                    let src = TextureCopyLocation::PlacedFootprint { buffer: through, footprint: *row };
+                    backend.cmd_copy_texture_region(self.list, &dst, [0, 0, 0], &src, None);
+                }
+                backend.cmd_legacy_barriers(
+                    self.list,
+                    &[LegacyBarrier::BufferTransition {
+                        buffer: through,
+                        before: ResourceState::COPY_SOURCE.0,
+                        after: ResourceState::COPY_DEST.0,
+                    }],
+                );
+            } else if whole {
+                backend.cmd_copy_image_whole(self.list, to, from);
+            } else if sub[1] == 0 {
+                let dst = TextureCopyLocation::SubresourceIndex { image: to, subresource: sub[0] };
+                let src = TextureCopyLocation::SubresourceIndex { image: from, subresource: sub[0] };
+                backend.cmd_copy_texture_region(self.list, &dst, [0, 0, 0], &src, None);
+            } else {
+                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                        let index = mip + slice * mips;
+                        let dst = TextureCopyLocation::SubresourceIndex { image: to, subresource: index };
+                        let src = TextureCopyLocation::SubresourceIndex { image: from, subresource: index };
+                        backend.cmd_copy_texture_region(self.list, &dst, [0, 0, 0], &src, None);
+                    }
+                }
+            }
+            backend.cmd_legacy_barriers(
+                self.list,
+                &[LegacyBarrier::ImageTransition {
+                    image: twin.colour.image,
+                    subresource: u32::MAX,
+                    before: copy_state,
+                    after: ResourceState::UNORDERED_ACCESS.0,
+                }],
+            );
+            true
+        }
+
+        pub(crate) fn twin_in(
+            &self,
+            texture: &Arc<crate::resource::HostTexture>,
+            twin: &Arc<crate::resource::Twin>,
+            sub: [u32; 6],
+        ) {
+            if self.twin_copy(texture, twin, sub, true) {
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
+            }
+        }
+
+        pub(crate) fn twin_out(
+            &self,
+            texture: &Arc<crate::resource::HostTexture>,
+            twin: &Arc<crate::resource::Twin>,
+            sub: [u32; 6],
+        ) {
+            use larp_gpu_abi::{LegacyBarrier, ResourceState};
+            let [mips, slices, _] = texture.shape();
+            let (covers_depth, _) = Self::sub_planes(sub, mips, slices);
+            if twin.colour_written.swap(false, Ordering::AcqRel) {
+                let copied = self.twin_copy(texture, twin, sub, false);
+                if copied {
+                    #[cfg(feature = "diagnostics")]
+                    crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+                }
+            }
+            if !covers_depth {
+                return;
+            }
+            let Some(plane) = &twin.plane else { return };
+            if !twin.plane_written.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let Some(backend) = crate::backend::backend() else { return };
+            self.untouched.store(false, Ordering::Relaxed);
+            self.hold(Box::new(twin.clone()));
+            let (first_mip, mip_count, first_slice, slice_count) = if sub == crate::barriers::WHOLE {
+                (0, mips.max(1), 0, slices.max(1))
+            } else if sub[1] == 0 {
+                let m = mips.max(1);
+                (sub[0] % m, 1, (sub[0] / m) % slices.max(1), 1)
+            } else {
+                let fm = sub[0].min(mips.saturating_sub(1));
+                let mc = sub[0].saturating_add(sub[1]).min(mips).saturating_sub(fm).max(1);
+                let fs = sub[2].min(slices.saturating_sub(1));
+                let sc = sub[2].saturating_add(sub[3]).min(slices).saturating_sub(fs).max(1);
+                (fm, mc, fs, sc)
+            };
+            let depth_desc = backend.image_desc(texture.image);
+            let plane_desc = backend.image_desc(plane.image);
+            let sixteen_bit_steps = plane_desc.format.0 == 53;
+            let depth_format = DxgiFormat(match depth_desc.format.0 {
+                44 => 45,
+                19 => 20,
+                typed => typed,
+            });
+            crate::query::outside(self, || {
+                let [write, back] = crate::barriers::depth_written(texture);
+                crate::barriers::record_textures(self.list, &[write]);
+                backend.cmd_legacy_barriers(
+                    self.list,
+                    &[LegacyBarrier::ImageTransition {
+                        image: plane.image,
+                        subresource: u32::MAX,
+                        before: ResourceState::UNORDERED_ACCESS.0,
+                        after: ResourceState::PIXEL_SHADER_RESOURCE.0,
+                    }],
+                );
+                backend.cmd_draw_depth_plane_sub(
+                    self.list,
+                    plane.image,
+                    texture.image,
+                    depth_format,
+                    sixteen_bit_steps,
+                    first_mip,
+                    mip_count,
+                    first_slice,
+                    slice_count,
+                );
+                crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
+                backend.cmd_legacy_barriers(
+                    self.list,
+                    &[LegacyBarrier::ImageTransition {
+                        image: plane.image,
+                        subresource: u32::MAX,
+                        before: ResourceState::PIXEL_SHADER_RESOURCE.0,
+                        after: ResourceState::UNORDERED_ACCESS.0,
+                    }],
+                );
+                crate::barriers::record_textures(self.list, &[back]);
+            });
+            self.pass_state.store(true, Ordering::Relaxed);
+        }
+
+        pub(crate) fn pass_state_left(&self) -> bool {
+            self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for HostList {
+        fn drop(&mut self) {
+            if let Some(b) = crate::backend::backend() {
+                b.destroy_cmd_list(self.list);
+            }
+        }
+    }
+} // mod linux

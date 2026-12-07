@@ -87,12 +87,15 @@ enum Command {
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
-        /// else the newest Windows SDK's).
+        /// else the newest Windows SDK's), or SPIR-V with `spirv-val`.
         #[arg(long)]
         validate: bool,
         /// Also create a host D3D12 pipeline for each emitted shader.
         #[arg(long)]
         pipelines: bool,
+        /// Emit SPIR-V 1.6 instead of DXIL.
+        #[arg(long)]
+        spirv: bool,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
@@ -192,6 +195,7 @@ fn main() -> Result<()> {
             paths,
             validate,
             pipelines,
+            spirv,
             list,
             jobs,
         } => {
@@ -200,7 +204,7 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, spirv, list, jobs)
         }
         Command::Run {
             exe,

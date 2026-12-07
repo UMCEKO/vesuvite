@@ -144,27 +144,62 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
-        if passed {
-            let released = {
-                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-                if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.computes() && unasked;
+        let release_if_unasked = || {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let asked = self.asked.load(Ordering::Acquire) != u64::MAX;
+            if !asked {
+                self.warmed.store(true, Ordering::Relaxed);
+                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            }
+            !asked
+        };
+        #[cfg(target_os = "linux")]
+        if unasked {
+            if self.computes() {
+                if super::blobs::linux_key_warmed(&self.key) {
+                    super::blobs::linux_count_passed_over();
+                    if release_if_unasked() {
+                        return;
+                    }
                 }
-                !asked
-            };
-            if released {
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
+            } else {
+                if super::blobs::linux_key_warmed(&self.key) {
+                    super::blobs::linux_count_passed_over();
+                } else {
+                    let graphics = match &self.base {
+                        None => self.graphics.as_deref(),
+                        Some(base) => base.graphics.as_deref(),
+                    };
+                    if HostPipeline::warm_graphics(&self.shaders, graphics, self.base.is_some()) {
+                        super::blobs::linux_note_key_warmed(&self.key);
+                    }
+                }
+                if release_if_unasked() {
+                    return;
+                }
+            }
+        }
+        let warming_on_disk = if cfg!(windows) {
+            warming
+        } else {
+            self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX
+        };
+        let (mut made, passed) = super::blobs::unless_on_disk(warming_on_disk, host);
+        if passed {
+            #[cfg(target_os = "linux")]
+            super::blobs::linux_note_warmed(&self.key);
+            if release_if_unasked() {
                 return;
             }
             made = host();
         }
         let compute = made.is_some() && self.computes();
+        #[cfg(target_os = "linux")]
+        if compute {
+            super::blobs::linux_note_warmed(&self.key);
+        }
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -932,7 +967,15 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
+fn no_hold() -> bool {
+    static NO_HOLD: OnceLock<bool> = OnceLock::new();
+    *NO_HOLD.get_or_init(|| std::env::var("LARP_NO_HOLD").as_deref() == Ok("1"))
+}
+
 pub fn holding_input() -> bool {
+    if no_hold() {
+        return false;
+    }
     HOLD.load(Ordering::Relaxed)
 }
 
@@ -955,6 +998,9 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    if no_hold() {
+        return;
+    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
@@ -994,12 +1040,19 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut last_log = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            if waiting > 0 && last_log.elapsed() >= Duration::from_secs(3) {
+                last_log = Instant::now();
+                let busy = BUSY.load(Ordering::Relaxed);
+                let note = super::blobs::removal_note();
+                tracing::debug!(made, of, waiting, busy, hold, in_flight = %note, "pipelines: progress");
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -1232,7 +1285,7 @@ fn worker_count() -> usize {
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.min(32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
         None => (logical * 3 / 4).clamp(2, 24),
     };
     tracing::info!(workers, "host pipeline workers: started");
@@ -1249,12 +1302,13 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
+                    #[cfg(windows)]
                     unsafe {
                         use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
+                    #[cfg(target_os = "linux")]
+                    crate::os::set_below_normal_priority();
                     loop {
                         let asked = Instant::now();
                         let p = next();

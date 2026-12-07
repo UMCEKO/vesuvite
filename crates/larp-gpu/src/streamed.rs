@@ -151,6 +151,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
 /// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
 /// and a later read finds zeros). What each did is counted
 /// (`crate::mips::given_up`).
+#[cfg(windows)]
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
     if pages.is_empty() {
@@ -160,9 +161,7 @@ fn give_up(pages: &[(usize, usize)]) {
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
     for &(a, b) in pages {
         let len = b - a;
-        // SAFETY: committed pages of a chunk the title just placed that
-        // hold only loaded textures' bytes, which are on the card now and
-        // which nothing reads here again (above).
+        // SAFETY: committed pages holding only uploaded texture bytes.
         let done = unsafe { DiscardVirtualMemory(a as *mut _, len) } == 0;
         if done {
             discarded += len as u64;
@@ -177,6 +176,21 @@ fn give_up(pages: &[(usize, usize)]) {
         }
     }
     crate::mips::given_up(discarded, reset, refused);
+}
+
+#[cfg(target_os = "linux")]
+fn give_up(pages: &[(usize, usize)]) {
+    if pages.is_empty() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
+    let mut discarded = 0u64;
+    for &(a, b) in pages {
+        let len = b - a;
+        unsafe { crate::os::discard(a as *mut std::ffi::c_void, len) };
+        discarded += len as u64;
+    }
+    crate::mips::given_up(discarded, 0, 0);
 }
 
 /// The title finished writing the vertices of a vertex-buffer editor copy

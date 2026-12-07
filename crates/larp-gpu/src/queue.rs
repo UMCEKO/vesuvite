@@ -538,7 +538,7 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
-pub(crate) extern "system" fn create(
+pub(crate) extern "win64" fn create(
     _: This,
     desc: *const QueueDesc,
     iid: *const Iid,
@@ -575,7 +575,7 @@ pub(crate) struct QueueDescX {
 
 /// Device method `CreateCommandQueueX`. The host picks engines itself, so
 /// the queue is created as on PC.
-pub(crate) extern "system" fn create_x(
+pub(crate) extern "win64" fn create_x(
     this: This,
     desc: *const QueueDescX,
     iid: *const Iid,
@@ -595,7 +595,7 @@ pub(crate) extern "system" fn create_x(
     create(this, &desc, iid, out)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         QUEUE,
         iid,
@@ -611,7 +611,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// takes the queue off the list and frees it before either is let go: no
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
         let mut waiting = lock(&WAITING);
@@ -622,7 +622,7 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
-extern "system" fn execute(this: This, count: u32, lists: *const This) {
+extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
@@ -632,7 +632,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(windows, feature = "diagnostics"))]
         crate::passes::submitted(
             this as usize,
             if this.is_null() { u32::MAX } else { queue(this).kind },
@@ -700,12 +700,12 @@ pub(crate) struct Plane {
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+extern "win64" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
-extern "system" fn signal2_x(
+extern "win64" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
@@ -715,8 +715,8 @@ extern "system" fn signal2_x(
     signal(this, fence, value)
 }
 /// Markers and events only matter to profilers.
-extern "system" fn marker(_: This) {}
-extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+extern "win64" fn marker(_: This) {}
+extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -742,7 +742,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// reached is nothing; otherwise what the queue is given next is held
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
-extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -793,7 +793,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
-extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
+extern "win64" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -879,11 +879,17 @@ impl Written {
     }
 }
 
+#[cfg(windows)]
 fn system_timestamp() -> u64 {
     let mut count = 0;
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
     count as u64
+}
+
+#[cfg(target_os = "linux")]
+fn system_timestamp() -> u64 {
+    crate::os::qpc_now() as u64
 }
 
 /// Frames presented so far.
@@ -910,7 +916,7 @@ pub(crate) fn presented() -> u64 {
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
 /// state.
-extern "system" fn present(
+extern "win64" fn present(
     _: This,
     planes: u32,
     plane_parameters: *const Plane,
@@ -1006,8 +1012,10 @@ extern "system" fn present(
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
-        #[cfg(feature = "diagnostics")]
+        #[cfg(all(windows, feature = "diagnostics"))]
         blinks(frame, resource, shown);
+        #[cfg(all(not(windows), feature = "diagnostics"))]
+        blinks(frame, resource, Some(shown));
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
@@ -1054,7 +1062,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
     *last = (black, drawn, last.2);
 }
 
-extern "system" fn desc(this: This, out: *mut QueueDesc) {
+extern "win64" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(queue(this).desc) };

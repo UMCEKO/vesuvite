@@ -129,9 +129,9 @@ static WC_HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
 /// In place of `xmem_extheap_alloc_vfn(allocator, size, align)`: the
 /// function as it was, then the pages of what it handed out are committed
 /// if the allocator is the write-combined heap's (`larp_gpu::wcdemand`).
-extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
+extern "win64" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
     // SAFETY: the function as it was, with its arguments.
-    let original: extern "system" fn(u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_ALLOC.load(Ordering::Acquire)) };
     let at = original(allocator, size, align);
     larp_hle::wcdemand::allocated(allocator as usize, at as usize, size as usize);
@@ -140,10 +140,10 @@ extern "system" fn wc_heap_alloc(allocator: u64, size: u64, align: u64) -> u64 {
 
 /// In place of `xmem_extheap_free_vfn(allocator, address)`: the pages only
 /// this allocation holds are given back, then the function as it was.
-extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
+extern "win64" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     larp_hle::wcdemand::freeing(allocator as usize, at as usize);
     // SAFETY: the function as it was, with its arguments; its `rax` is passed back.
-    let original: extern "system" fn(u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(WC_HEAP_FREE.load(Ordering::Acquire)) };
     original(allocator, at)
 }
@@ -331,7 +331,7 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// chunks' cache lines back, which is the console's concern and not the
 /// host's. It has no result (what it leaves in the register is the window's
 /// address or its loop's counter).
-extern "system" fn chunks_placed(map: *const u8) {
+extern "win64" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
     let chunks = unsafe { physical_chunks(map) };
     larp_hle::streamed::placed(pager_windows(), &chunks);
@@ -340,9 +340,9 @@ extern "system" fn chunks_placed(map: *const u8) {
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
 /// is_physical)`: a physical chunk stops being final, then the function
 /// gives it back (from then on it can be handed out again).
-extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> u64 {
+extern "win64" fn chunk_released(address: u64, size: u64, is_physical: u64) -> u64 {
     // SAFETY: as above, three arguments.
-    let original: extern "system" fn(u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(RELEASE.load(Ordering::Acquire)) };
     // A byte, in the low byte of its register.
     if is_physical & 0xff != 0 {
@@ -361,9 +361,9 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
 /// `xmem_stream_free_single_chunk_q` (under 0x801 bytes, to the tiny slab;
 /// all of a map with a page count at +2) stop being final, then the
 /// function releases the map.
-extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
+extern "win64" fn map_released(manager: usize, map: *const u8) -> u64 {
     // SAFETY: as above, two arguments.
-    let original: extern "system" fn(usize, *const u8) -> u64 =
+    let original: extern "win64" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
     // SAFETY: the map the title passed, alive for this call.
     let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
@@ -385,7 +385,7 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
 fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64 {
     // SAFETY: the function as it was; it takes at most four integer
     // arguments and its `rax` is passed back as it comes.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(VERTEX_FILLS[N].load(Ordering::Acquire)) };
     let result = original(owner, b, c, d);
     // SAFETY: the owner the title passed, alive for this call: its current
@@ -405,15 +405,15 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
     result
 }
 
-extern "system" fn vertex_copy_filled_0(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "win64" fn vertex_copy_filled_0(owner: u64, b: u64, c: u64, d: u64) -> u64 {
     vertex_copy_filled::<0>(owner, b, c, d)
 }
 
-extern "system" fn vertex_copy_filled_1(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "win64" fn vertex_copy_filled_1(owner: u64, b: u64, c: u64, d: u64) -> u64 {
     vertex_copy_filled::<1>(owner, b, c, d)
 }
 
-extern "system" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "win64" fn vertex_copy_filled_2(owner: u64, b: u64, c: u64, d: u64) -> u64 {
     vertex_copy_filled::<2>(owner, b, c, d)
 }
 
@@ -516,7 +516,7 @@ fn pager_globals() -> &'static PagerGlobals {
 /// the range of the pieces' addresses (`larp_gpu::pieces`), of the
 /// same size: reserved, never backed. 0 if the windows are set already, or
 /// the arena cannot be reserved (said).
-extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
+extern "win64" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
     let g = pager_globals();
     // SAFETY: the title's globals, eight bytes each, in its mapped image.
     let read = |at: usize| unsafe { (at as *const u64).read_volatile() };
@@ -552,20 +552,20 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`.
-extern "system" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
+extern "win64" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
     // SAFETY: the title's resource map, alive for the call.
     u64::from(unsafe { larp_hle::pager::alloc_map(map) })
 }
 
 /// In place of `xmem_pager_free_resource_map(cmds, map)`.
-extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
+extern "win64" fn pager_free_map(_cmds: usize, map: *mut u8) {
     // SAFETY: as above.
     unsafe { larp_hle::pager::free_map(map) }
 }
 
 /// In place of `xmem_pager_span_encode(address, size)`: no span of pool
 /// pages, so every read names its destination by address.
-extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
+extern "win64" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
     0
 }
 
@@ -587,7 +587,7 @@ extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
 /// +0xC the stride (low 12 bits), +0xE the bind flags, +0x10 the memory
 /// flags, +0x18 the memory, +0x20 the resource, +0x30 the attribute list,
 /// +0x38 its descriptor, whose byte +0xC (+0x44) holds the flags.
-extern "system" fn readback_dest(item: *mut u8) -> u64 {
+extern "win64" fn readback_dest(item: *mut u8) -> u64 {
     let g = pager_globals();
     let calls = &g.readback;
     let at = |rva: usize| g.base + rva;
@@ -595,14 +595,14 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
     // the signatures read in their disassembly.
     let (substitute, blocks, bits, getter, set_getter, copy_wanted, new16, plain_size) = unsafe {
         (
-            std::mem::transmute::<usize, extern "system" fn(u32) -> u32>(at(calls.substitute)),
-            std::mem::transmute::<usize, extern "system" fn(u32, u32, u32) -> u32>(at(calls.blocks)),
-            std::mem::transmute::<usize, extern "system" fn(u32) -> u32>(at(calls.bits)),
-            std::mem::transmute::<usize, extern "system" fn(*mut u8) -> usize>(at(calls.getter)),
-            std::mem::transmute::<usize, extern "system" fn(*mut u8, usize)>(at(calls.set_getter)),
-            std::mem::transmute::<usize, extern "system" fn(usize, u8) -> u64>(at(calls.copy_wanted)),
-            std::mem::transmute::<usize, extern "system" fn(u64) -> u64>(at(calls.new16)),
-            std::mem::transmute::<usize, extern "system" fn(*mut u8) -> u32>(at(calls.plain_size)),
+            std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(at(calls.substitute)),
+            std::mem::transmute::<usize, extern "win64" fn(u32, u32, u32) -> u32>(at(calls.blocks)),
+            std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(at(calls.bits)),
+            std::mem::transmute::<usize, extern "win64" fn(*mut u8) -> usize>(at(calls.getter)),
+            std::mem::transmute::<usize, extern "win64" fn(*mut u8, usize)>(at(calls.set_getter)),
+            std::mem::transmute::<usize, extern "win64" fn(usize, u8) -> u64>(at(calls.copy_wanted)),
+            std::mem::transmute::<usize, extern "win64" fn(u64) -> u64>(at(calls.new16)),
+            std::mem::transmute::<usize, extern "win64" fn(*mut u8) -> u32>(at(calls.plain_size)),
         )
     };
     // SAFETY: the item the title passed and its texture, alive for the call,
@@ -670,7 +670,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             // The resource's GPU address (its vtable's +88).
             let resource = texture.add(0x20).cast::<*mut usize>().read_unaligned();
             let vtable = resource.read() as *const usize;
-            let gpu_address: extern "system" fn(*mut usize) -> u64 = std::mem::transmute(vtable.add(11).read());
+            let gpu_address: extern "win64" fn(*mut usize) -> u64 = std::mem::transmute(vtable.add(11).read());
             memory = gpu_address(resource);
         }
         let bytes = u32::from(texture.add(0xC).cast::<u16>().read_unaligned() & 0xFFF)
@@ -766,9 +766,9 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
 /// (`larp_hle::cardzones::title_records`), and a zone on this thread.
-extern "system" fn phase_invoke(phase: usize) -> u64 {
+extern "win64" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
-    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
@@ -821,9 +821,9 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 /// with the title's own wait for all its pipeline jobs, then the layer's
 /// wait for the host pipelines of what it created
 /// (`larp_gpu::pipeline`, `make::wait_until_all_made`).
-extern "system" fn phases_created() -> u64 {
+extern "win64" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
-    let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    let original: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
     result
@@ -853,9 +853,9 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
 /// that simulation's end (`larp_gpu::reflex`).
-extern "system" fn ingame_ticking(state: usize) -> usize {
+extern "win64" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
-    let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -870,9 +870,9 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
 /// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
-extern "system" fn frame_token_posting(token: u64) -> u64 {
+extern "win64" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     original(token)
@@ -945,7 +945,7 @@ thread_local! {
 /// thread's rewrite and read that entry as null for one frame.
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
-    let original: extern "system" fn(u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
@@ -977,11 +977,11 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     result
 }
 
-extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
+extern "win64" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
     global_table_bound::<0>(context, block)
 }
 
-extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
+extern "win64" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
     global_table_bound::<1>(context, block)
 }
 
@@ -1021,18 +1021,18 @@ static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // SAFETY: the function as it was, three integer arguments; it returns
     // nothing, and `rax` is passed back as it comes.
-    let original: extern "system" fn(u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
     let result = original(block, layout, table);
     larp_hle::tablefill::filled(table, layout);
     result
 }
 
-extern "system" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 {
+extern "win64" fn table_filled_gfx(block: u64, layout: u64, table: u64) -> u64 {
     table_filled::<0>(block, layout, table)
 }
 
-extern "system" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
+extern "win64" fn table_filled_compute(block: u64, layout: u64, table: u64) -> u64 {
     table_filled::<1>(block, layout, table)
 }
 
@@ -1130,9 +1130,9 @@ pub(crate) unsafe fn lock_at(lock: *const u8) -> larp_hle::wcheap::Lock {
 /// builds): the function (which ends in `tex_lock`, told above), then a
 /// lock of a watched ring is told to the open-lock diagnostic.
 #[cfg(feature = "diagnostics")]
-extern "system" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
+extern "win64" fn ring_locked(ring: usize, lock: *mut u8) -> u64 {
     // SAFETY: as above, two arguments.
-    let original: extern "system" fn(usize, *mut u8) -> u64 =
+    let original: extern "win64" fn(usize, *mut u8) -> u64 =
         unsafe { std::mem::transmute(RING_LOCK.load(Ordering::Acquire)) };
     let result = original(ring, lock);
     if result & 0xff != 0 {
@@ -1181,9 +1181,9 @@ fn watched_ring_locked(ring: usize, lock: *const u8) {
 /// then the function runs with the lock's mode left for the Unmap it makes
 /// (the texture events take it there: `tex_lock` never passes the mode to
 /// the API), and the mode is taken back after it.
-extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
+extern "win64" fn tex_unlocking(lock: *mut u8) -> u64 {
     // SAFETY: as above, one argument; `rax` is passed back as it comes.
-    let original: extern "system" fn(*mut u8) -> u64 =
+    let original: extern "win64" fn(*mut u8) -> u64 =
         unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
     // SAFETY: the lock the title passed, alive for this call.
     let l = unsafe { lock_at(lock) };
@@ -1200,9 +1200,9 @@ extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
 /// with it (`larp_gpu::pieces`: this is where the title ends a buffer
 /// object's resource, from every class's destructor and for an object it
 /// makes again); then the function runs.
-extern "system" fn buffer_released(buffer: *const u8) -> u64 {
+extern "win64" fn buffer_released(buffer: *const u8) -> u64 {
     // SAFETY: as above, one argument; `rax` passed back.
-    let original: extern "system" fn(*const u8) -> u64 =
+    let original: extern "win64" fn(*const u8) -> u64 =
         unsafe { std::mem::transmute(BUFFER_RELEASE.load(Ordering::Acquire)) };
     // SAFETY: the buffer the title passed, alive for this call.
     let resource = unsafe { resource_at(buffer) };
@@ -1213,9 +1213,9 @@ extern "system" fn buffer_released(buffer: *const u8) -> u64 {
 
 /// In place of `gbuf_ring_fill(ring, flags, factory) -> bool`: the buffers
 /// created while it runs on this thread are ring members.
-extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) -> u64 {
+extern "win64" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) -> u64 {
     // SAFETY: as above, three arguments; `rax` passed back.
-    let original: extern "system" fn(*mut u8, u32, *const u8) -> u64 =
+    let original: extern "win64" fn(*mut u8, u32, *const u8) -> u64 =
         unsafe { std::mem::transmute(RING_FILL.load(Ordering::Acquire)) };
     larp_hle::wcheap::ring_filling(true);
     let result = original(ring, flags, factory);
@@ -1227,9 +1227,9 @@ extern "system" fn ring_filled(ring: *mut u8, flags: u32, factory: *const u8) ->
 /// taken (at most three arguments; the four argument registers are passed
 /// as found): the ring members made while it runs on this thread are the
 /// GPU's.
-extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "win64" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
     // SAFETY: the function as it was; `rax` passed back.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
     larp_hle::wcheap::taken_rings_making(true);
     let result = original(a, b, c, d);
@@ -1241,9 +1241,9 @@ extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u
 /// buffer objects despite their bind (at most three arguments; the four
 /// argument registers are passed as found): the ring members made while it
 /// runs on this thread are in the CPU-written class.
-extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "win64" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u64) -> u64 {
     // SAFETY: the function as it was; `rax` passed back.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(OBJECT_RINGS[N].load(Ordering::Acquire)) };
     larp_hle::wcheap::object_rings_making(true);
     let result = original(a, b, c, d);
@@ -1253,9 +1253,9 @@ extern "system" fn object_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: 
 
 /// In place of `gbuf_release_parts(parts)`: the buffer's memory is told
 /// released, then the function gives it back.
-extern "system" fn buffer_parts_released(parts: *const u8) -> u64 {
+extern "win64" fn buffer_parts_released(parts: *const u8) -> u64 {
     // SAFETY: as above, one argument; `rax` passed back.
-    let original: extern "system" fn(*const u8) -> u64 =
+    let original: extern "win64" fn(*const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_PARTS.load(Ordering::Acquire)) };
     // SAFETY: the parts record the title passed, alive for this call.
     let (memory, cpu_kind) =
@@ -1398,10 +1398,10 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
-extern "system" fn upscaler_mode_picked() -> u32 {
+extern "win64" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
-    let original: extern "system" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
+    let original: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
@@ -1488,11 +1488,11 @@ static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 /// of the upscaler is taken (`larp_gpu::dlss` `resetting`), then the function
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
-extern "system" fn reset_sizes() {
+extern "win64" fn reset_sizes() {
     larp_hle::dlss::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
-    let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
+    let original: extern "win64" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
     original()
 }
 
@@ -1505,8 +1505,8 @@ extern "system" fn reset_sizes() {
 /// The render size on the path DLSS or FSR answers is the part of the output size
 /// the settings ask for, on the title's grid (`larp_gpu::dlss`
 /// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
-extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
-    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+extern "win64" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    type Original = extern "win64" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
@@ -1589,10 +1589,10 @@ static BVH_FREE: AtomicUsize = AtomicUsize::new(0);
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a host buffer's card address
 /// (`larp_gpu::bvh::structure_block`), or what the function as it was makes, a block of the
 /// write-combined heap.
-extern "system" fn bvh_alloc(size: u64) -> u64 {
+extern "win64" fn bvh_alloc(size: u64) -> u64 {
     larp_hle::bvh::structure_block(size, |size| {
         // SAFETY: the function as it was, which takes the size and returns the address.
-        let original: extern "system" fn(u64) -> u64 =
+        let original: extern "win64" fn(u64) -> u64 =
             unsafe { std::mem::transmute(BVH_ALLOC.load(Ordering::Acquire)) };
         original(size)
     })
@@ -1603,12 +1603,12 @@ extern "system" fn bvh_alloc(size: u64) -> u64 {
 /// unless it was a buffer of the layer's. The function returns nothing (it ends in jumps to
 /// the two frees, or returns what a test left in `rax`; the callers read in the database call
 /// it for nothing back), so 0 stands for it when it does not run.
-extern "system" fn bvh_freed(memory: u64) -> u64 {
+extern "win64" fn bvh_freed(memory: u64) -> u64 {
     if !larp_hle::bvh::structure_freed(memory) {
         return 0;
     }
     // SAFETY: the function as it was, which takes the address; its `rax` is passed back.
-    let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(BVH_FREE.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(BVH_FREE.load(Ordering::Acquire)) };
     original(memory)
 }
 
@@ -1667,7 +1667,7 @@ static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
 /// `desc_view_free_slot` and `gbuf_release_parts` return nothing, and
 /// `desc_view_free_slot_nocheck` leaves `rax` as it came when the view has
 /// no slot.
-extern "system" fn view_pool_freed(slot: u64) -> u64 {
+extern "win64" fn view_pool_freed(slot: u64) -> u64 {
     larp_hle::view_slot_freeing(slot);
     larp_hle::slotfree::defer(slot);
     larp_hle::view_slot_freed(slot);
@@ -1710,7 +1710,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
-extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
+extern "win64" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
     let x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
@@ -1756,12 +1756,12 @@ static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 /// layer's settings go into the block (`larp_hle::settings`), then the
 /// function applies it. Every reader of the settings reads them from the
 /// block this makes current.
-extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+extern "win64" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
     // SAFETY: the title's settings block, 0x6F8 bytes, which it is about to
     // read whole on this thread.
     unsafe { larp_hle::settings::applying(settings as *mut u8) };
     // SAFETY: the function as it was, with its own arguments.
-    let original: extern "system" fn(usize, usize, u32) -> u64 =
+    let original: extern "win64" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
     original(manager, settings, flag)
 }
@@ -1770,11 +1770,11 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
 /// build: counted (`larp_hle::settings`). The function takes its one
 /// argument in rcx and returns in al.
 #[cfg(feature = "diagnostics")]
-extern "system" fn settings_updated(manager: usize) -> u64 {
+extern "win64" fn settings_updated(manager: usize) -> u64 {
     // SAFETY: the title's settings manager.
     unsafe { larp_hle::settings::updating(manager) };
     // SAFETY: the function as it was, with its argument.
-    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
     original(manager)
 }
 
@@ -1783,12 +1783,12 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 /// effect in this run goes to the manager's set first
 /// (`larp_hle::settings::asking`), then the condition answers with what
 /// the set left pending. One argument in rcx; `al` returned.
-extern "system" fn settings_asked(manager: usize) -> u64 {
+extern "win64" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { larp_hle::settings::asking(manager) };
     // SAFETY: the function as it was, with its argument.
-    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
 }
 
@@ -1798,9 +1798,9 @@ static RAIN_PREPARE: AtomicUsize = AtomicUsize::new(0);
 /// In place of `pass_rain_collision_render_prepare_q(phase)`: the function
 /// copies the phase's view for its depth draws, then the layer copies the
 /// height range that goes with that view (`larp_hle::rainrange`).
-extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
+extern "win64" fn rain_collision_prepared(phase: usize) -> u64 {
     // SAFETY: the function as it was, with its own argument.
-    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { std::mem::transmute(RAIN_PREPARE.load(Ordering::Acquire)) };
     let result = original(phase);
     // SAFETY: the rain collision phase object, whose prepare this is.
     unsafe { larp_hle::rainrange::prepared(phase) };
@@ -1809,7 +1809,7 @@ extern "system" fn rain_collision_prepared(phase: usize) -> u64 {
 
 /// In place of `pass_rain_collision_phase_get()` at the height map build's
 /// two calls: the load after each reads the copy's top or bottom.
-extern "system" fn rain_height_range_read() -> usize {
+extern "win64" fn rain_height_range_read() -> usize {
     larp_hle::rainrange::read()
 }
 
@@ -1930,10 +1930,10 @@ unsafe fn mip_original<F: Copy>(i: usize) -> F {
 /// four register arguments, nothing read above its return address; `rax`
 /// (0 added, 1 the job's pages, 2 its ring) passed back.
 #[cfg(feature = "diagnostics")]
-extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
+extern "win64" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64) -> u64 {
     use larp_hle::texevents::mips;
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(0) };
     let queued = mips::queued(texinfo as usize);
     let outcome = original(job, texinfo, target, prio);
     mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
@@ -1944,9 +1944,9 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
 /// force)`: the fifth argument is on the stack and is passed on there;
 /// the result is al.
 #[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+extern "win64" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
+    let original: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
     let result = original(class, slot, job, target, force);
     larp_hle::texevents::mips::eligible(
         class as u32,
@@ -1961,9 +1961,9 @@ extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, fo
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
 #[cfg(feature = "diagnostics")]
-extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) -> u64 {
+extern "win64" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(2) };
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { mip_original(2) };
     let read = || {
         if saved == 0 {
             return 0;
@@ -1980,9 +1980,9 @@ extern "system" fn mip_lower_caps(saved: u64, shortfall: u64, lo: u64, hi: u64) 
 /// In place of `tex_stream_records_expire_q(map)`: the thread marked while
 /// it runs.
 #[cfg(feature = "diagnostics")]
-extern "system" fn mip_expire(map: u64) -> u64 {
+extern "win64" fn mip_expire(map: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(3) };
+    let original: extern "win64" fn(u64) -> u64 = unsafe { mip_original(3) };
     larp_hle::texevents::mips::expiring(true);
     let result = original(map);
     larp_hle::texevents::mips::expiring(false);
@@ -1992,9 +1992,9 @@ extern "system" fn mip_expire(map: u64) -> u64 {
 /// In place of `tex_stream_handle_release(&handle)`: a live handle counted
 /// before the call (which clears it).
 #[cfg(feature = "diagnostics")]
-extern "system" fn mip_release(handle: u64) -> u64 {
+extern "win64" fn mip_release(handle: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64) -> u64 = unsafe { mip_original(4) };
+    let original: extern "win64" fn(u64) -> u64 = unsafe { mip_original(4) };
     // SAFETY: the title's handle dword, alive through its own call.
     if handle != 0 && unsafe { (handle as *const u32).read_unaligned() } & 0x1FFF_FFFF != 0 {
         larp_hle::texevents::mips::released();
@@ -2005,9 +2005,9 @@ extern "system" fn mip_release(handle: u64) -> u64 {
 /// In place of `tex_stream_record_init_q`: seven arguments, the last three
 /// on the stack (the sixth a float, passed on by its bits).
 #[cfg(feature = "diagnostics")]
-extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
+extern "win64" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(5) };
+    let original: extern "win64" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(5) };
     larp_hle::texevents::mips::record_made();
     original(a, b, c, d, e, f, g)
 }
@@ -2015,9 +2015,9 @@ extern "system" fn mip_record_init(a: u64, b: u64, c: u64, d: u64, e: u64, f: u6
 /// In place of `tex_stream_owner_set_band(owner, band)`: the owner's band
 /// (+13 bits 4-6) read before the call.
 #[cfg(feature = "diagnostics")]
-extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
+extern "win64" fn mip_set_band(owner: u64, band: u64) -> u64 {
     // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64) -> u64 = unsafe { mip_original(6) };
+    let original: extern "win64" fn(u64, u64) -> u64 = unsafe { mip_original(6) };
     // SAFETY: the title's owner, alive through its own call.
     let old = if owner != 0 { (unsafe { (owner as *const u8).add(13).read() } >> 4) & 7 } else { 4 };
     larp_hle::texevents::mips::band_set(old, band as u8);
@@ -2080,10 +2080,10 @@ static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// or why it did nothing. Wrapped: one argument in rcx, nothing read above
 /// its return address; the other argument registers are passed on as they
 /// come and `rax` is passed back.
-extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+extern "win64" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
     use larp_hle::texevents::VideoSkip;
     // SAFETY: the function as it was.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+    let original: extern "win64" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
     let result = original(player, b, c, d);
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
@@ -2198,9 +2198,9 @@ fn title_str(at: usize) -> String {
 /// route set, the result and the speech sound and owner it made, which the
 /// prepare lines name.
 #[cfg(feature = "diagnostics")]
-extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
+extern "win64" fn speech_line_play(line: usize, params: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
     // SAFETY: the title's line and its sound parameters, which the function reads.
     let ((context, other, kind), route, player) = unsafe {
         let desc = ((line + 48) as *const usize).read();
@@ -2254,18 +2254,18 @@ fn speech_prepared(which: &'static str, owner: usize, slot: usize, result: u32) 
 }
 
 #[cfg(feature = "diagnostics")]
-extern "system" fn speech_prepare_sound(owner: usize, slot: usize, a3: usize) -> u64 {
+extern "win64" fn speech_prepare_sound(owner: usize, slot: usize, a3: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_SOUND.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_SOUND.load(Ordering::Acquire)) };
     let result = original(owner, slot, a3);
     speech_prepared("prepare", owner, slot, result as u32);
     result
 }
 
 #[cfg(feature = "diagnostics")]
-extern "system" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize) -> u64 {
+extern "win64" fn speech_prepare_with_dsp(owner: usize, slot: usize, a3: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_WITH_DSP.load(Ordering::Acquire)) };
+    let original: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(PREPARE_WITH_DSP.load(Ordering::Acquire)) };
     let result = original(owner, slot, a3);
     speech_prepared("prepare with DSP presets", owner, slot, result as u32);
     result

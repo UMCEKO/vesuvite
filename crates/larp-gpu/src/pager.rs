@@ -265,7 +265,7 @@ impl Locked {
     fn take() -> Locked {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
-        let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
+        let lock: extern "win64" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
         lock(t.lock);
         Locked(t)
     }
@@ -274,7 +274,7 @@ impl Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         // SAFETY: as above.
-        let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
+        let unlock: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
     }
 }
@@ -511,14 +511,19 @@ impl State {
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
     fn commit(&self, page: u32, pages: u32) -> bool {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
-        // SAFETY: inside the arena's reservation, which is ours.
-        let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+        #[cfg(windows)]
+        let ok = {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+            // SAFETY: inside the arena's reservation, which is ours.
+            !unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+        };
+        #[cfg(target_os = "linux")]
+        let ok = unsafe { crate::os::commit(at as *mut std::ffi::c_void, len) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if done.is_null() {
+        if !ok {
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
@@ -537,13 +542,16 @@ impl State {
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
     fn decommit(&self, page: u32, pages: u32) {
-        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
-        // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
-        let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
+        #[cfg(windows)]
+        let done = {
+            use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+            (unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) }) != 0
+        };
+        #[cfg(target_os = "linux")]
+        let done = unsafe { crate::os::decommit(at as *mut std::ffi::c_void, len) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
             tracing::error!(

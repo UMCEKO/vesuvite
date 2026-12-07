@@ -47,15 +47,21 @@
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
+#[cfg(windows)]
 use windows::core::Interface;
 
+#[cfg(windows)]
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+#[cfg(windows)]
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -72,20 +78,19 @@ pub fn strength() -> f32 {
     f32::from_bits(ASKED.load(Relaxed))
 }
 
+#[cfg(windows)]
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
+#[cfg(windows)]
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 
-/// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
-/// 32 by 32 pixels to a group of 128 threads.
+#[cfg(windows)]
 const BLOCK: u32 = 32;
+#[cfg(windows)]
 const THREADS: u32 = 128;
 
-/// Views in our heap, used as a ring: a pass writes two (our texture's
-/// shader view, the output's unordered access view), which last until its
-/// list has run.
+#[cfg(windows)]
 const VIEWS: u32 = 64;
 
-/// The first subresource, as a barrier's range.
 const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
@@ -182,8 +187,7 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
     }
 }
 
-/// The shader's source: NIS's options ahead of its main file, its header
-/// in the place the main file includes it.
+#[cfg(windows)]
 fn source(hdr: bool) -> String {
     let options = format!(
         "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
@@ -194,9 +198,7 @@ fn source(hdr: bool) -> String {
     options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
-/// What the pass records with: the heap of its views, the root signature,
-/// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
-/// if it could not be), and our texture.
+#[cfg(windows)]
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -208,17 +210,21 @@ struct Pass {
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
+#[cfg(windows)]
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
-// SAFETY: as above.
+#[cfg(windows)]
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Sync for Pass {}
 
+#[cfg(windows)]
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
 
+#[cfg(windows)]
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -379,6 +385,7 @@ impl Pass {
 
 /// Whether shaders on the host can sample `format` and store to it through
 /// a typed unordered access view.
+#[cfg(windows)]
 fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     // SAFETY: a plain query into a struct of its size.
@@ -396,6 +403,7 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
+#[cfg(windows)]
 pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
@@ -461,6 +469,113 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     }
     list.keep(&copy);
     state.after_foreign(list);
+    PASSES.fetch_add(1, Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record(cmd: larp_gpu_abi::CmdListHandle, output: larp_gpu_abi::ImageId, hdr: bool) {
+    use larp_gpu_abi::{
+        BarrierAccess, BarrierLayout, BarrierSync, DxgiFormat, ImageId, MemoryPool, ResourceDesc, SampleDesc,
+        TextureBarrier, TextureCopyLocation,
+    };
+    static COPY: Mutex<Option<(ImageId, u32, u32, DxgiFormat)>> = Mutex::new(None);
+    LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+    HDR.store(hdr, Relaxed);
+    let strength = strength();
+    if strength <= 0.0 || GIVEN_UP.get().is_some() {
+        return;
+    }
+    let Some(backend) = crate::backend::backend() else { return };
+    let desc = backend.image_desc(output);
+    if desc.dimension != 3 || desc.depth_or_array_size != 1 || desc.sample_desc.count != 1 {
+        give_up(format!("the output is no plain 2D texture ({desc:?})"));
+        return;
+    }
+    let (width, height) = (desc.width as u32, desc.height);
+    let copy = {
+        let mut guard = COPY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((img, w, h, fmt)) = *guard
+            && (w, h, fmt) == (width, height, desc.format)
+        {
+            img
+        } else {
+            let copy_desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: desc.width,
+                height: desc.height,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: desc.format,
+                sample_desc: SampleDesc { count: 1, quality: 0 },
+                layout: 0,
+                flags: 0,
+            };
+            let made = match backend.create_image(MemoryPool::Sharpen, &copy_desc, BarrierLayout::COMMON.0, &[], None) {
+                Ok(img) => img,
+                Err(e) => {
+                    give_up(format!("a copy of the output ({width}x{height}, format {}: {e})", desc.format.0));
+                    return;
+                }
+            };
+            MADE.fetch_add(1, Relaxed);
+            *guard = Some((made, width, height, desc.format));
+            made
+        }
+    };
+    let constants = config(strength, width, height, hdr);
+    const _: () = assert!(size_of::<Config>() == size_of::<[u32; 28]>());
+    // SAFETY: Config is #[repr(C)] with 28 32-bit fields.
+    let words: [u32; 28] = unsafe { std::mem::transmute(constants) };
+    let pre = [
+        TextureBarrier {
+            sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+            access: [BarrierAccess::UNORDERED_ACCESS.0, BarrierAccess::COPY_SOURCE.0],
+            layout: [BarrierLayout::UNORDERED_ACCESS.0, BarrierLayout::COPY_SOURCE.0],
+            image: output,
+            sub: FIRST,
+            discard: false,
+        },
+        TextureBarrier {
+            sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+            access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+            layout: [BarrierLayout::COMMON.0, BarrierLayout::COPY_DEST.0],
+            image: copy,
+            sub: FIRST,
+            discard: false,
+        },
+    ];
+    let post = [
+        TextureBarrier {
+            sync: [BarrierSync::COPY.0, BarrierSync::COMPUTE_SHADING.0],
+            access: [BarrierAccess::COPY_SOURCE.0, BarrierAccess::UNORDERED_ACCESS.0],
+            layout: [BarrierLayout::COPY_SOURCE.0, BarrierLayout::UNORDERED_ACCESS.0],
+            image: output,
+            sub: FIRST,
+            discard: false,
+        },
+        TextureBarrier {
+            sync: [BarrierSync::COPY.0, BarrierSync::COMPUTE_SHADING.0],
+            access: [BarrierAccess::COPY_DEST.0, BarrierAccess::SHADER_RESOURCE.0],
+            layout: [BarrierLayout::COPY_DEST.0, BarrierLayout::COMMON.0],
+            image: copy,
+            sub: FIRST,
+            discard: false,
+        },
+    ];
+    backend.cmd_barrier(cmd, &[], &pre, &[]);
+    backend.cmd_copy_texture_region(
+        cmd,
+        &TextureCopyLocation::SubresourceIndex { image: copy, subresource: 0 },
+        [0, 0, 0],
+        &TextureCopyLocation::SubresourceIndex { image: output, subresource: 0 },
+        None,
+    );
+    backend.cmd_barrier(cmd, &[], &post, &[]);
+    if let Err(e) = backend.cmd_nis_sharpen(cmd, copy, output, desc.format, &words, width, height, hdr) {
+        give_up(format!("NIS sharpen failed ({e})"));
+        return;
+    }
     PASSES.fetch_add(1, Relaxed);
 }
 

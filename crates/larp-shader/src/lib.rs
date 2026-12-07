@@ -10,6 +10,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod emit_spirv;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -72,6 +73,18 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("emit_spirv/builder.rs"),
+        include_str!("emit_spirv/lower_alu.rs"),
+        include_str!("emit_spirv/lower_cfg.rs"),
+        include_str!("emit_spirv/lower_io.rs"),
+        include_str!("emit_spirv/lower_mem.rs"),
+        include_str!("emit_spirv/lower_mesh.rs"),
+        include_str!("emit_spirv/lower_rt.rs"),
+        include_str!("emit_spirv/lower_wave.rs"),
+        include_str!("emit_spirv/mod.rs"),
+        include_str!("emit_spirv/opt.rs"),
+        include_str!("emit_spirv/types.rs"),
+        include_str!("emit_spirv/validate.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),

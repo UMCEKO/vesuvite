@@ -23,16 +23,23 @@
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
 
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+#[cfg(windows)]
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(windows)]
 use windows::core::Interface;
 
-use crate::ffx::{self, Header};
+#[cfg(windows)]
+use crate::ffx::Header;
+use crate::ffx;
 use crate::object::This;
 
 /// `ffxCreateContextDescUpscale`.
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct CreateUpscale {
@@ -45,6 +52,7 @@ struct CreateUpscale {
 
 /// `ffxCreateContextDescUpscaleVersion`: the version of the headers the
 /// descriptions' layout is from.
+#[cfg(windows)]
 #[repr(C)]
 struct UpscaleVersion {
     header: Header,
@@ -52,10 +60,12 @@ struct UpscaleVersion {
 }
 
 /// `ffxApiMessage`.
+#[cfg(windows)]
 type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 
 /// `ffxDispatchDescUpscale` (its booleans as bytes, as the title writes
 /// them).
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DispatchUpscale {
@@ -79,6 +89,7 @@ struct DispatchUpscale {
     flags: u32,
 }
 
+#[cfg(windows)]
 const _: () = {
     assert!(std::mem::size_of::<ffx::Resource>() == 0x30);
     assert!(std::mem::size_of::<CreateUpscale>() == 0x30);
@@ -88,22 +99,29 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
+#[cfg(windows)]
 const OUTPUT: usize = 6;
 /// The inputs the dispatch cannot do without: colour, depth, motion
 /// vectors.
+#[cfg(windows)]
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+#[cfg(windows)]
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+#[cfg(windows)]
 const MV_JITTERED: u32 = 1 << 2;
+#[cfg(windows)]
 const DEPTH_INVERTED: u32 = 1 << 3;
 
 /// The runtime's answer, at the first ask.
+#[cfg(windows)]
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
 
 /// Makes the runtime ready ([`crate::ffx::prepare`]) and checks that it
 /// offers an upscaler on the host device. Ok: the line to print; Err: why
 /// FSR is not used.
+#[cfg(windows)]
 pub fn prepare() -> Result<String, String> {
     PREPARED
         .get_or_init(|| {
@@ -116,35 +134,60 @@ pub fn prepare() -> Result<String, String> {
         .clone()
 }
 
+/// AMD FSR DX12 upscaler is unavailable on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn prepare() -> Result<String, String> {
+    Err("AMD FSR DX12 upscaler is not available on this platform".to_owned())
+}
+
 /// FSR can answer: [`prepare`] found the runtime and an upscaler.
+#[cfg(windows)]
 pub fn ready() -> bool {
     PREPARED.get().is_some_and(Result::is_ok)
 }
 
+/// AMD FSR DX12 upscaler is unavailable on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn ready() -> bool {
+    false
+}
+
 /// The version the last context made runs, as the runtime names it.
+#[cfg(windows)]
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
 /// The FSR version that answers: the one the last context made runs, else
 /// the newest the runtime offers (the one it picks).
+#[cfg(windows)]
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
     running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+}
+
+/// No FSR version on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn version() -> Option<String> {
+    None
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
 /// context's, and each host list's that recorded a dispatch of it
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
 /// releases its resources at once.
+#[cfg(windows)]
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
+#[cfg(windows)]
 unsafe impl Send for Runtime {}
 // SAFETY: as above.
+#[cfg(windows)]
 unsafe impl Sync for Runtime {}
 
+#[cfg(windows)]
 impl Drop for Runtime {
     fn drop(&mut self) {
         let Some(api) = ffx::api() else { return };
@@ -159,21 +202,33 @@ impl Drop for Runtime {
 }
 
 /// The FSR side of a context the title made: the runtime's, if it made one.
+#[cfg(windows)]
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
 }
 
+/// Stub FSR context on non-Windows hosts.
+#[cfg(not(windows))]
+pub(crate) struct Context;
+
 /// Since the start: contexts made and destroyed, and refused.
+#[cfg(windows)]
 static CREATED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static DESTROYED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: dispatches recorded, failed, and with nothing
 /// recorded (no host list, resource or context).
+#[cfg(windows)]
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static FAILED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// The runtime's messages, the first 50.
+#[cfg(windows)]
 unsafe extern "C" fn message(kind: u32, text: *const u16) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     if text.is_null() || SAID.fetch_add(1, Relaxed) >= 50 {
@@ -192,6 +247,7 @@ unsafe extern "C" fn message(kind: u32, text: *const u16) {
 
 /// The version description in the chain of the title's creation, if it has
 /// one.
+#[cfg(windows)]
 fn title_version(desc: *const u8) -> Option<u32> {
     // SAFETY: the title's description, its header first.
     let mut next = unsafe { desc.cast::<Header>().read_unaligned() }.next;
@@ -216,6 +272,7 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// place of its console's, and a message callback of ours (the title gives
 /// none). Returns the context and the runtime's result; a refused context
 /// has no runtime, and its dispatches record nothing.
+#[cfg(windows)]
 pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FSR context");
     // SAFETY: the title's description of this type.
@@ -273,11 +330,18 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
 }
 
+/// Refuses FSR context creation on non-Windows hosts.
+#[cfg(not(windows))]
+pub(crate) fn create(_desc: *const u8) -> (Context, u32) {
+    (Context, ffx::ERROR)
+}
+
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
 /// memory queries passed to the runtime on its context, with no chain (each
 /// is a header, plain values and out pointers into the title's memory).
 /// None: not passed (no runtime context, or another query), for
 /// [`crate::dlss::query`] to answer.
+#[cfg(windows)]
 pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     let runtime = ctx.runtime.as_ref()?;
     let api = ffx::api()?;
@@ -298,8 +362,15 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
 }
 
+/// Passes FSR queries back to the caller on non-Windows hosts.
+#[cfg(not(windows))]
+pub(crate) fn query(_ctx: &Context, _desc: *mut u8) -> Option<u32> {
+    None
+}
+
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
+#[cfg(windows)]
 fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
@@ -315,6 +386,7 @@ fn legacy_state(state: u32) -> u32 {
     MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
+#[cfg(windows)]
 fn once_failed(what: &str, result: u32) {
     FAILED.fetch_add(1, Relaxed);
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -332,6 +404,7 @@ fn once_failed(what: &str, result: u32) {
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
 /// layer's sharpening ([`crate::sharpen`]; the title asks none).
+#[cfg(windows)]
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
@@ -435,8 +508,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     code
 }
 
+/// No-op FSR dispatch on non-Windows hosts.
+#[cfg(not(windows))]
+pub(crate) fn dispatch(
+    _ctx: &Context,
+    _ctx_flags: u32,
+    _desc: *const u8,
+    _title_list: This,
+) -> u32 {
+    ffx::ERROR
+}
+
 /// The FSR part of the upscaler's report line (diagnostics builds).
-#[cfg(feature = "diagnostics")]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn report(frames: f64) -> String {
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
     format!(
@@ -449,4 +533,10 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+/// The FSR part of the upscaler's report line on non-Windows hosts.
+#[cfg(all(not(windows), feature = "diagnostics"))]
+pub(crate) fn report(_frames: f64) -> String {
+    String::from("FSR unavailable on this platform")
 }

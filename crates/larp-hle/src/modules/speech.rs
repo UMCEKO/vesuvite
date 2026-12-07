@@ -45,26 +45,26 @@ static STREAM: u8 = 0;
 type This = *const Object;
 
 /// No voice is installed, so the callback never runs.
-extern "system" fn enumerate_voices(
+extern "win64" fn enumerate_voices(
     _: This,
     _context: *mut c_void,
     _callback: *const c_void,
 ) -> HRESULT {
     S_OK
 }
-extern "system" fn create(_: This, out: *mut *const u8) -> HRESULT {
+extern "win64" fn create(_: This, out: *mut *const u8) -> HRESULT {
     put(out, &raw const SYNTHESIZER)
 }
-extern "system" fn close(_: This, _: *const u8) -> HRESULT {
+extern "win64" fn close(_: This, _: *const u8) -> HRESULT {
     S_OK
 }
-extern "system" fn set_default_voice(_: This, _: *const u8) -> HRESULT {
+extern "win64" fn set_default_voice(_: This, _: *const u8) -> HRESULT {
     S_OK
 }
-extern "system" fn set_custom_voice(_: This, _: *const u8, _voice: *const c_char) -> HRESULT {
+extern "win64" fn set_custom_voice(_: This, _: *const u8, _voice: *const c_char) -> HRESULT {
     S_OK
 }
-extern "system" fn create_stream(
+extern "win64" fn create_stream(
     _: This,
     _: *const u8,
     words: *const c_char,
@@ -73,10 +73,10 @@ extern "system" fn create_stream(
     tracing::debug!(text = text(words).unwrap_or_default(), "speech: silent");
     put(out, &raw const STREAM)
 }
-extern "system" fn stream_size(_: This, _: *const u8, out: *mut usize) -> HRESULT {
+extern "win64" fn stream_size(_: This, _: *const u8, out: *mut usize) -> HRESULT {
     put(out, SILENCE.len())
 }
-extern "system" fn stream_data(
+extern "win64" fn stream_data(
     _: This,
     _: *const u8,
     size: usize,

@@ -57,7 +57,7 @@
 // The interface is the translation's: user data b0 space0, 8 dwords (4: table 0, root parameter 0; 5: table
 // 1, root parameter 1; 6: the first group, Other(260)); t252, t253 space1; views from the heap at the slots
 // the lists give, typed as the translation's handles (table 1 +0x0 a raw UAV, +0x20 and +0x40
-// RWBuffer<float4>, table 0 +0xca0 a constant view read as raw bytes, README "Descriptors"). Written by
+// RWBuffer<uint4>, table 0 +0xca0 a constant view read as raw bytes, README "Descriptors"). Written by
 // hand from the console code (its disassembly; offsets are the console
 // program's), with the translation the cross-check.
 //
@@ -72,10 +72,6 @@
 //   the console those groups would read LDS no thread wrote;
 // - that the console's waves are the group's threads in runs of 64 by index (the hardware's), which the
 //   program's slot t >> 6 rests on;
-// - A and B are read and written as the translation types them, RWBuffer<float4>, the word as the bits of
-//   x: the y, z and w a scatter keeps are what the host's view gives, and a word's bits pass a float
-//   format unchanged only if the view's format keeps them; the console's buffer_*_format use the
-//   descriptor's format, which the listing does not show.
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
 
@@ -92,8 +88,8 @@ static const uint MAX_ELEMENT = 134217727u;
 uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
 
 // Table 1 +0x20 (A) and +0x40 (B): element i of the typed view at a slot.
-float4 list_load(uint slot, uint i) { RWBuffer<float4> v = ResourceDescriptorHeap[slot]; return v[min(i, MAX_ELEMENT)]; }
-void list_store(uint slot, uint i, float4 x) { RWBuffer<float4> v = ResourceDescriptorHeap[slot]; v[min(i, MAX_ELEMENT)] = x; }
+uint4 list_load(uint slot, uint i) { RWBuffer<uint4> v = ResourceDescriptorHeap[slot]; return v[min(i, MAX_ELEMENT)]; }
+void list_store(uint slot, uint i, uint4 x) { RWBuffer<uint4> v = ResourceDescriptorHeap[slot]; v[min(i, MAX_ELEMENT)] = x; }
 
 // The console's LDS, 640 dwords, by byte address: past them a read gives 0 and a write or an add is dropped.
 groupshared uint lds[640];
@@ -138,7 +134,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_b, base + i).x);              // 0xf0
+            uint x = list_load(list_b, base + i).x;                      // 0xf0
             InterlockedAdd(lds[(~(x >> 16u)) & 0xFFu], 1u);              // 0xfc-0x10c
             if (++i == end) break;                                        // 0x114
         }
@@ -172,12 +168,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_b, base + i).x);              // 0x2b0
+            uint x = list_load(list_b, base + i).x;                      // 0x2b0
             uint o;
             InterlockedAdd(lds[320u + ((~(x >> 16u)) & 0xFFu)], 1u, o);  // 0x2bc-0x2cc
             uint p = base + o;                                            // 0x2d8
-            float4 e = list_load(list_a, p);                             // 0x2dc
-            list_store(list_a, p, float4(asfloat(x), e.y, e.z, e.w));   // 0x2f4
+            uint4 e = list_load(list_a, p);                              // 0x2dc
+            list_store(list_a, p, uint4(x, e.y, e.z, e.w));               // 0x2f4
             if (++i == end) break;                                        // 0x2fc
         }
     }
@@ -189,7 +185,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_a, base + i).x);              // 0x360
+            uint x = list_load(list_a, base + i).x;                      // 0x360
             InterlockedAdd(lds[((~(x >> 22u)) & 0x3FCu) >> 2u], 1u);     // 0x36c-0x37c
             if (++i == end) break;                                        // 0x384
         }
@@ -223,12 +219,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     {
         for (uint i = first;;)
         {
-            uint x = asuint(list_load(list_a, base + i).x);              // 0x4e0
+            uint x = list_load(list_a, base + i).x;                      // 0x4e0
             uint o;
             InterlockedAdd(lds[320u + (((~(x >> 22u)) & 0x3FCu) >> 2u)], 1u, o);   // 0x4ec-0x4fc
             uint p = base + o;                                            // 0x508
-            float4 e = list_load(list_b, p);                             // 0x50c
-            list_store(list_b, p, float4(asfloat(x), e.y, e.z, e.w));   // 0x524
+            uint4 e = list_load(list_b, p);                              // 0x50c
+            list_store(list_b, p, uint4(x, e.y, e.z, e.w));               // 0x524
             if (++i == end) break;                                        // 0x52c
         }
     }

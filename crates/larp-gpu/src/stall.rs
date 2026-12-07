@@ -128,9 +128,15 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+#[cfg(windows)]
 fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(target_os = "linux")]
+fn thread_id() -> u32 {
+    crate::os::current_tid()
 }
 
 fn slot() -> Option<&'static Slot> {
@@ -271,6 +277,7 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
+                    tracing::warn!("  stall: {}", crate::pipeline::removal_note());
                     if said == 2 {
                         stacks("still no frame");
                     }
@@ -306,6 +313,7 @@ fn stacks(why: &str) {
 }
 
 /// The name a thread was given (`SetThreadDescription`), if any.
+#[cfg(windows)]
 fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
@@ -330,6 +338,11 @@ fn name_of(thread: u32) -> String {
         CloseHandle(handle);
         name
     }
+}
+
+#[cfg(target_os = "linux")]
+fn name_of(thread: u32) -> String {
+    crate::os::thread_name(thread).unwrap_or_default()
 }
 
 /// Says what every thread with a slot is waiting for, and the locks'

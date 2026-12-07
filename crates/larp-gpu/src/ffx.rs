@@ -13,8 +13,10 @@
 //! have it, else FSR 3.1); [`prepare`] says which versions it offers.
 
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 use windows::core::Interface;
 
 /// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
@@ -83,6 +85,7 @@ impl Resource {
 
 /// `ffxApiGetSurfaceFormatDX12`: a DXGI format as the runtime names it
 /// (0, unknown, for the ones it has none for).
+#[cfg(windows)]
 pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> u32 {
     use windows::Win32::Graphics::Dxgi::Common::*;
     match format {
@@ -132,6 +135,7 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
 
 /// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
 /// description names it.
+#[cfg(windows)]
 pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
@@ -201,6 +205,7 @@ pub struct BackendDx12 {
 }
 
 /// `ffxQueryDescGetVersions`.
+#[cfg(windows)]
 #[repr(C)]
 struct GetVersions {
     header: Header,
@@ -237,23 +242,40 @@ pub struct Api {
     pub dispatch: Dispatch,
 }
 
+#[cfg(windows)]
 static API: OnceLock<Api> = OnceLock::new();
 
 /// The runtime, once [`prepare`] loaded it.
+#[cfg(windows)]
 pub fn api() -> Option<&'static Api> {
     API.get()
 }
 
+/// The runtime, unavailable on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn api() -> Option<&'static Api> {
+    None
+}
+
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
+#[cfg(windows)]
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;
     Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
 }
 
+/// No DX12 backend on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn backend() -> Option<BackendDx12> {
+    None
+}
+
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(windows)]
 fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a terminated name.
@@ -265,6 +287,7 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
+#[cfg(windows)]
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
     let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
     let mut count = 0u64;
@@ -303,7 +326,14 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// No FidelityFX DX12 versions on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn versions(_create_desc_type: u64) -> Vec<(u64, String)> {
+    Vec::new()
+}
+
 /// The version a made context runs, as the runtime names it.
+#[cfg(windows)]
 pub fn provider(context: &mut Context) -> Option<String> {
     let api = api()?;
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
@@ -315,14 +345,28 @@ pub fn provider(context: &mut Context) -> Option<String> {
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
 }
 
+/// No FidelityFX DX12 provider on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn provider(_context: &mut Context) -> Option<String> {
+    None
+}
+
 /// Loads the runtime from `LARP_FSR_PATH` once the host device is made.
 /// Ok: the line to print, with the versions offered on this device; Err:
 /// why FSR is not there. Calling again returns the first answer.
+#[cfg(windows)]
 pub fn prepare() -> Result<String, String> {
     static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
     ANSWER.get_or_init(load).clone()
 }
 
+/// FidelityFX DX12 runtime is unavailable on non-Windows hosts.
+#[cfg(not(windows))]
+pub fn prepare() -> Result<String, String> {
+    Err("FidelityFX DX12 runtime is not available on this platform".to_owned())
+}
+
+#[cfg(windows)]
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;

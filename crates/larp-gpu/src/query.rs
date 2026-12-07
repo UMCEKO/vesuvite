@@ -97,7 +97,7 @@ fn occlusion<'a>(this: This, index: u32) -> Option<&'a Heap> {
 }
 
 /// Device method.
-pub(crate) extern "system" fn create(
+pub(crate) extern "win64" fn create(
     _: This,
     desc: *const Desc,
     iid: *const Iid,
@@ -117,7 +117,7 @@ pub(crate) extern "system" fn create(
     object::hand_out(QUERY_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         QUERY_HEAP,
         iid,
@@ -125,7 +125,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
         out,
     )
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
 
@@ -224,10 +224,28 @@ struct Queries {
     held: Vec<Arc<Answers>>,
 }
 
+#[cfg(windows)]
 struct Chunk {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap,
     back: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     data: *const u64,
+}
+
+#[cfg(target_os = "linux")]
+struct Chunk {
+    pool: larp_gpu_abi::QueryPoolHandle,
+    back: larp_gpu_abi::BufferId,
+    data: *const u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if let Some(backend) = crate::backend::backend() {
+            backend.destroy_buffer(self.back);
+            backend.destroy_query_pool(self.pool);
+        }
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping
@@ -284,11 +302,15 @@ impl Queries {
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
-        // SAFETY: an open list; our heap, the slot begun on it.
+        #[cfg(windows)]
         unsafe {
             list.list
                 .EndQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(backend) = crate::backend::backend() {
+            backend.cmd_end_query(list.list, chunk.pool, larp_gpu_abi::QueryKind::Occlusion, slot % CHUNK);
+        }
         for q in &mut self.open {
             q.segments += 1;
             q.slots.push(slot);
@@ -319,12 +341,15 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
-        // SAFETY: an open list and our heap; no other host occlusion query
-        // is active on it.
+        #[cfg(windows)]
         unsafe {
             list.list
                 .BeginQuery(&chunk.heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
         };
+        #[cfg(target_os = "linux")]
+        if let Some(backend) = crate::backend::backend() {
+            backend.cmd_begin_query(list.list, chunk.pool, larp_gpu_abi::QueryKind::Occlusion, slot % CHUNK);
+        }
         self.segment = Some(slot);
     }
 }
@@ -358,6 +383,7 @@ fn finish(list: &crate::host::HostList, q: &Open) {
 }
 
 /// A chunk of host slots: an occlusion heap and a mapped read-back buffer.
+#[cfg(windows)]
 fn chunk() -> Option<Chunk> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -376,8 +402,7 @@ fn chunk() -> Option<Chunk> {
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         ..Default::default()
     };
-    // SAFETY: plain object creation; a read-back buffer stays mapped (it
-    // is read only after the lists that resolve into it have run).
+    // SAFETY: plain object creation; read-back buffer stays persistently mapped.
     let made = unsafe {
         device
             .CreateQueryHeap(
@@ -405,6 +430,42 @@ fn chunk() -> Option<Chunk> {
     crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
     crate::host::name(back.as_ref()?, || "host occlusion query results".into());
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
+}
+
+#[cfg(target_os = "linux")]
+fn chunk() -> Option<Chunk> {
+    let backend = crate::backend::backend()?;
+    let pool = match backend.create_query_pool(larp_gpu_abi::QueryKind::Occlusion, CHUNK) {
+        Ok(pool) => pool,
+        Err(e) => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query pool, the title's queries answer a million samples"));
+            return None;
+        }
+    };
+    let back = match backend.create_buffer(
+        larp_gpu_abi::MemoryKind::ReadBack,
+        larp_gpu_abi::MemoryPool::ReadBack,
+        u64::from(CHUNK) * 8,
+        false,
+        false,
+    ) {
+        Ok(back) => back,
+        Err(e) => {
+            backend.destroy_query_pool(pool);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no readback buffer, the title's queries answer a million samples"));
+            return None;
+        }
+    };
+    let Some(data) = backend.buffer_mapped_ptr(back) else {
+        backend.destroy_buffer(back);
+        backend.destroy_query_pool(pool);
+        return None;
+    };
+    count(C_CHUNKS, 1);
+    backend.set_buffer_debug_name(back, "host occlusion query results");
+    Some(Chunk { pool, back, data: data.cast() })
 }
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
@@ -549,7 +610,6 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {
         return;
@@ -566,12 +626,29 @@ pub(crate) fn close(list: &crate::host::HostList) {
         if from >= used {
             break;
         }
-        // SAFETY: an open list; our heap and read-back buffer, the slots
-        // begun and ended on this list.
+        #[cfg(windows)]
         unsafe {
-            list.list
-                .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)
+            list.list.ResolveQueryData(
+                &chunk.heap,
+                windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION,
+                0,
+                (used - from).min(CHUNK),
+                &chunk.back,
+                0,
+            )
         };
+        #[cfg(target_os = "linux")]
+        if let Some(backend) = crate::backend::backend() {
+            backend.cmd_resolve_query_data(
+                list.list,
+                chunk.pool,
+                larp_gpu_abi::QueryKind::Occlusion,
+                0,
+                (used - from).min(CHUNK),
+                chunk.back,
+                0,
+            );
+        }
     }
 }
 

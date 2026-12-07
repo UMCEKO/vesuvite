@@ -113,13 +113,13 @@ const AREAS: &[&[Interface]] = &[
 ];
 
 /// `AddRef` and `Release`.
-pub extern "system" fn add_ref(_: *const Object) -> u32 {
+pub extern "win64" fn add_ref(_: *const Object) -> u32 {
     1
 }
 
 /// A slot nobody has needed yet; logged with its area. Wrong for a slot
 /// that returns `bool` or a value.
-pub extern "system" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
+pub extern "win64" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
     // SAFETY: title code calls methods on objects we handed out.
     let area = unsafe { (*this).area };
     tracing::warn!(
@@ -172,22 +172,22 @@ pub fn token() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-pub extern "system" fn XGameRuntimeInitialize() -> HRESULT {
+pub extern "win64" fn XGameRuntimeInitialize() -> HRESULT {
     tracing::debug!("XGameRuntimeInitialize: called");
     S_OK
 }
 
-pub extern "system" fn XGameRuntimeUninitialize() {
+pub extern "win64" fn XGameRuntimeUninitialize() {
     tracing::debug!("XGameRuntimeUninitialize: called");
 }
 
 /// The arguments identify the title's build of the stub; not checked.
-pub extern "system" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
+pub extern "win64" fn InitializeApiImpl(version: u64, build: u64) -> HRESULT {
     tracing::debug!(version, build, "InitializeApiImpl: called");
     S_OK
 }
 
-pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
+pub extern "win64" fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT {
     tracing::debug!(version, build, flags, "InitializeApiImplEx: called");
     S_OK
 }
@@ -195,7 +195,7 @@ pub extern "system" fn InitializeApiImplEx(version: u64, build: u64, flags: u64)
 /// The stub prefers this one when present. It passes the same three values
 /// and a pointer to the title's initialisation options, null unless the
 /// title initialises with options (the title does not).
-pub extern "system" fn InitializeApiImplEx2(
+pub extern "win64" fn InitializeApiImplEx2(
     version: u64,
     build: u64,
     flags: u64,
@@ -205,13 +205,13 @@ pub extern "system" fn InitializeApiImplEx2(
     S_OK
 }
 
-pub extern "system" fn UninitializeApiImpl() {
+pub extern "win64" fn UninitializeApiImpl() {
     tracing::debug!("UninitializeApiImpl: called");
 }
 
 /// The object for an implemented (provider, interface id); others fail,
 /// each pair logged once.
-pub extern "system" fn QueryApiImpl(
+pub extern "win64" fn QueryApiImpl(
     provider: *const Guid,
     iid: *const Guid,
     out: *mut *mut c_void,
@@ -252,7 +252,7 @@ pub extern "system" fn QueryApiImpl(
     NOT_SUPPORTED
 }
 
-pub extern "system" fn XErrorReport(hr: HRESULT, message: *const c_char) {
+pub extern "win64" fn XErrorReport(hr: HRESULT, message: *const c_char) {
     let message = if message.is_null() {
         "".into()
     } else {

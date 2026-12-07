@@ -125,7 +125,7 @@ pub(crate) fn device() -> This {
 /// Device creation: `(adapter, parameters, iid, out)`. The parameters start
 /// with the interface version; the rest (ring and scratch sizes, features
 /// to leave out) does not matter to us yet.
-pub extern "system" fn create(
+pub extern "win64" fn create(
     _adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -169,7 +169,7 @@ pub(crate) fn newer() -> bool {
 }
 
 /// The device, or its DXGI side.
-extern "system" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = if is_device(iid) {
         Some(this)
     } else if object::is(iid, &dxgi::DEVICE_IIDS) {
@@ -197,7 +197,7 @@ const _: () = assert!(size_of::<VirtualMemory>() == 0x20);
 /// `d3d12_xs!D3D12ConfigureVirtualMemoryX`, called before any graphics
 /// allocation. The inputs size console structures we do not have; the
 /// range out is all of user space, since GPU addresses are CPU addresses.
-pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
+pub extern "win64" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
     // SAFETY: the title passes its configuration (null is tolerated).
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
@@ -212,6 +212,7 @@ pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> H
     S_OK
 }
 
+#[cfg(windows)]
 fn user_space() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
     // SAFETY: plain data, filled in by the call.
@@ -224,7 +225,13 @@ fn user_space() -> (u64, u64) {
     )
 }
 
-extern "system" fn node_count(_: This) -> u32 {
+#[cfg(target_os = "linux")]
+fn user_space() -> (u64, u64) {
+    let (lo, hi) = crate::os::user_space_bounds();
+    (lo as u64, hi as u64)
+}
+
+extern "win64" fn node_count(_: This) -> u32 {
     1
 }
 
@@ -257,7 +264,7 @@ const OPTIONS: [u32; 16] = [
     2,  // resource heap tier
 ];
 
-extern "system" fn check_feature_support(
+extern "win64" fn check_feature_support(
     _: This,
     feature: u32,
     data: *mut c_void,
@@ -345,7 +352,7 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// precompiled pipeline library, tried in one burst at the shader load.
 /// Both fail here with `out` null, and for each pipeline the title falls
 /// back to a creation method the layer implements.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+extern "win64" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     _desc: *const u8,
     _iid: *const Iid,

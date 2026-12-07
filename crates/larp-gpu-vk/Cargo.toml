@@ -1,0 +1,25 @@
+[package]
+name = "larp-gpu-vk"
+description = "Native Linux Vulkan 1.4 HostBackend implementation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+larp-gpu-abi.workspace = true
+larp-core.workspace = true
+larp-tracy.workspace = true
+ash.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+libloading.workspace = true
+
+[lints]
+workspace = true

@@ -159,35 +159,35 @@ impl At {
     /// `rva` is a title function of no argument.
     unsafe fn call0(&self, rva: usize) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f()
     }
     /// # Safety
     /// `rva` is a title function of these arguments.
     unsafe fn call1(&self, rva: usize, a: u64) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f(a)
     }
     /// # Safety
     /// As [`At::call1`].
     unsafe fn call2(&self, rva: usize, a: u64, b: u64) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f(a, b)
     }
     /// # Safety
     /// As [`At::call1`].
     unsafe fn call3(&self, rva: usize, a: u64, b: u64, c: u64) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "win64" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f(a, b, c)
     }
     /// # Safety
     /// As [`At::call1`].
     unsafe fn call4(&self, rva: usize, a: u64, b: u64, c: u64, d: u64) -> u64 {
         // SAFETY: by the caller.
-        let f: extern "system" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
+        let f: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(self.f(rva)) };
         f(a, b, c, d)
     }
 
@@ -213,7 +213,7 @@ impl At {
         unsafe {
             let offset = self.call2(c.file_offset, texinfo as u64, u64::from(entry)).wrapping_add(u64::from(extra));
             let file = self.call1(c.file_object, u64::from(get::<u8>(texinfo + 4)));
-            let f: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(self.f(c.read));
+            let f: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(self.f(c.read));
             f(file, offset, destination as u64, 0, u64::from(size));
         }
     }
@@ -256,7 +256,7 @@ impl At {
         // SAFETY: the title's function of ten arguments; the blocks live
         // through the call.
         unsafe {
-            let f: extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+            let f: extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(self.f(self.m.calls.create_texture));
             f(owner, class.desc() as u64, 1, 2, placement.at() as u64, 8, 0, clear.at() as u64, 0, 0)
         }
@@ -608,7 +608,7 @@ fn set_levels(handle: u64, first: u32) {
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls: the job's
 /// drops, then its loads, then the count and the job moved to the reading
 /// list, stamped with the reader's issued sequence.
-extern "system" fn residency_update(job: u64) -> u64 {
+extern "win64" fn residency_update(job: u64) -> u64 {
     let t = at();
     let job = job as usize;
     let mut counter: i32 = 0;
@@ -927,7 +927,7 @@ fn free_texture_va(texture: u64) {
 /// In place of `tex_mip_release_levels_q(texinfo, entry)` 0x140121C70: a
 /// job whose memory changed gives the old memory back (entry +8) after its
 /// swap-in; the slot's counters and view as the title's.
-extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
+extern "win64" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let t = at();
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     let cur = entry.cur();
@@ -982,7 +982,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
 /// In place of `tex_mip_release_ready_q(class key, levels, old memory)`
 /// 0x144FD2620: whether the old memory of a releasing job has no read
 /// still to land (the title asked whether its pages were I/O-pinned).
-extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
+extern "win64" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     let t = at();
     let cur = (levels & 7) as u32;
     if cur == 0 {
@@ -1004,7 +1004,7 @@ extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
 /// In place of `tex_mip_drop_ready_q(texinfo, levels)` 0x144FD26E0:
 /// whether the slot texture's handle has no read still to land (the title
 /// asked whether the dropped levels' pages were I/O-pinned).
-extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
+extern "win64" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
     let t = at();
     let texinfo = texinfo as usize;
     let (cur, w) = ((levels & 7) as u32, (levels >> 61) as u32);
@@ -1035,7 +1035,7 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
 /// set: the texture's memory becomes the job's handle and the job keeps the
 /// old one for its release (the title rounded an old in-place address down
 /// to 64 KiB; a handle is kept as it is). The view as the title's.
-extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
+extern "win64" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     #[cfg(feature = "diagnostics")]
     let w = entry.wanted();
@@ -1099,7 +1099,7 @@ fn swap_levels(t: &At, texinfo: usize, entry: Entry) {
 /// texture` 0x14516B5D0, with `tex_mip_free_fresh_range_q`: the slot
 /// texture's handle released and the count given back (a small range at
 /// its size), the slot returned to the free list.
-extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
+extern "win64" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
     let t = at();
     let texinfo = texinfo as usize;
     // SAFETY: the title's slot field.
@@ -1148,7 +1148,7 @@ fn texture_address(texture: usize) -> u64 {
     unsafe {
         let resource = get::<usize>(texture + 0x20);
         if resource != 0 {
-            let address: extern "system" fn(usize) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x58));
+            let address: extern "win64" fn(usize) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource) + 0x58));
             address(resource)
         } else {
             get(texture + 0x18)
@@ -1163,7 +1163,7 @@ fn texture_address(texture: usize) -> u64 {
 /// for by the title's promotion of a dictionary texture
 /// (`tex_ensure_d3d_resource_at_address`, which makes a resource object at
 /// it) and is given as it is.
-extern "system" fn gpu_address(texture: u64) -> u64 {
+extern "win64" fn gpu_address(texture: u64) -> u64 {
     let address = texture_address(texture as usize);
     if layer::is_handle(address) && !layer::is_loaded(address) {
         warn(Warn::AddressOfHandle, || {
@@ -1210,7 +1210,7 @@ fn view_words(t: &At, texture: usize, srv: &Block<40>) -> Block<64> {
 /// In place of `desc_write_texture_srv(view, texture, params) -> bool`
 /// 0x14501F530: the title's choice of view kind, format and range; the
 /// placed view at a handle is the layer's.
-extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
+extern "win64" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
     let t = at();
     let (view, tex, p) = (view as usize, texture as usize, params as usize);
     let mut slot = 0u64;
@@ -1361,7 +1361,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
             if layer::is_handle(get::<u64>(tex + 0x18)) {
                 warn(Warn::ViewOfHandle, || format!("an alias-format view of texture {tex:#x}, whose memory is a handle"));
             }
-            let describe: extern "system" fn(usize, usize) -> u64 =
+            let describe: extern "win64" fn(usize, usize) -> u64 =
                 std::mem::transmute(get::<usize>(get::<usize>(object) + 0x50));
             describe(object, resource.at_mut());
         }
@@ -1382,7 +1382,7 @@ extern "system" fn write_view(view: u64, texture: u64, params: u64) -> u64 {
 /// view keeps the full description and names its first level, as every
 /// other kind, where the title shifted the description to start at the
 /// level (a range laid out coarsest first, cut at its address).
-extern "system" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
+extern "win64" fn rewrite_view(view: u64, first: u64, mode: u64) -> u64 {
     let t = at();
     let view = view as usize;
     // SAFETY: the title's view and its texture.
@@ -1487,7 +1487,7 @@ fn tls_ready(t: &At) {
 /// which the title's own texel reader (`tex_readback_item_texel_address_q`)
 /// reads in rows. While the layer has no image the reader returns and the
 /// title calls it again (counted).
-extern "system" fn readback_once() -> u64 {
+extern "win64" fn readback_once() -> u64 {
     let t = at();
     let g = &t.m.globals;
     // SAFETY: the title's globals, dictionary, texture and readback item;
@@ -1588,7 +1588,7 @@ extern "system" fn readback_once() -> u64 {
         // before its reads.
         put::<u8>(get::<usize>(crate::hooks::title_tls_block() + 0x12A8) + 0x121A4, 1);
         // 0x1401237E6: every texel through the item's reader (vt+0).
-        let texel: extern "system" fn(usize, usize, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+        let texel: extern "win64" fn(usize, usize, u64, u64, u64, u64, u64, u64, u64) -> u64 =
             std::mem::transmute(get::<usize>(get::<usize>(item)));
         let table = t.g(g.readback_table);
         let mut out = Block::<16>::new();
@@ -1633,7 +1633,7 @@ fn finish_readback(t: &At, item: usize) {
 /// What `tex_create_d3d_resource` does with the handle is the title's own;
 /// once it has returned the layer is told whether the memory field names
 /// the handle (a handle nothing names is released there by the layer).
-extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
+extern "win64" fn init_loaded(texture: u64, map: u64) -> u64 {
     let t = at();
     let c = &t.m.calls;
     let tex = texture as usize;
@@ -1745,7 +1745,7 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// resource object and owned memory given up now, the title's lines; and
 /// the layer told that the memory field no longer names a loaded handle
 /// (+0x18 is left as the title leaves it).
-extern "system" fn release(texture: u64) -> u64 {
+extern "win64" fn release(texture: u64) -> u64 {
     let t = at();
     let c = &t.m.calls;
     let tex = texture as usize;
@@ -1796,7 +1796,7 @@ extern "system" fn release(texture: u64) -> u64 {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
                 let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
-                let free: extern "system" fn(u64, u64, u32) -> i32 =
+                let free: extern "win64" fn(u64, u64, u32) -> i32 =
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
                 free(at, 0, 0x8000);
             }
@@ -1931,21 +1931,21 @@ impl PlainLayout {
 #[repr(C)]
 struct LayoutVtable {
     /// +0 (object, delete) -> object.
-    destroy: extern "system" fn(*mut PlainLayout, u32) -> *mut PlainLayout,
+    destroy: extern "win64" fn(*mut PlainLayout, u32) -> *mut PlainLayout,
     /// +8 -> +48.
-    bytes_per_element: extern "system" fn(*const PlainLayout) -> u32,
+    bytes_per_element: extern "win64" fn(*const PlainLayout) -> u32,
     /// +16 (object, x, y, z, sample) -> the element's offset.
-    texel_offset: extern "system" fn(*const PlainLayout, u32, u32, u32, u32) -> u64,
+    texel_offset: extern "win64" fn(*const PlainLayout, u32, u32, u32, u32) -> u64,
     /// +24 (object, x, y, z) -> +48 * x + +32 * y + +36 * z.
-    linear_offset: extern "system" fn(*const PlainLayout, u32, u32, u32) -> u32,
+    linear_offset: extern "win64" fn(*const PlainLayout, u32, u32, u32) -> u32,
     /// +32 (object, to the image, from a plain image) -> bool: rows in.
-    tile_copy: extern "system" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
+    tile_copy: extern "win64" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
     /// +40 (object, to a plain image, from the image) -> bool: rows out.
-    detile_copy: extern "system" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
+    detile_copy: extern "win64" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
     /// +48 -> +64.
-    slice_size: extern "system" fn(*const PlainLayout) -> u64,
+    slice_size: extern "win64" fn(*const PlainLayout) -> u64,
     /// +56 -> +36 * +44: the plain image's bytes.
-    plain_size: extern "system" fn(*const PlainLayout) -> u32,
+    plain_size: extern "win64" fn(*const PlainLayout) -> u32,
 }
 
 static LAYOUT_VTABLE: LayoutVtable = LayoutVtable {
@@ -1961,11 +1961,11 @@ static LAYOUT_VTABLE: LayoutVtable = LayoutVtable {
 
 /// The layer's layout objects live for the process: one asked to be
 /// destroyed is left as it is.
-extern "system" fn layout_destroy(layout: *mut PlainLayout, _delete: u32) -> *mut PlainLayout {
+extern "win64" fn layout_destroy(layout: *mut PlainLayout, _delete: u32) -> *mut PlainLayout {
     layout
 }
 
-extern "system" fn layout_bytes_per_element(layout: *const PlainLayout) -> u32 {
+extern "win64" fn layout_bytes_per_element(layout: *const PlainLayout) -> u32 {
     // SAFETY: an object of this module's.
     unsafe { (*layout).bytes_per_element }
 }
@@ -1974,21 +1974,21 @@ extern "system" fn layout_bytes_per_element(layout: *const PlainLayout) -> u32 {
 /// format, as the views' readers pass them (`tex_cpu_view_bc1_fetch_vfn_q`,
 /// `tex_cpu_view_bc7_fetch_vfn_q`: x >> 2, y >> 2). z is +28 when that is
 /// set, as the title's `tex_xg_layout_texel_offset_vfn_q` takes it.
-extern "system" fn layout_texel_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32, _sample: u32) -> u64 {
+extern "win64" fn layout_texel_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32, _sample: u32) -> u64 {
     // SAFETY: as above.
     let l = unsafe { &*layout };
     let z = if l.slice_index != 0 { l.slice_index } else { z };
     u64::from(x) * u64::from(l.element) + u64::from(y) * u64::from(l.row) + u64::from(z) * u64::from(l.slice)
 }
 
-extern "system" fn layout_linear_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32) -> u32 {
+extern "win64" fn layout_linear_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32) -> u32 {
     // SAFETY: as above.
     let l = unsafe { &*layout };
     l.bytes_per_element.wrapping_mul(x).wrapping_add(l.row.wrapping_mul(y)).wrapping_add(l.slice.wrapping_mul(z))
 }
 
 /// Rows in or out: the image and the plain image are laid out alike.
-extern "system" fn layout_copy(layout: *const PlainLayout, to: *mut u8, from: *const u8) -> u8 {
+extern "win64" fn layout_copy(layout: *const PlainLayout, to: *mut u8, from: *const u8) -> u8 {
     // SAFETY: as above; the title's caller passes images of the plain size.
     unsafe {
         let bytes = (*layout).slice as usize * (*layout).depth as usize;
@@ -1999,12 +1999,12 @@ extern "system" fn layout_copy(layout: *const PlainLayout, to: *mut u8, from: *c
     1
 }
 
-extern "system" fn layout_slice_size(layout: *const PlainLayout) -> u64 {
+extern "win64" fn layout_slice_size(layout: *const PlainLayout) -> u64 {
     // SAFETY: as above.
     unsafe { (*layout).slice_size }
 }
 
-extern "system" fn layout_plain_size(layout: *const PlainLayout) -> u32 {
+extern "win64" fn layout_plain_size(layout: *const PlainLayout) -> u32 {
     // SAFETY: as above.
     unsafe { (*layout).slice.wrapping_mul((*layout).depth) }
 }
@@ -2195,12 +2195,12 @@ const RAMP_FORMAT: u64 = 0x1C;
 /// when the layer has none. The ramp's layout objects are all
 /// [`ramp_layout`]'s, kept by the texture's size, so a texture with no
 /// handle, read at its memory through one of them, is said.
-extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
+extern "win64" fn ramp_address(memory: u64, resource: u64) -> u64 {
     let t = at();
     let handle = if resource != 0 {
         // SAFETY: the title's resource object; its address method (vt+0x58).
         unsafe {
-            let address: extern "system" fn(u64) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource as usize) + 0x58));
+            let address: extern "win64" fn(u64) -> u64 = std::mem::transmute(get::<usize>(get::<usize>(resource as usize) + 0x58));
             address(resource)
         }
     } else {
@@ -2233,7 +2233,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
 /// At the call of `tex_xg_layout_create_q(description block)` in
 /// `tex_colour_ramp_sample_cpu_q` (0x14077A876), once per texture size: a
 /// layout object for a plain image.
-extern "system" fn ramp_layout(block: u64) -> u64 {
+extern "win64" fn ramp_layout(block: u64) -> u64 {
     // SAFETY: the ramp's description block (0x14077A7FE to 0x14077A873).
     unsafe { plain_layout(block as usize) as u64 }
 }
@@ -2259,7 +2259,7 @@ const ROW_END: u32 = 0xFFFF_BBFF;
 /// placed (`layer::memory_start`, kept by handle); any other texture is
 /// read where its memory is, as the title does. (A tracked texture's field
 /// is 0 on the console too, and the title passes over it.)
-extern "system" fn rows_from_memory(object: u64) {
+extern "win64" fn rows_from_memory(object: u64) {
     let t = at();
     let c = &t.m.calls;
     let o = object as usize;
@@ -2405,41 +2405,41 @@ fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
     bytes
 }
 
-extern "system" fn fill0() -> u64 {
+extern "win64" fn fill0() -> u64 {
     fill(0);
     0
 }
-extern "system" fn fill1() -> u64 {
+extern "win64" fn fill1() -> u64 {
     fill(1);
     0
 }
-extern "system" fn fill2() -> u64 {
+extern "win64" fn fill2() -> u64 {
     fill(2);
     0
 }
-extern "system" fn fill3() -> u64 {
+extern "win64" fn fill3() -> u64 {
     fill(3);
     0
 }
-extern "system" fn fill4() -> u64 {
+extern "win64" fn fill4() -> u64 {
     fill(4);
     0
 }
-extern "system" fn fill5() -> u64 {
+extern "win64" fn fill5() -> u64 {
     fill(5);
     0
 }
-extern "system" fn fill6() -> u64 {
+extern "win64" fn fill6() -> u64 {
     fill(6);
     0
 }
-extern "system" fn fill7() -> u64 {
+extern "win64" fn fill7() -> u64 {
     fill(7);
     0
 }
 
 /// The fills in the table's order, and the title's names for them.
-const FILLS: [(&str, extern "system" fn() -> u64); 8] = [
+const FILLS: [(&str, extern "win64" fn() -> u64); 8] = [
     ("tex_cpu_view_fill_rgba8_256x128_q", fill0),
     ("tex_cpu_view_fill_heightmap_bc7_q", fill1),
     ("tex_cpu_view_fill_watersystemheightmap_q", fill2),
@@ -2482,7 +2482,7 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
             unreached(site, "a loaded texture's readback item has no layout object of the title's");
         }
         // 0x1456E1941: the plain image's size, layout vt+56.
-        let plain_size: extern "system" fn(usize) -> u32 = std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
+        let plain_size: extern "win64" fn(usize) -> u32 = std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
         let size = plain_size(layout);
         put::<u32>(item + 0x24, size);
         // 0x1456E195A
@@ -2523,7 +2523,7 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
 /// texture. A loaded texture's item is made with no copy out and given the
 /// layer's image of level 0 ([`give_image`]); another's as the title makes
 /// it, copied out.
-extern "system" fn bc_level0(texture: u64) -> u64 {
+extern "win64" fn bc_level0(texture: u64) -> u64 {
     let t = at();
     let tex = texture as usize;
     // SAFETY: the title's texture and its allocation of the cache.
@@ -2556,7 +2556,7 @@ extern "system" fn bc_level0(texture: u64) -> u64 {
 /// made with no copy out and given the layer's image of their level
 /// ([`give_image`]), where the title's read the texture's memory in place;
 /// another's as the title makes them.
-extern "system" fn wind_levels(entry: u64) -> u64 {
+extern "win64" fn wind_levels(entry: u64) -> u64 {
     let t = at();
     let c = &t.m.calls;
     let e = entry as usize;

@@ -124,7 +124,7 @@ const CACHE: u32 = 2;
 /// The host's description of itself by `relation`
 /// (`GetLogicalProcessorInformationEx`): of each entry, its bytes.
 fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
-    let describe = host!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32);
+    let describe = host!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "win64" fn(u32, *mut u8, *mut u32) -> i32);
     let mut len = 0u32;
     describe(relation, std::ptr::null_mut(), &mut len);
     // (In 8-byte words: the entries hold 8-byte masks.)
@@ -246,8 +246,8 @@ fn bound_to() -> Option<usize> {
 }
 
 fn chosen() -> Option<usize> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "win64" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "win64" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
@@ -290,7 +290,7 @@ static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "win64" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
@@ -304,12 +304,14 @@ fn bind(thread: *mut c_void, side: Side) {
 }
 
 fn current_thread() -> *mut c_void {
-    host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
+    host!("kernel32.dll", "GetCurrentThread": extern "win64" fn() -> *mut c_void)()
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    #[cfg(target_os = "linux")]
+    larp_loader::linux::teb::ensure_current_thread_teb();
     bind(current_thread(), Side::Title);
 }
 
@@ -344,7 +346,7 @@ const CREATE_SUSPENDED: u32 = 4;
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
-pub extern "system" fn CreateThread(
+pub extern "win64" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
     start: *const c_void,
@@ -352,7 +354,7 @@ pub extern "system" fn CreateThread(
     flags: u32,
     id: *mut u32,
 ) -> *mut c_void {
-    let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let create = host!("kernel32.dll", "CreateThread": extern "win64" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     if bound_to().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
@@ -362,7 +364,7 @@ pub extern "system" fn CreateThread(
     }
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        host!("kernel32.dll", "ResumeThread": extern "win64" fn(*mut c_void) -> u32)(thread);
     }
     thread
 }
@@ -370,7 +372,7 @@ pub extern "system" fn CreateThread(
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
 /// module's text; the answer is the mask the thread is taken to have, the
 /// better cores); in the other modes the host's call as it is.
-pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+pub extern "win64" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match bound_to() {
         Some(bound) => {
@@ -382,7 +384,7 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             });
             bound
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "win64" fn(*mut c_void, usize) -> usize)(thread, mask),
     }
 }
 
@@ -465,12 +467,12 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
 
 /// The title's placement of a thread: not passed on, or translated from the
 /// console's processors to the host's, by the mode (the module's text).
-pub extern "system" fn SetThreadGroupAffinity(
+pub extern "win64" fn SetThreadGroupAffinity(
     thread: *mut c_void,
     affinity: *const GroupAffinity,
     previous: *mut GroupAffinity,
 ) -> i32 {
-    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
+    let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "win64" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
     if affinity.is_null() {
         return set(thread, affinity, previous);
     }
@@ -493,7 +495,7 @@ pub extern "system" fn SetThreadGroupAffinity(
                 return 1;
             }
             // What the thread has, as the call would have told it.
-            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "win64" fn(*mut c_void, *mut GroupAffinity) -> i32);
             get(thread, previous)
         }
     }

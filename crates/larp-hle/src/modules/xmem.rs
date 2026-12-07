@@ -13,9 +13,11 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
@@ -23,12 +25,22 @@ use windows_sys::Win32::System::Memory::{
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
-use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
-};
+#[cfg(windows)]
+use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+#[cfg(windows)]
 use windows_sys::core::BOOL;
+
+#[cfg(target_os = "linux")]
+use larp_win32_linux::kernel_mem::{
+    MEM_COMMIT, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
+    MemoryBasicInformation as MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE,
+};
+#[cfg(target_os = "linux")]
+type BOOL = i32;
+#[cfg(target_os = "linux")]
+type HANDLE = *mut c_void;
 
 use crate::{HleModule, hle_export};
 
@@ -52,10 +64,9 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
-/// The host's write watching (not in windows-sys' memory module).
+#[cfg(windows)]
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
-/// With `MEM_RELEASE`: joins placeholders that lie side by side (not in
-/// windows-sys' memory module).
+#[cfg(windows)]
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
@@ -74,7 +85,7 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
-pub extern "system" fn XMemVirtualAlloc(
+pub extern "win64" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
     kind: u32,
@@ -83,36 +94,24 @@ pub extern "system" fn XMemVirtualAlloc(
 ) -> *mut c_void {
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
-    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: lowest as *mut c_void,
-        HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+    let alignment = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        2 * MIB
+    } else {
+        0
     };
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
     };
-    // A reservation of 64 KiB pages takes physical pages later
-    // (`XMemMapPhysicalPages`); on the host only a placeholder can.
-    // shortcut: committing part of such a reservation later would fail
-    // (the title's 23 calls never do); replace that part of the
-    // placeholder then.
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
             larp_gpu::regions::reserved(base as usize, size, asked_kind, flags, asked_protect, true);
             return base;
         }
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
-    // The write-combined heap is committed as the title allocates from it
-    // (`larp_gpu::wcdemand`), where its allocator's entries are hooked.
     let on_demand = base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
     if on_demand {
         kind &= !MEM_COMMIT;
@@ -120,36 +119,53 @@ pub extern "system" fn XMemVirtualAlloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
-    let mut parameter = MEM_EXTENDED_PARAMETER::default();
-    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
-    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    // Address requirements apply to reservations at an address of our choice.
     let constrained = base.is_null();
-    if constrained {
-        kind |= MEM_RESERVE;
-        // The GPU side copies only the pages the title wrote since its last
-        // copy (`larp_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
+    #[cfg(windows)]
+    let at = {
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lowest as *mut c_void,
+            HighestEndingAddress: highest as *mut c_void,
+            Alignment: alignment,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        if constrained {
+            kind |= MEM_RESERVE;
+            if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+                kind |= MEM_WRITE_WATCH;
+            }
         }
-    }
-    // SAFETY: the title's own arguments, cleaned of console bits; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            base,
+        unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained {
+                    &mut parameter
+                } else {
+                    std::ptr::null_mut()
+                },
+                constrained.into(),
+            )
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let at = {
+        if constrained {
+            kind |= MEM_RESERVE;
+        }
+        larp_win32_linux::kernel_mem::virtual_alloc2(
+            base as usize,
             size,
             kind,
+            if constrained { lowest } else { 0 },
+            if constrained { highest } else { 0 },
+            if constrained { alignment } else { 0 },
             protect,
-            if constrained {
-                &mut parameter
-            } else {
-                std::ptr::null_mut()
-            },
-            constrained.into(),
-        )
+        ) as *mut c_void
     };
     if base.is_null() {
         tracing::debug!(
@@ -188,28 +204,52 @@ pub struct BasicInformation {
 // all of it is GPU-reachable here (the title's BVH builder, the
 // only caller, wants graphics memory); remember the flags of
 // `XMemVirtualAlloc` regions if a title tells CPU-only memory apart.
-pub extern "system" fn XMemVirtualQuery(
+pub extern "win64" fn XMemVirtualQuery(
     process: HANDLE,
     address: *const c_void,
     out: *mut BasicInformation,
 ) -> BOOL {
-    let size = size_of::<MEMORY_BASIC_INFORMATION>();
-    // SAFETY: the title passes room for the whole structure; the host
-    // fails on a null one.
-    unsafe {
-        if VirtualQueryEx(process, address, out.cast(), size) == 0 {
+    #[cfg(windows)]
+    {
+        let size = size_of::<MEMORY_BASIC_INFORMATION>();
+        unsafe {
+            if VirtualQueryEx(process, address, out.cast(), size) == 0 {
+                return 0;
+            }
+            let info = &mut *out;
+            info.flags = if info.host.State == MEM_COMMIT {
+                GRAPHICS
+            } else {
+                0
+            };
+            info.tag_code = 0;
+            info.tag = [0; 4];
+        }
+        1
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = process;
+        if out.is_null() {
             return 0;
         }
-        let info = &mut *out;
-        info.flags = if info.host.State == MEM_COMMIT {
-            GRAPHICS
-        } else {
-            0
-        };
-        info.tag_code = 0;
-        info.tag = [0; 4];
+        let mbi = larp_win32_linux::kernel_mem::virtual_query(address as usize);
+        if mbi.region_size == 0 {
+            return 0;
+        }
+        unsafe {
+            let info = &mut *out;
+            info.host = mbi;
+            info.flags = if mbi.state == MEM_COMMIT {
+                GRAPHICS
+            } else {
+                0
+            };
+            info.tag_code = 0;
+            info.tag = [0; 4];
+        }
+        1
     }
-    1
 }
 
 // `XMemAlloc` attributes: alignment as log2 (5 bits at 24, 4 bytes and up
@@ -226,8 +266,8 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
-type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
-type FreeRoutine = extern "system" fn(*mut c_void, u64);
+type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
+type FreeRoutine = extern "win64" fn(*mut c_void, u64);
 
 /// The allocation and free routines the title's exe exports as
 /// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
@@ -237,15 +277,35 @@ fn hooks() -> [usize; 2] {
     static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let at = match AT.get() {
         Some(&at) => at,
-        // Looked up once the title is mapped, which is before it runs.
         None => match crate::runtime::main_image() {
             Some(base) => *AT.get_or_init(|| {
-                use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-                // SAFETY: a mapped image and a NUL-terminated name.
-                let at = unsafe {
-                    GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
-                }
-                .map_or(0, |f| f as usize);
+                #[cfg(windows)]
+                let at = {
+                    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+                    unsafe {
+                        GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
+                    }
+                    .map_or(0, |f| f as usize)
+                };
+                #[cfg(target_os = "linux")]
+                let at = {
+                    let exe_base = match larp_loader::linux::mmap::main_exe_base() {
+                        0 => base,
+                        b => b,
+                    };
+                    let sym = larp_pe::ImportSymbol::Name {
+                        hint: 0,
+                        name: "__XMemAllocationHooks__".into(),
+                    };
+                    larp_loader::linux::mmap::find_loaded_image_containing(exe_base)
+                        .and_then(|(_, _, name)| {
+                            larp_loader::linux::mmap::find_loaded_image_by_name(&name)
+                        })
+                        .and_then(|(img_base, info)| {
+                            larp_loader::linux::mmap::lookup_export(img_base, &info, &sym)
+                        })
+                        .unwrap_or(0)
+                };
                 tracing::debug!(found = at != 0, "xmem allocation hooks: looked up");
                 at
             }),
@@ -255,29 +315,27 @@ fn hooks() -> [usize; 2] {
     if at == 0 {
         return [0; 2];
     }
-    // SAFETY: the export is two routine pointers.
     unsafe { (at as *const [usize; 2]).read() }
 }
 
-/// The title's general allocator, for middleware too: its hook if it has
-/// one, else [`XMemAllocDefault`].
-pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+pub extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
-            // SAFETY: the title's own routine of this type.
+            #[cfg(target_os = "linux")]
+            larp_loader::linux::teb::ensure_current_thread_teb();
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
             alloc(size, attributes)
         }
     }
 }
 
-/// See [`XMemAlloc`].
-pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
-            // SAFETY: the title's own routine of this type.
+            #[cfg(target_os = "linux")]
+            larp_loader::linux::teb::ensure_current_thread_teb();
             let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
             free(address, attributes)
         }
@@ -285,7 +343,7 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 }
 
 /// The system allocator behind [`XMemAlloc`].
-pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -319,7 +377,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
-pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+pub extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
@@ -327,7 +385,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            crate::os::mem::virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
@@ -340,7 +398,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
 }
 
 /// A retail console has no tools memory.
-pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
+pub extern "win64" fn XMemIsToolsMemAvailable() -> BOOL {
     0
 }
 
@@ -357,7 +415,19 @@ const PAGE: usize = 64 << 10;
 /// Then its bytes, which of its places hold a page, and whether it is the
 /// alias pool's ([`alias_pool_pages`]): a view of such a section is not
 /// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+#[cfg(windows)]
+type SectionHandle = HANDLE;
+#[cfg(target_os = "linux")]
+type SectionHandle = libc::c_int;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Section(
+    SectionHandle,
+    Box<[std::sync::atomic::AtomicU64]>,
+    usize,
+    Mutex<Places>,
+    bool,
+);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -375,73 +445,109 @@ static ALIAS_POOL_TOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// warning that counts them. Call before the title runs.
 pub fn alias_pool_pages(count: usize) {
     ALIAS_POOL_PAGES.store(count, std::sync::atomic::Ordering::Relaxed);
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
-    };
-    unsafe extern "system" fn touched(info: *mut EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched.
-        let r = unsafe { &*(*info).ExceptionRecord };
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 || r.ExceptionInformation[0] > 1 {
-            return EXCEPTION_CONTINUE_SEARCH;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+            EXCEPTION_POINTERS,
+        };
+        unsafe extern "system" fn touched(info: *mut EXCEPTION_POINTERS) -> i32 {
+            let r = unsafe { &*(*info).ExceptionRecord };
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                || r.NumberParameters < 2
+                || r.ExceptionInformation[0] > 1
+            {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let at = r.ExceptionInformation[1];
+            use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualQuery};
+            let page = at & !0xFFF;
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let known = unsafe {
+                VirtualQuery(
+                    page as *const c_void,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            } != 0;
+            if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }
+                .is_null()
+            {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = r.ExceptionInformation[0] == 1,
+                    "alias pool: the title accessed its memory, the page committed"
+                );
+            }
+            EXCEPTION_CONTINUE_EXECUTION
         }
-        let at = r.ExceptionInformation[1];
-        // Whether the page is the pool's is read from the host's own record
-        // of it, with no lock: the mapping table is held across a whole
-        // change of mapping, a wait for readers included, and a fault passed
-        // on while it is held is one no later handler serves: the process
-        // dies. A reserved page of a mapped view, outside a change of
-        // mapping, is a page of the pool:
-        // - only this module of the layer makes sections
-        //   (`XMemAllocatePhysicalPages`), so a mapped view of ours is a
-        //   view of physical pages (a reserved page of a mapped view made
-        //   by another library in the process is committed as well, and
-        //   warned of below as the pool's: the address it names tells);
-        // - a section committed whole has no reserved page;
-        // - a section made reserved because it could not be committed whole
-        //   has every page of a view committed (`commit`) before the change
-        //   that maps it ends, or the view is taken away again;
-        // - during a change, a fault inside it is waited out by
-        //   `larp_gpu::title_memory_remapping`'s handler, which is registered
-        //   after this one (at the first change; this one before the title
-        //   runs) and so is called first.
-        // The state test also keeps a committed page, whatever protection
-        // another part of the layer set on it, from being committed again
-        // read-write: its fault is not this handler's.
-        use windows_sys::Win32::System::Memory::{MEM_MAPPED, VirtualQuery};
-        let page = at & !0xFFF;
-        // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: queries the process's own address space into `info`.
-        let known = unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
-        if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        // SAFETY: a reserved page of a view of the pool's reserved section.
-        // The pool's pages are never marked in `Section`'s committed bits
-        // (`commit` returns at once for the pool), so none is left unset here
-        // for a later `commit` to trust.
-        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            tracing::warn!(
-                n,
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = r.ExceptionInformation[0] == 1,
-                "alias pool: the title accessed its memory, the page committed"
-            );
-        }
-        EXCEPTION_CONTINUE_EXECUTION
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(touched));
+        });
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: a handler that reads the record it is given and commits
-    // memory of a view of ours.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(touched));
-    });
+    #[cfg(target_os = "linux")]
+    {
+        use larp_loader::linux::seh::ExceptionPointers;
+        use larp_loader::linux::signal::{
+            EXCEPTION_ACCESS_VIOLATION, add_vectored_exception_handler,
+        };
+        use larp_win32_linux::kernel_mem::MEM_MAPPED;
+        const VEH_CONTINUE_EXECUTION: i32 = -1;
+        const VEH_CONTINUE_SEARCH: i32 = 0;
+        unsafe extern "win64" fn touched(info: *mut ExceptionPointers) -> i32 {
+            let r = unsafe { &*(*info).exception_record };
+            if r.exception_code != EXCEPTION_ACCESS_VIOLATION
+                || r.number_parameters < 2
+                || r.exception_information[0] > 1
+            {
+                return VEH_CONTINUE_SEARCH;
+            }
+            let at = r.exception_information[1];
+            let page = at & !0xFFF;
+            let mbi = larp_win32_linux::kernel_mem::virtual_query(page);
+            if mbi.region_size == 0 || mbi.mem_type != MEM_MAPPED || mbi.state != MEM_RESERVE {
+                return VEH_CONTINUE_SEARCH;
+            }
+            if unsafe {
+                crate::os::mem::virtual_alloc(
+                    page as *const c_void,
+                    0x1000,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            }
+            .is_null()
+            {
+                return VEH_CONTINUE_SEARCH;
+            }
+            let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.exception_address as usize),
+                    write = r.exception_information[0] == 1,
+                    "alias pool: the title accessed its memory, the page committed"
+                );
+            }
+            VEH_CONTINUE_EXECUTION
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            add_vectored_exception_handler(1, touched);
+        });
+    }
 }
 
 
@@ -485,8 +591,14 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        // SAFETY: our handle; views keep the section alive on their own.
-        unsafe { CloseHandle(self.0) };
+        #[cfg(windows)]
+        unsafe {
+            CloseHandle(self.0);
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::close(self.0);
+        }
     }
 }
 
@@ -531,6 +643,7 @@ struct Physical {
 #[derive(Default)]
 struct Placeholders(BTreeMap<usize, usize>);
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
@@ -629,7 +742,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
-pub extern "system" fn XMemAllocatePhysicalPages(
+pub extern "win64" fn XMemAllocatePhysicalPages(
     flags: u64,
     count: *mut usize,
     pages: *mut usize,
@@ -642,15 +755,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
-    let make = |kind| {
-        // SAFETY: plain section creation.
-        unsafe {
+    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    let (handle, whole) = {
+        let make = |kind| unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 std::ptr::null(),
@@ -659,27 +767,40 @@ pub extern "system" fn XMemAllocatePhysicalPages(
                 size as u32,
                 std::ptr::null(),
             )
+        };
+        let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+        let whole = !pool && !handle.is_null();
+        if !whole && !pool {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(
+                n,
+                %error,
+                "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
+            );
+            handle = make(SEC_RESERVE);
         }
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
+            unsafe { count.write(0) };
+            return 0;
+        }
+        (handle, whole)
     };
-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
-        handle = make(SEC_RESERVE);
-    }
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
-    }
+    #[cfg(target_os = "linux")]
+    let (handle, whole) = {
+        let fd = unsafe { libc::memfd_create(c"xmem-phys".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 || unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
+            unsafe { count.write(0) };
+            return 0;
+        }
+        (fd, true)
+    };
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
@@ -706,7 +827,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 const FRAMES: usize = PAGE >> 12;
 
 /// Pages still mapped stay readable through their views until unmapped.
-pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
+pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
     if pages.is_null() {
         return 0;
     }
@@ -720,7 +841,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
-pub extern "system" fn XMemMapPhysicalPages(
+pub extern "win64" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
     pages: *const usize,
@@ -824,12 +945,10 @@ fn count_change(n: usize, map: bool) {
     let origin = if IN_SCATTER.get() {
         larp_gpu::MappingOrigin::Scatter
     } else {
-        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
-        let mut frame = std::ptr::null_mut();
-        // SAFETY: room for one frame.
-        let found = unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) } == 1;
+        let mut frames = [std::ptr::null_mut(); 1];
+        let found = crate::os::sys::capture_backtrace(2, &mut frames) == 1;
         larp_gpu::MappingOrigin::Title {
-            at: if found { frame as usize } else { 0 },
+            at: if found { frames[0] as usize } else { 0 },
             image: crate::runtime::main_image().unwrap_or(0),
         }
     };
@@ -888,7 +1007,7 @@ fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
-pub extern "system" fn XMemMapPhysicalPagesScatter(
+pub extern "win64" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
     pages: *const usize,
@@ -1051,152 +1170,184 @@ fn lift(physical: &mut Physical, at: usize) {
         return;
     };
     larp_gpu::title_memory_view_again(at, size);
-    // SAFETY: a view we mapped; it becomes a placeholder again.
+    #[cfg(windows)]
     let unmapped = larp_gpu::mapping_call(true, || unsafe {
-        UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, MEM_PRESERVE_PLACEHOLDER)
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: at as *mut c_void,
+            },
+            MEM_PRESERVE_PLACEHOLDER,
+        ) != 0
     });
-    if unmapped != 0 {
+    #[cfg(target_os = "linux")]
+    let unmapped = larp_gpu::mapping_call(true, || unsafe {
+        libc::mmap(
+            at as *mut c_void,
+            size,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        ) != libc::MAP_FAILED
+    });
+    if unmapped {
         physical.placeholders.one(at, size);
     }
     larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
 }
 
-/// Joins the placeholders `[base, base + len)` lies over into one of
-/// exactly that range: its first and last page are split out of the
-/// placeholders that hold them, which makes the range's ends placeholder
-/// ends, and those between are joined. Whether it is one now. None of that
-/// asks the server anything under Wine.
 fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
-    if physical.placeholders.exact(base, len) {
-        return true;
-    }
-    for edge in [base, base + len - PAGE] {
-        // SAFETY: splits a placeholder around one page (failing harmlessly
-        // when the page is the whole placeholder); acts only on
-        // placeholders.
-        let split = larp_gpu::mapping_call_of(
+    #[cfg(windows)]
+    {
+        if physical.placeholders.exact(base, len) {
+            return true;
+        }
+        for edge in [base, base + len - PAGE] {
+            let split = larp_gpu::mapping_call_of(
+                larp_gpu::MappingCall::Split,
+                || unsafe {
+                    VirtualFree(edge as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+                        != 0
+                },
+                |&split| split,
+            );
+            if split {
+                physical.placeholders.split(edge, PAGE);
+            }
+        }
+        let joined = larp_gpu::mapping_call_of(
             larp_gpu::MappingCall::Split,
-            || unsafe { VirtualFree(edge as *mut c_void, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 },
-            |&split| split,
+            || unsafe {
+                VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0
+            },
+            |&joined| joined,
         );
-        if split {
-            physical.placeholders.split(edge, PAGE);
-        }
-    }
-    // SAFETY: joins placeholders that lie side by side over exactly the
-    // range; fails and changes nothing otherwise.
-    let joined = larp_gpu::mapping_call_of(
-        larp_gpu::MappingCall::Split,
-        || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0 },
-        |&joined| joined,
-    );
-    if joined {
-        physical.placeholders.one(base, len);
-    }
-    joined
-}
-
-/// Maps `slice` and the slices after it over `[base, base + len)`, which
-/// must lie in one placeholder. `fresh` (start, end) is the part of the
-/// range that shows the title something new; the rest showed the same
-/// pages a moment ago in a view taken away for this one (what stays of a
-/// view cut, a neighbour joined), and the GPU side is told nothing of it
-/// but the view.
-fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
-    // SAFETY: maps the section in place of the placeholder that is exactly
-    // the range; changes nothing where there is none.
-    // (Timed with larp_gpu's memory-map calls in diagnostics builds.)
-    let replace = || {
-        larp_gpu::mapping_call(false, || unsafe {
-            MapViewOfFile3(
-                slice.section.0,
-                GetCurrentProcess(),
-                base as *const c_void,
-                (slice.index * PAGE) as u64,
-                len,
-                MEM_REPLACE_PLACEHOLDER,
-                PAGE_READWRITE,
-                std::ptr::null_mut(),
-                0,
-            )
-        })
-    };
-    // Where the range is known to be exactly one placeholder (a page mapped
-    // before and taken away since: every mapping of it after the first), a
-    // split would fail and change nothing: the view is mapped without one.
-    // If that fails the belief was wrong; it is forgotten and the mapping
-    // goes on as it would have: split, map.
-    let mut view = MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() };
-    if physical.placeholders.exact(base, len) {
-        larp_gpu::mapping_note(4, 1);
-        view = replace();
-        if view.Value as usize != base {
-            larp_gpu::mapping_note(5, 1);
-            physical.placeholders.forget(base, len);
-        }
-    }
-    if view.Value as usize != base {
-        // SAFETY: splits the placeholder around the range (failing
-        // harmlessly when the range is the whole placeholder or lies over
-        // several); acts only on placeholders.
-        let split = larp_gpu::mapping_call_of(
-            larp_gpu::MappingCall::Split,
-            || unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0 },
-            |&split| split,
-        );
-        if split {
-            physical.placeholders.split(base, len);
-        }
-        view = replace();
-    }
-    // A range of several pages may lie over several placeholders (pages
-    // taken away one by one leave one each, and the split above only works
-    // inside one): they are joined into one, which the view replaces.
-    if view.Value as usize != base && len > PAGE && join(physical, base, len) {
-        view = replace();
-    }
-    // Still not: page by page, each inside the placeholder that holds it.
-    if view.Value as usize != base && len > PAGE {
-        larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
-        return (0..len / PAGE).all(|k| {
-            let slice = Slice { index: slice.index + k, section: slice.section.clone() };
-            map(physical, base + k * PAGE, PAGE, slice, fresh)
-        });
-    }
-    if view.Value as usize != base {
-        tracing::warn!(
-            address = format_args!("{base:#x}"),
-            len,
-            error = %std::io::Error::last_os_error(),
-            "physical pages: mapping failed"
-        );
-        return false;
-    }
-    // A view now: no placeholder there.
-    physical.placeholders.forget(base, len);
-    if !commit(base, len, &slice) {
-        // SAFETY: the view just mapped, back to a placeholder.
-        if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
+        if joined {
             physical.placeholders.one(base, len);
         }
-        return false;
+        joined
     }
-    // New contents, read-write: the GPU side's copies no longer guard it.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (physical, base, len);
+        true
+    }
+}
+
+fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
+    #[cfg(windows)]
+    {
+        let replace = || {
+            larp_gpu::mapping_call(false, || unsafe {
+                MapViewOfFile3(
+                    slice.section.0,
+                    GetCurrentProcess(),
+                    base as *const c_void,
+                    (slice.index * PAGE) as u64,
+                    len,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            })
+        };
+        let mut view = MEMORY_MAPPED_VIEW_ADDRESS {
+            Value: std::ptr::null_mut(),
+        };
+        if physical.placeholders.exact(base, len) {
+            larp_gpu::mapping_note(4, 1);
+            view = replace();
+            if view.Value as usize != base {
+                larp_gpu::mapping_note(5, 1);
+                physical.placeholders.forget(base, len);
+            }
+        }
+        if view.Value as usize != base {
+            let split = larp_gpu::mapping_call_of(
+                larp_gpu::MappingCall::Split,
+                || unsafe {
+                    VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+                        != 0
+                },
+                |&split| split,
+            );
+            if split {
+                physical.placeholders.split(base, len);
+            }
+            view = replace();
+        }
+        if view.Value as usize != base && len > PAGE && join(physical, base, len) {
+            view = replace();
+        }
+        if view.Value as usize != base && len > PAGE {
+            larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
+            return (0..len / PAGE).all(|k| {
+                let slice = Slice {
+                    index: slice.index + k,
+                    section: slice.section.clone(),
+                };
+                map(physical, base + k * PAGE, PAGE, slice, fresh)
+            });
+        }
+        if view.Value as usize != base {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                error = %std::io::Error::last_os_error(),
+                "physical pages: mapping failed"
+            );
+            return false;
+        }
+        physical.placeholders.forget(base, len);
+        if !commit(base, len, &slice) {
+            if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0
+            {
+                physical.placeholders.one(base, len);
+            }
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mapped = larp_gpu::mapping_call(false, || unsafe {
+            libc::mmap(
+                base as *mut c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                slice.section.0,
+                (slice.index * PAGE) as libc::off_t,
+            )
+        });
+        if mapped == libc::MAP_FAILED || mapped as usize != base {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                error = %std::io::Error::last_os_error(),
+                "physical pages: mapping failed"
+            );
+            return false;
+        }
+        physical.placeholders.forget(base, len);
+    }
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
     if from < to {
         larp_gpu::title_memory_remapped(from, to - from);
     }
-    // What the range shows now: what the GPU side reads in place, and the
-    // addresses that show the same bytes (`larp_gpu` `titleviews`).
-    larp_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    larp_gpu::title_memory_view(
+        base,
+        len,
+        slice.section.0 as usize,
+        (slice.index * PAGE) as u64,
+    );
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
 }
 
-/// Commits the section pages a view shows, `slice` and those after it (once
-/// per page, whichever view: a page committed through one view is committed
-/// in the section, for all).
+#[cfg(windows)]
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
@@ -1207,7 +1358,6 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
         return true;
     }
-    // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
@@ -1220,7 +1370,6 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
             ..Default::default()
         };
-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
         let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
         larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
     } else {
@@ -1229,6 +1378,7 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     false
 }
 
+#[cfg(windows)]
 fn commit_limit_message(
     len: usize,
     error: &std::io::Error,
@@ -1315,7 +1465,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if gone_end < at + size {
             larp_gpu::title_memory_view_again(gone_end, at + size - gone_end);
         }
-        // SAFETY: a view we mapped; it becomes a placeholder again.
+        #[cfg(windows)]
         let unmapped = larp_gpu::mapping_call(true, || unsafe {
             UnmapViewOfFile2(
                 GetCurrentProcess(),
@@ -1323,11 +1473,20 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                     Value: at as *mut c_void,
                 },
                 MEM_PRESERVE_PLACEHOLDER,
-            )
+            ) != 0
         });
-        // A placeholder of exactly the view's range (what is mapped again
-        // of it below splits it).
-        if unmapped != 0 {
+        #[cfg(target_os = "linux")]
+        let unmapped = larp_gpu::mapping_call(true, || unsafe {
+            libc::mmap(
+                at as *mut c_void,
+                size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            ) != libc::MAP_FAILED
+        });
+        if unmapped {
             physical.placeholders.one(at, size);
         }
         larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
@@ -1369,20 +1528,14 @@ pub struct WorkingSet {
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+pub extern "win64" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: crate::os::mem::process_commit_bytes(),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
@@ -1412,7 +1565,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
 /// transfers involve tools memory, which a retail console has none of.
-pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
+pub extern "win64" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     const TITLE_TO_SYSTEM: u32 = 0;
     tracing::debug!(kind, size, "XMemTransferMemory: called");
     if size == 0 {

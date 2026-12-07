@@ -50,6 +50,7 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
@@ -329,6 +330,26 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "linux")]
+pub fn set_capture(hwnd: *mut std::ffi::c_void, capture: bool) {
+    let prev = CAPTURED.swap(capture, Ordering::Relaxed);
+    if prev == capture {
+        return;
+    }
+    let _ = larp_win32_linux::wsi_sdl3::set_relative_mouse_mode(hwnd as usize, capture);
+    if !capture {
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+        RAW_DX.store(0, Ordering::Relaxed);
+        RAW_DY.store(0, Ordering::Relaxed);
+        if let Ok(mut f) = LOOK_FILTER.lock() {
+            f.vx = 0.0;
+            f.vy = 0.0;
+            f.last = None;
+            f.last_motion = None;
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
@@ -595,6 +616,56 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         .iter()
         .filter(|(vk, _)| on(*vk) != 0.0)
         .fold(0u32, |all, (_, bit)| all | bit);
+
+    #[cfg(target_os = "linux")]
+    {
+        let (clicked_hwnd, active_hwnd, focus_lost, f10_pressed, wheel_y) =
+            larp_win32_linux::wsi_sdl3::take_mouse_events();
+        if focus_lost || f10_pressed {
+            set_capture(active_hwnd as *mut std::ffi::c_void, false);
+        } else if clicked_hwnd != 0
+            && !CAPTURED.load(Ordering::Relaxed)
+            && (controls_mode() == ControlsMode::Mnk
+                || !super::HOST_PAD_USED.load(Ordering::Relaxed))
+        {
+            set_capture(clicked_hwnd as *mut std::ffi::c_void, true);
+        }
+        let (_, _, dx, dy, sdl_mb) = larp_win32_linux::wsi_sdl3::mouse_snapshot();
+        if CAPTURED.load(Ordering::Relaxed) {
+            if dx != 0.0 {
+                RAW_DX.fetch_add(dx.round() as i32, Ordering::Relaxed);
+            }
+            if dy != 0.0 {
+                RAW_DY.fetch_add(dy.round() as i32, Ordering::Relaxed);
+            }
+            if wheel_y != 0.0 {
+                let delta = (wheel_y * 120.0).round() as i32;
+                let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
+                    -delta
+                } else {
+                    delta
+                };
+                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+            }
+        }
+        let mut mb = 0u32;
+        if sdl_mb & (1 << 0) != 0 {
+            mb |= MB_LEFT;
+        }
+        if sdl_mb & (1 << 2) != 0 {
+            mb |= MB_RIGHT;
+        }
+        if sdl_mb & (1 << 1) != 0 {
+            mb |= MB_MIDDLE;
+        }
+        if sdl_mb & (1 << 3) != 0 {
+            mb |= MB_X1;
+        }
+        if sdl_mb & (1 << 4) != 0 {
+            mb |= MB_X2;
+        }
+        MOUSE_BUTTONS.store(mb, Ordering::Relaxed);
+    }
 
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)

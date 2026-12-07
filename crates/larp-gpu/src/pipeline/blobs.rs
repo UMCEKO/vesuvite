@@ -38,13 +38,23 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
+#[cfg(windows)]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(target_os = "linux")]
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
+#[cfg(windows)]
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The cache's folder for pipelines: the entries in `blobs/` under it, the
@@ -54,6 +64,10 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps compiled pipelines and the lists of the title's creations in
 /// `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
+    #[cfg(target_os = "linux")]
+    if let Some(b) = crate::backend::backend() {
+        b.pipeline_cache_set_dir(&dir);
+    }
     let _ = DIR.set(dir);
 }
 
@@ -66,6 +80,7 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
+#[cfg(windows)]
 fn entries() -> Option<PathBuf> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
@@ -101,6 +116,7 @@ fn entries() -> Option<PathBuf> {
 /// 818 compute pipelines of one run were refused the blobs an earlier run
 /// of another interface key had written under their names, and compiled
 /// for 5 s each at the load.
+#[cfg(windows)]
 fn vkd3d_host() -> Option<&'static str> {
     static HOST: OnceLock<Option<String>> = OnceLock::new();
     HOST.get_or_init(|| {
@@ -154,30 +170,10 @@ pub(crate) fn save_created() {
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
 /// pipelines in the application's library.
+#[cfg(windows)]
 const APP_CACHE: &str = "pipeline_library_app_cache";
 
-/// Called before the host device is made: under Wine (vkd3d-proton), with
-/// pipelines kept on disk, asks vkd3d-proton to keep no cache of its own,
-/// so that a pipeline's cached blob holds what it is made from.
-///
-/// vkd3d-proton keeps a shader cache of its own (`vkd3d-proton.cache` in
-/// the working folder) and then gives the application a library of names
-/// only: it enforces `global_pipeline_cache` (`device_workarounds.c`,
-/// "shader_cache is used, global_pipeline_cache is enforced"), with which
-/// `CreatePipelineLibrary` stores neither the SPIR-V nor the driver's
-/// compiled pipeline (`d3d12_device_CreatePipelineLibrary`). Its own cache
-/// on an NVIDIA card holds shader module identifiers only (2,407 entries of
-/// 200 bytes in one), which answer only while the driver's cache
-/// still has the pipeline; else the DXIL is converted and compiled again.
-/// Measured offline under Proton on the RTX 5090 with the driver's cache
-/// off, 11 compute pipelines, made by one process and loaded by the next:
-/// as before, a library of 1,816 bytes and every load as slow as a compile
-/// (1.7-2.6 s for the 300 KB programs); with this option, 4.2 MB and each
-/// load 1-23 ms. A pipeline made without a library then has a
-/// `VkPipelineCache` of its own, and its cached blob holds that cache's
-/// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
-/// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
-/// device is made, from this process's environment.
+#[cfg(windows)]
 pub(crate) fn prepare_host() {
     if DIR.get().is_none() || !crate::host::on_wine() {
         return;
@@ -195,6 +191,13 @@ pub(crate) fn prepare_host() {
         config,
         "vkd3d-proton: keeps compiled pipelines in their cached blobs, not in a cache of its own"
     );
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_host() {
+    if let (Some(dir), Some(b)) = (DIR.get(), crate::backend::backend()) {
+        b.pipeline_cache_set_dir(dir);
+    }
 }
 
 /// Host pipelines made, and created from their blobs, since the start.
@@ -281,16 +284,18 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
 /// digits).
+#[cfg(windows)]
 fn path_of(dir: &Path, name: &str) -> PathBuf {
     let split = name.len().min(2);
     dir.join(&name[..split]).join(&name[split..])
 }
 
-/// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
-/// the first 16 bytes of its blake3 hash; the blob follows.
+#[cfg(windows)]
 const TAG: &[u8; 8] = b"VICBLOB1";
+#[cfg(windows)]
 const HEADER: usize = 8 + 8 + 16;
 
+#[cfg(windows)]
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
     header[..8].copy_from_slice(TAG);
@@ -327,6 +332,7 @@ pub(crate) fn passed_over() -> bool {
 
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
+#[cfg(windows)]
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
@@ -334,17 +340,14 @@ fn on_disk(name: &str) -> bool {
     entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
 }
 
-/// What [`read`] found for a pipeline.
+#[cfg(windows)]
 enum Found {
-    /// The host's blob.
     Blob(Arc<[u8]>),
-    /// No entry.
     Absent,
-    /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+#[cfg(windows)]
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
@@ -448,11 +451,10 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
+#[cfg(windows)]
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
-/// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned at once in every case.
+#[cfg(windows)]
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
@@ -555,16 +557,176 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
-/// What the writer is given.
+#[cfg(target_os = "linux")]
+const VK_CACHE_FILE: &str = "vk-pipeline-cache.bin";
+#[cfg(target_os = "linux")]
+const VK_WARMED_FILE: &str = "vk-warmed-names.txt";
+#[cfg(target_os = "linux")]
+static LINUX_WARMED: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static LINUX_WARMED_DIRTY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn vk_cache_valid(dir: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(dir.join(VK_CACHE_FILE)) else {
+        return false;
+    };
+    if file.metadata().is_err_and(|_| true) || file.metadata().is_ok_and(|m| m.len() <= 32) {
+        return false;
+    }
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr).is_ok() && u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) == 1
+}
+
+#[cfg(target_os = "linux")]
+fn load_warmed_names_from(dir: &Path, expected_build: &str) -> HashSet<String> {
+    let path = dir.join(VK_WARMED_FILE);
+    if !vk_cache_valid(dir) {
+        let _ = std::fs::remove_file(&path);
+        return HashSet::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return HashSet::new();
+    };
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        let _ = std::fs::remove_file(&path);
+        return HashSet::new();
+    };
+    if first.trim().strip_prefix("#build=") != Some(expected_build) {
+        let _ = std::fs::remove_file(&path);
+        return HashSet::new();
+    }
+    lines.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn save_warmed_names_to(dir: &Path, build_hex: &str, names: &HashSet<String>) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = dir.join(VK_WARMED_FILE);
+    if !vk_cache_valid(dir) {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("vk-warmed-names.{}.tmp", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        writer.write_all(b"#build=")?;
+        writer.write_all(build_hex.as_bytes())?;
+        writer.write_all(b"\n")?;
+        for name in names {
+            writer.write_all(name.as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+        drop(writer);
+        std::fs::rename(&tmp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+#[cfg(target_os = "linux")]
+fn linux_warmed() -> &'static RwLock<HashSet<String>> {
+    LINUX_WARMED.get_or_init(|| {
+        let build_hex = crate::shader_cache::build_hash_hex();
+        RwLock::new(DIR.get().map_or_else(HashSet::new, |d| load_warmed_names_from(d, build_hex)))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_on_disk(name: &str) -> bool {
+    linux_warmed().read().unwrap_or_else(|e| e.into_inner()).contains(name)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_key_warmed(key: &str) -> bool {
+    linux_on_disk(key)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_count_passed_over() {
+    PASSED_OVER.fetch_add(1, Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_note_warmed(name: &str) {
+    let set = linux_warmed();
+    if set.read().unwrap_or_else(|e| e.into_inner()).contains(name) {
+        return;
+    }
+    if set.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned()) {
+        LINUX_WARMED_DIRTY.store(true, Relaxed);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_note_key_warmed(key: &str) {
+    linux_note_warmed(key);
+    if MADE.fetch_add(1, Relaxed) & 255 == 0 {
+        save_soon();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn flush_linux_cache() {
+    if let Some(b) = crate::backend::backend() {
+        b.pipeline_cache_flush();
+    }
+    if !LINUX_WARMED_DIRTY.swap(false, Relaxed) {
+        return;
+    }
+    let Some(dir) = DIR.get() else { return };
+    let build_hex = crate::shader_cache::build_hash_hex();
+    let snapshot: HashSet<String> = linux_warmed().read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Err(e) = save_warmed_names_to(dir, build_hex, &snapshot) {
+        LINUX_WARMED_DIRTY.store(true, Relaxed);
+        tracing::warn!(error = %e, "pipeline blobs: failed to save vk-warmed-names.txt");
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pipeline(
+    name: &str,
+    kind: &str,
+    create: impl FnOnce() -> larp_gpu_abi::BackendResult<larp_gpu_abi::PipelineId>,
+) -> larp_gpu_abi::BackendResult<larp_gpu_abi::PipelineId> {
+    if WARMING.get().0 && linux_on_disk(name) {
+        WARMING.set((true, true));
+        PASSED_OVER.fetch_add(1, Relaxed);
+        return Err(larp_gpu_abi::BackendError::Other("passed over".into()));
+    }
+    let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+    let began = Instant::now();
+    let pso = {
+        let _call = call("make", name);
+        create()?
+    };
+    let elapsed = began.elapsed();
+    if elapsed.as_secs() >= 5 {
+        tracing::info!(ms = elapsed.as_millis() as u64, shader = %label_now(), "pipeline blobs: slow compile");
+    }
+    COUNTS.without[kind].add(elapsed);
+    MADE.fetch_add(1, Relaxed);
+    linux_note_warmed(name);
+    save_soon();
+    crate::host::trail(|| {
+        format!("pipeline blobs: made {} in {:.1} ms", label_now(), elapsed.as_secs_f64() * 1e3)
+    });
+    Ok(pso)
+}
+
 enum Job {
-    /// An entry: written unless one is there already, or over it
-    /// (`replace`: the one there was refused or damaged).
+    #[cfg(windows)]
     Entry { name: String, blob: Arc<[u8]>, replace: bool },
-    /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
-/// Hands `blob` to the writer.
+#[cfg(windows)]
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     QUEUED
         .lock()
@@ -577,7 +739,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     }
 }
 
-/// The entry named `name` is no longer in the queue.
+#[cfg(windows)]
 fn forget(name: &str) {
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         queued.remove(name);
@@ -585,26 +747,29 @@ fn forget(name: &str) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
+            #[cfg(windows)]
             unsafe {
                 use windows::Win32::System::Threading::*;
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
+            #[cfg(target_os = "linux")]
+            crate::os::set_below_normal_priority();
             for job in jobs {
                 match job {
+                    #[cfg(windows)]
                     Job::Entry { name, blob, replace } => {
                         write(&name, &blob, replace);
                         forget(&name);
                     }
                     Job::Created => {
                         save_created();
+                        #[cfg(target_os = "linux")]
+                        flush_linux_cache();
                         say("a save of the list");
                     }
                 }
@@ -623,8 +788,7 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
+#[cfg(windows)]
 fn write(name: &str, blob: &[u8], replace: bool) {
     let Some(dir) = entries() else { return };
     let _zone = larp_tracy::zone!("pipeline blob: write");
@@ -666,15 +830,25 @@ fn write(name: &str, blob: &[u8], replace: bool) {
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    #[cfg(windows)]
+    const INTERVAL_MS: u64 = 20_000;
+    #[cfg(target_os = "linux")]
+    const INTERVAL_MS: u64 = Duration::from_secs(60).as_millis() as u64;
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    let prev = LAST.load(Relaxed);
+    if now < prev + INTERVAL_MS {
         return;
     }
+    #[cfg(windows)]
     let written = COUNTS.written.load(Relaxed);
+    #[cfg(target_os = "linux")]
+    let written = MADE.load(Relaxed);
     if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
-    LAST.store(now, Relaxed);
+    if LAST.compare_exchange(prev, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
 }
@@ -686,6 +860,8 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    #[cfg(target_os = "linux")]
+    flush_linux_cache();
     say("the end");
 }
 
@@ -739,4 +915,93 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-blobs-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_valid_vk_cache(dir: &Path) {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(&32u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(dir.join(VK_CACHE_FILE), bytes).unwrap();
+    }
+
+    #[test]
+    fn warmed_names_round_trip_with_valid_vk_cache() {
+        let dir = test_dir("roundtrip");
+        write_valid_vk_cache(&dir);
+        let names: HashSet<String> = ["aaaa1111bbbb2222", "cccc3333dddd4444"].into_iter().map(str::to_owned).collect();
+        save_warmed_names_to(&dir, "build_v1", &names).unwrap();
+        assert!(dir.join(VK_WARMED_FILE).is_file());
+        assert!(!dir.join("vk-warmed-names.txt.tmp").exists());
+        let loaded = load_warmed_names_from(&dir, "build_v1");
+        assert_eq!(loaded, names);
+        assert!(load_warmed_names_from(&dir, "build_v2").is_empty());
+        assert!(!dir.join(VK_WARMED_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warmed_names_invalidated_when_vk_cache_missing_or_invalid() {
+        let dir = test_dir("invalidate");
+        std::fs::write(dir.join(VK_WARMED_FILE), "#build=b1\ndeadbeef01234567\n").unwrap();
+        assert!(load_warmed_names_from(&dir, "b1").is_empty());
+        assert!(!dir.join(VK_WARMED_FILE).exists());
+
+        std::fs::write(dir.join(VK_CACHE_FILE), vec![0u8; 16]).unwrap();
+        std::fs::write(dir.join(VK_WARMED_FILE), "#build=b1\ndeadbeef01234567\n").unwrap();
+        assert!(load_warmed_names_from(&dir, "b1").is_empty());
+        assert!(!dir.join(VK_WARMED_FILE).exists());
+
+        let mut bad_ver = vec![0u8; 64];
+        bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(dir.join(VK_CACHE_FILE), bad_ver).unwrap();
+        std::fs::write(dir.join(VK_WARMED_FILE), "#build=b1\ndeadbeef01234567\n").unwrap();
+        assert!(load_warmed_names_from(&dir, "b1").is_empty());
+        assert!(!dir.join(VK_WARMED_FILE).exists());
+
+        let names: HashSet<String> = ["should_not_write".to_owned()].into_iter().collect();
+        save_warmed_names_to(&dir, "b1", &names).unwrap();
+        assert!(!dir.join(VK_WARMED_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_pipeline_passed_over_when_warmed() {
+        let name = "compute_warm_skip_test_0001";
+        linux_note_warmed(name);
+        let before = PASSED_OVER.load(Relaxed);
+        let mut called = false;
+        let (res, passed) = unless_on_disk(true, || {
+            let r = pipeline(name, "compute", || {
+                called = true;
+                Ok(larp_gpu_abi::PipelineId::from_parts(1, 1))
+            });
+            assert!(passed_over());
+            r
+        });
+        assert!(res.is_err());
+        assert!(passed);
+        assert!(!called);
+        assert!(PASSED_OVER.load(Relaxed) > before);
+
+        let (res2, passed2) = unless_on_disk(false, || {
+            pipeline(name, "compute", || {
+                called = true;
+                Ok(larp_gpu_abi::PipelineId::from_parts(1, 1))
+            })
+        });
+        assert!(res2.is_ok());
+        assert!(!passed2);
+        assert!(called);
+    }
 }

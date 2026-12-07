@@ -29,13 +29,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+#[cfg(windows)]
 use crate::descriptor::View;
+#[cfg(windows)]
 use crate::host::HostList;
+#[cfg(windows)]
 use crate::object::This;
+#[cfg(windows)]
 use crate::pipeline::host::HostPipeline;
+
+#[cfg(windows)]
+type HostBuf = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostBuf = larp_gpu_abi::BufferId;
 
 /// Placed footprints start on 512 bytes.
 const ALIGN: u64 = 512;
@@ -192,6 +203,7 @@ pub fn on() -> bool {
 
 /// The watched entry a stage of `p` matches first, and whether any entry it
 /// matches wants textures.
+#[cfg(windows)]
 fn watched(p: &HostPipeline) -> Option<(usize, bool)> {
     let c = config()?;
     let mut found = None;
@@ -383,7 +395,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // The card's side: the ring and the pool
 
 struct Ring {
-    buffer: ID3D12Resource,
+    buffer: HostBuf,
     cap: u64,
     head: u64,
 }
@@ -400,7 +412,7 @@ struct Entry {
 }
 
 struct Chunk {
-    buffer: ID3D12Resource,
+    buffer: HostBuf,
     used: u64,
     /// Taken from the free chunks, and not given back yet.
     busy: bool,
@@ -459,6 +471,7 @@ fn seal(a: &mut Alloc) {
     }
 }
 
+#[cfg(windows)]
 fn buffer(kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
@@ -478,15 +491,62 @@ fn buffer(kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Opt
     made.inspect(|b| crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, b))
 }
 
-/// Room for `len` bytes of a copy recorded at `record_frame`: the
-/// buffer and the byte the copy goes to, and where that is.
+#[cfg(windows)]
+fn make_ring_buffer(size: u64) -> Option<HostBuf> {
+    buffer(D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON)
+}
+
+#[cfg(target_os = "linux")]
+fn make_ring_buffer(size: u64) -> Option<HostBuf> {
+    crate::backend::backend()?
+        .create_buffer(larp_gpu_abi::MemoryKind::Card, larp_gpu_abi::MemoryPool::Diagnostics, size, false, false)
+        .ok()
+}
+
+#[cfg(windows)]
+fn make_readback_buffer(size: u64) -> Option<HostBuf> {
+    buffer(D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST)
+}
+
+#[cfg(target_os = "linux")]
+fn make_readback_buffer(size: u64) -> Option<HostBuf> {
+    crate::backend::backend()?
+        .create_buffer(larp_gpu_abi::MemoryKind::ReadBack, larp_gpu_abi::MemoryPool::Diagnostics, size, false, false)
+        .ok()
+}
+
+#[cfg(windows)]
+fn with_mapped_read(buffer: &HostBuf, len: usize, f: impl FnOnce(&[u8])) -> bool {
+    let mut data = std::ptr::null_mut();
+    let range = D3D12_RANGE { Begin: 0, End: len };
+    // SAFETY: a read-back buffer whose copies have run.
+    let mapped = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
+    if mapped {
+        // SAFETY: mapped for len bytes above.
+        f(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) });
+        // SAFETY: mapped above; nothing written.
+        unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+    }
+    mapped
+}
+
+#[cfg(target_os = "linux")]
+fn with_mapped_read(buffer: &HostBuf, len: usize, f: impl FnOnce(&[u8])) -> bool {
+    let Some(backend) = crate::backend::backend() else { return false };
+    let Some(data) = backend.buffer_mapped_ptr(*buffer) else { return false };
+    // SAFETY: persistent read-back mapping spans at least len bytes and copies have completed.
+    f(unsafe { std::slice::from_raw_parts(data, len) });
+    true
+}
+
+#[allow(dead_code)]
 fn alloc(
     a: &mut Alloc,
     len: u64,
     record_frame: u64,
     tail: String,
     head: Option<[u32; 5]>,
-) -> Result<(ID3D12Resource, u64, Dest), &'static str> {
+) -> Result<(HostBuf, u64, Dest), &'static str> {
     let c = config().ok_or("off")?;
     if a.frozen {
         return Err("the ring was being saved");
@@ -527,7 +587,7 @@ fn alloc(
         return Ok((ch.buffer.clone(), offset, Dest::Pool { chunk: i, offset }));
     }
     if a.ring.is_none() && !a.ring_failed {
-        a.ring = buffer(D3D12_HEAP_TYPE_DEFAULT, c.ring, D3D12_RESOURCE_STATE_COMMON).map(|buffer| Ring { buffer, cap: c.ring, head: 0 });
+        a.ring = make_ring_buffer(c.ring).map(|buffer| Ring { buffer, cap: c.ring, head: 0 });
         a.ring_failed = a.ring.is_none();
         if a.ring_failed {
             tracing::warn!("pass recorder: no ring of {} MiB on the card; nothing is recorded into it", c.ring >> 20);
@@ -562,8 +622,7 @@ fn drop_frame(a: &mut Alloc, record_frame: u64) {
 // ----------------------------------------------------------------------------
 // Recording, on the title's recording threads
 
-/// A view a table of the bound pipeline names: the stage, root parameter,
-/// entry and the title's record.
+#[cfg(windows)]
 pub(crate) struct Named {
     pub(crate) stage: &'static str,
     pub(crate) slot: u8,
@@ -571,7 +630,7 @@ pub(crate) struct Named {
     pub(crate) view: View,
 }
 
-/// What [`after`] copies of an execution [`before`] took.
+#[cfg(windows)]
 pub(crate) struct Token {
     list: u64,
     id: u64,
@@ -579,8 +638,7 @@ pub(crate) struct Token {
     outputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)>,
 }
 
-/// The texture a view shows: the title's resource and whether it is
-/// unordered access.
+#[cfg(windows)]
 fn texture_of(view: &View) -> Option<(usize, bool)> {
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -592,8 +650,7 @@ fn texture_of(view: &View) -> Option<(usize, bool)> {
     }
 }
 
-/// The host texture a use of title texture `resource` reaches: the colour
-/// twin for unordered access to a depth texture.
+#[cfg(windows)]
 fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostTexture>> {
     const DEPTH_STENCIL: u32 = 0x2;
     let copy = crate::resource::host_copy_made(resource as This)?;
@@ -606,10 +663,7 @@ fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostT
     Some(copy)
 }
 
-/// Before an execution of `p` on `list` (`what`: the command and its
-/// counts as recorded), with the views its tables name (`views`), its
-/// render targets and its depth target (and whether it writes it). Records
-/// what it reads; [`after`] what it wrote.
+#[cfg(windows)]
 pub(crate) fn before(
     list: &HostList,
     p: &HostPipeline,
@@ -724,6 +778,7 @@ pub(crate) fn before(
 /// and no constants. A texture a watched execution reads may have been
 /// written by none of them: a clear between two of them is the write the
 /// copies cannot show, and its line places it.
+#[cfg(windows)]
 pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> String) {
     if config().is_none() {
         return;
@@ -751,6 +806,7 @@ pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> Str
 }
 
 /// After the execution [`before`] gave `token` for: copies of what it wrote.
+#[cfg(windows)]
 pub(crate) fn after(list: &HostList, token: Option<Token>) {
     let Some(token) = token else { return };
     let Some(c) = config() else { return };
@@ -799,6 +855,7 @@ fn crop_box(c: &Config, w: u32, h: u32, block: bool, depth_stencil: bool) -> [u3
 /// Records a copy of subresource 0 of `tex` (in the layout the list's last
 /// use of it needs, `crate::barriers::read_first`) on `list`, into the
 /// ring or the pool.
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn texture(
     list: &HostList,
@@ -972,6 +1029,7 @@ fn texture(
 /// A table's constant view of `size` bytes at `address`: the title's bytes
 /// now, and the card's as the execution reads them if the view is in the
 /// fed heap (a copy on the list, behind a wait for everything before it).
+#[cfg(windows)]
 fn constants(list: &HostList, c: &Config, exec: &mut Exec, place: String, address: u64, size: u32, waited: &mut bool) {
     let fits = with_alloc(|a| {
         frame_turn(a, exec.record_frame);
@@ -1001,6 +1059,7 @@ fn constants(list: &HostList, c: &Config, exec: &mut Exec, place: String, addres
     exec.consts.push(ConstRange { place, address, size: kept, view: size, bind, submit: None, card });
 }
 
+#[cfg(windows)]
 fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32, waited: &mut bool) -> Result<Dest, &'static str> {
     if len == 0 {
         return Err("no bytes");
@@ -1031,7 +1090,43 @@ static IN_SUBMISSION: Mutex<(u64, u32)> = Mutex::new((0, 0));
 
 /// At the submission of `list` (its steps, `crate::host`): its watched
 /// executions get their submission and frame, their constants' bytes now.
+#[cfg(windows)]
 pub(crate) fn submitted(list: &HostList) {
+    submitted_list_id(list.id());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn submitted(list_id: u64) {
+    submitted_list_id(list_id);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clear(list_id: u64, resource: usize, what: impl FnOnce() -> String) {
+    if config().is_none() {
+        return;
+    }
+    let mut exec = Exec {
+        id: NEXT.fetch_add(1, Relaxed),
+        program: format!("clear:{resource:#x}"),
+        what: what(),
+        list: list_id,
+        pos: 0,
+        record_frame: crate::queue::presented() + 1,
+        toggle: TOGGLE.load(Relaxed),
+        submission: 0,
+        in_submission: 0,
+        frame: 0,
+        full: true,
+        copies: Vec::new(),
+        consts: Vec::new(),
+    };
+    let mut pending = lock(&PENDING);
+    let execs = pending.get_or_insert_with(HashMap::new).entry(list_id).or_default();
+    exec.pos = execs.len() as u32;
+    execs.push(exec);
+}
+
+fn submitted_list_id(list_id: u64) {
     if !on() {
         return;
     }
@@ -1044,7 +1139,7 @@ pub(crate) fn submitted(list: &HostList) {
         s.1 += 1;
         s.1 - 1
     };
-    let Some(mut execs) = lock(&PENDING).as_mut().and_then(|p| p.remove(&list.id())) else {
+    let Some(mut execs) = lock(&PENDING).as_mut().and_then(|p| p.remove(&list_id)) else {
         return;
     };
     let frame = crate::queue::presented() + 1;
@@ -1337,7 +1432,7 @@ fn write_chunks() {
     static PACKS: AtomicU64 = AtomicU64::new(0);
     let finished = crate::host::finished();
     let now = crate::queue::presented();
-    let ready: Vec<(usize, ID3D12Resource, u64, Vec<Entry>)> = with_alloc(|a| {
+    let ready: Vec<(usize, HostBuf, u64, Vec<Entry>)> = with_alloc(|a| {
         let mut ready = Vec::new();
         for (i, ch) in a.chunks.iter_mut().enumerate() {
             let Some(sealed) = ch.sealed else { continue };
@@ -1355,37 +1450,34 @@ fn write_chunks() {
         ready
     });
     for (i, buffer, used, entries) in ready {
-        let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: used as usize };
-        // SAFETY: a read-back buffer whose copies have run.
-        let mapped = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
         let pack = format!("pack-{}.bin", PACKS.fetch_add(1, Relaxed));
-        let mut lines = String::new();
-        let mut folder = None;
-        for e in &entries {
-            match (&e.path, mapped && !e.dropped && e.ordinal.is_some_and(|o| o <= finished)) {
-                (Some(path), true) => {
-                    let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                    let _ = write!(lines, "{name} {pack} {} {}", e.offset, e.len);
-                    for w in e.head.iter().flatten() {
-                        let _ = write!(lines, " {w}");
+        let mapped = with_mapped_read(&buffer, used as usize, |bytes| {
+            let mut lines = String::new();
+            let mut folder = None;
+            for e in &entries {
+                match (&e.path, !e.dropped && e.ordinal.is_some_and(|o| o <= finished)) {
+                    (Some(path), true) => {
+                        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                        let _ = write!(lines, "{name} {pack} {} {}", e.offset, e.len);
+                        for w in e.head.iter().flatten() {
+                            let _ = write!(lines, " {w}");
+                        }
+                        lines.push('\n');
+                        folder = folder.or(path.parent());
                     }
-                    lines.push('\n');
-                    folder = folder.or(path.parent());
+                    _ => add(at::LOST, u64::from(!e.dropped)),
                 }
-                _ => add(at::LOST, u64::from(!e.dropped)),
             }
-        }
-        if let Some(folder) = folder {
-            // SAFETY: the mapped range (a line was written only if mapped).
-            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), used as usize) };
-            if write_file(&folder.join(&pack), None, bytes) > 0 {
+            if let Some(folder) = folder
+                && write_file(&folder.join(&pack), None, bytes) > 0
+            {
                 append(&folder.join("packs.txt"), &lines);
             }
-        }
-        if mapped {
-            // SAFETY: mapped above; nothing written.
-            unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        });
+        if !mapped {
+            for e in &entries {
+                add(at::LOST, u64::from(!e.dropped));
+            }
         }
         with_alloc(|a| {
             let ch = &mut a.chunks[i];
@@ -1397,15 +1489,23 @@ fn write_chunks() {
 // ----------------------------------------------------------------------------
 // The ring's save
 
-/// The list a save reads the ring back with, and the read-back buffer.
+#[cfg(windows)]
 struct Saver {
     list: HostList,
     staging: ID3D12Resource,
 }
 
-// SAFETY: the host's objects are free-threaded (as `crate::host::Host`'s,
-// which holds lists likewise); the list is used under the lock alone.
+#[cfg(windows)]
+// SAFETY: the host's objects are free-threaded; the list is used under the lock alone.
 unsafe impl Send for Saver {}
+
+#[cfg(target_os = "linux")]
+struct Saver {
+    cmd: larp_gpu_abi::CmdListHandle,
+    fence: larp_gpu_abi::FenceHandle,
+    fence_val: u64,
+    staging: larp_gpu_abi::BufferId,
+}
 
 static SAVER: Mutex<Option<Saver>> = Mutex::new(None);
 
@@ -1480,6 +1580,7 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
 /// Reads `reads` back from `ring` in batches through the read-back buffer,
 /// each batch a list run and waited for; hands the bytes to the writer.
 /// The copies read back.
+#[cfg(windows)]
 fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]>)]) -> usize {
     let Some(host) = crate::host::host() else { return 0 };
     let mut saver = lock(&SAVER);
@@ -1538,6 +1639,78 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             }
             // SAFETY: mapped above; nothing written.
             unsafe { into.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        }
+        i = end;
+    }
+    done
+}
+
+#[cfg(target_os = "linux")]
+fn read_back(ring: &larp_gpu_abi::BufferId, reads: &[(u64, u64, PathBuf, Option<[u32; 5]>)]) -> usize {
+    use larp_gpu_abi::QueueKind;
+    let Some(backend) = crate::backend::backend() else { return 0 };
+    let mut saver = lock(&SAVER);
+    if saver.is_none() {
+        let cmd = backend.create_cmd_list(QueueKind::Graphics, false).ok();
+        let fence = backend.create_fence(0).ok();
+        let staging = make_readback_buffer(STAGING);
+        if let (Some(cmd), Some(fence), Some(staging)) = (cmd, fence, staging) {
+            *saver = Some(Saver { cmd, fence, fence_val: 0, staging });
+        }
+    }
+    let Some(s) = saver.as_mut() else {
+        tracing::warn!("pass recorder: no list or read-back buffer for a save");
+        return 0;
+    };
+    let mut done = 0;
+    let mut i = 0;
+    while i < reads.len() {
+        let mut end = i;
+        let mut used = 0u64;
+        while end < reads.len() && used.next_multiple_of(ALIGN) + reads[end].1 <= STAGING {
+            used = used.next_multiple_of(ALIGN) + reads[end].1;
+            end += 1;
+        }
+        let own = (end == i).then(|| make_readback_buffer(reads[i].1)).flatten();
+        if end == i {
+            end = i + 1;
+            if own.is_none() {
+                i = end;
+                continue;
+            }
+        }
+        let into = own.unwrap_or(s.staging);
+        if backend.open_cmd_list(s.cmd).is_err() {
+            if let Some(buf) = own {
+                backend.destroy_buffer(buf);
+            }
+            break;
+        }
+        let mut at = Vec::with_capacity(end - i);
+        let mut offset = 0u64;
+        for r in &reads[i..end] {
+            offset = offset.next_multiple_of(ALIGN);
+            backend.cmd_copy_buffer_region(s.cmd, into, offset, *ring, r.0, r.1);
+            at.push(offset);
+            offset += r.1;
+        }
+        if backend.close_cmd_list(s.cmd).is_ok() {
+            s.fence_val += 1;
+            let val = s.fence_val;
+            if backend.queue_submit(QueueKind::Graphics, &[s.cmd], &[], &[(s.fence, val)]).is_ok()
+                && backend.fence_wait_cpu(s.fence, val, u64::MAX).is_ok()
+            {
+                with_mapped_read(&into, offset as usize, |bytes| {
+                    for (r, &o) in reads[i..end].iter().zip(&at) {
+                        let slice = bytes[o as usize..o as usize + r.1 as usize].to_vec();
+                        send(Job::Write(r.2.clone(), r.3, slice));
+                        done += 1;
+                    }
+                });
+            }
+        }
+        if let Some(buf) = own {
+            backend.destroy_buffer(buf);
         }
         i = end;
     }
@@ -1721,7 +1894,7 @@ fn toggle_on(c: &Config, frame: u64) {
     let made = with_alloc(|a| {
         let want = (c.pool / c.chunk).max(2) as usize;
         while a.chunks.len() < want {
-            match buffer(D3D12_HEAP_TYPE_READBACK, c.chunk, D3D12_RESOURCE_STATE_COPY_DEST) {
+            match make_readback_buffer(c.chunk) {
                 Some(buffer) => a.chunks.push(Chunk { buffer, used: 0, busy: false, sealed: None, writing: false, entries: Vec::new() }),
                 None => break,
             }
@@ -1792,7 +1965,7 @@ fn close_toggle_frames(upto: u64) {
 // The flash detector
 
 struct Slot {
-    buffer: ID3D12Resource,
+    buffer: HostBuf,
     bytes: u64,
     frame: u64,
     /// The submission that copies the rows (0: not sent yet).
@@ -1829,6 +2002,7 @@ fn bytes_per_texel(format: u32) -> Option<u64> {
 /// In the host's present list, with `texture` (the presented picture)
 /// where a copy reads it: every Nth row copied into a read-back slot.
 /// Whether it was.
+#[cfg(windows)]
 pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, frame: u64) -> bool {
     if !config().is_some_and(|c| c.flash) {
         return false;
@@ -1909,6 +2083,76 @@ pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, f
     true
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn rows(cmd: larp_gpu_abi::CmdListHandle, image: larp_gpu_abi::ImageId, frame: u64) -> bool {
+    use larp_gpu_abi::{Box3d, PlacedSubresourceFootprint, SubresourceFootprint, TextureCopyLocation};
+    if !config().is_some_and(|c| c.flash) {
+        return false;
+    }
+    let Some(backend) = crate::backend::backend() else { return false };
+    let d = backend.image_desc(image);
+    let format = d.format.0;
+    let mut guard = lock(&ROWS);
+    let r = guard.get_or_insert_with(Rows::default);
+    r.last = None;
+    let Some(bpp) = bytes_per_texel(format) else {
+        if !r.said {
+            r.said = true;
+            tracing::warn!(format, "pass recorder: the flash detector does not read this presented format; it is off");
+        }
+        return false;
+    };
+    let (width, height) = (d.width as u32, d.height);
+    if height < FLASH_ROWS {
+        return false;
+    }
+    let stride = (u64::from(width) * bpp).next_multiple_of(ALIGN);
+    let bytes = stride * u64::from(FLASH_ROWS);
+    let fitting = r.slots.iter().position(|s| !s.pending && s.bytes >= bytes);
+    let at = match fitting {
+        Some(at) => at,
+        None => {
+            let room = if r.slots.len() < SLOTS { Some(r.slots.len()) } else { r.slots.iter().position(|s| !s.pending) };
+            let Some(room) = room else {
+                add(at::ROWS_BUSY, 1);
+                return false;
+            };
+            let Some(buffer) = make_readback_buffer(bytes) else { return false };
+            let slot = Slot { buffer, bytes, frame, ordinal: 0, pending: false, width, format, stride };
+            if room == r.slots.len() {
+                r.slots.push(slot);
+            } else {
+                r.slots[room] = slot;
+            }
+            room
+        }
+    };
+    let s = &mut r.slots[at];
+    (s.frame, s.ordinal, s.pending, s.width, s.format, s.stride) = (frame, 0, true, width, format, stride);
+    for i in 0..FLASH_ROWS {
+        let y = (2 * i + 1) * height / (2 * FLASH_ROWS);
+        let to = TextureCopyLocation::PlacedFootprint {
+            buffer: s.buffer,
+            footprint: PlacedSubresourceFootprint {
+                offset: stride * u64::from(i),
+                footprint: SubresourceFootprint {
+                    format: d.format,
+                    width,
+                    height: 1,
+                    depth: 1,
+                    row_pitch: stride as u32,
+                },
+            },
+        };
+        let from = TextureCopyLocation::SubresourceIndex { image, subresource: 0 };
+        let row = Box3d { left: 0, top: y, front: 0, right: width, bottom: y + 1, back: 1 };
+        backend.cmd_copy_texture_region(cmd, &to, [0, 0, 0], &from, Some(row));
+    }
+    r.last = Some(at);
+    add(at::ROWS, 1);
+    true
+}
+
 /// The present list [`rows`] recorded into was sent: `flown`, the
 /// submission it flies as, or 0 if it was run and waited for.
 pub(crate) fn rows_sent(recorded: bool, flown: u64) {
@@ -1961,30 +2205,27 @@ fn flash_poll() -> Option<(u64, u32, f32)> {
     for s in r.slots.iter_mut().filter(|s| s.pending && s.ordinal != 0 && s.ordinal <= finished) {
         s.pending = false;
         let Some(bpp) = bytes_per_texel(s.format) else { continue };
-        let mut data = std::ptr::null_mut();
         let len = s.stride * u64::from(FLASH_ROWS);
-        let range = D3D12_RANGE { Begin: 0, End: len as usize };
-        // SAFETY: the copy has run; the mapping spans the rows.
-        if unsafe { s.buffer.Map(0, Some(&range), Some(&mut data)) }.is_err() || data.is_null() {
-            continue;
-        }
-        // SAFETY: mapped above.
-        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
-        let columns = FLASH_COLUMNS as usize;
-        let bands = (FLASH_ROWS / 4) as usize;
-        let mut sums = vec![0f32; bands * columns];
-        let mut counts = vec![0u32; bands * columns];
-        for row in 0..FLASH_ROWS as usize {
-            let line = &bytes[row * s.stride as usize..];
-            for x in 0..s.width as usize {
-                let b = (row / 4) * columns + x * columns / s.width as usize;
-                sums[b] += luma(s.format, &line[x * bpp as usize..][..bpp as usize]);
-                counts[b] += 1;
+        let (frame, width, format, stride) = (s.frame, s.width, s.format, s.stride);
+        let mut means_out = None;
+        with_mapped_read(&s.buffer, len as usize, |bytes| {
+            let columns = FLASH_COLUMNS as usize;
+            let bands = (FLASH_ROWS / 4) as usize;
+            let mut sums = vec![0f32; bands * columns];
+            let mut counts = vec![0u32; bands * columns];
+            for row in 0..FLASH_ROWS as usize {
+                let line = &bytes[row * stride as usize..];
+                for x in 0..width as usize {
+                    let b = (row / 4) * columns + x * columns / width as usize;
+                    sums[b] += luma(format, &line[x * bpp as usize..][..bpp as usize]);
+                    counts[b] += 1;
+                }
             }
+            means_out = Some(sums.iter().zip(&counts).map(|(s, &n)| s / n.max(1) as f32).collect());
+        });
+        if let Some(means) = means_out {
+            read.push((frame, means));
         }
-        // SAFETY: mapped above; nothing written.
-        unsafe { s.buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
-        read.push((s.frame, sums.iter().zip(&counts).map(|(s, &n)| s / n.max(1) as f32).collect()));
     }
     read.sort_by_key(|r| r.0);
     let mut found = None;

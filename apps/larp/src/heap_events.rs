@@ -176,9 +176,9 @@ impl Marks {
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
 /// mark. Then the function.
-extern "system" fn written_back(address: usize, len: usize) -> u64 {
+extern "win64" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    let original: extern "win64" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
@@ -202,9 +202,9 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
 /// ranges of heaps 1 to 3 that the job did not write back (from its mark,
 /// or from the base without one, to the bottom cursor), the buffers of
 /// heaps 4 and 5 as the card's own, the transient pool, and the flip.
-extern "system" fn flipping() -> u64 {
+extern "win64" fn flipping() -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn() -> u64 = unsafe { original(FLIP) };
+    let original: extern "win64" fn() -> u64 = unsafe { original(FLIP) };
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
     if !heapfeed::on() {
@@ -628,9 +628,9 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
 /// this thread is in reports its context's kept page; the batch's freed
 /// pages are final, and the pages its context retired and still holds
 /// ([`enqueue_pages`]); then the function.
-extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
+extern "win64" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_LISTS) };
+    let original: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_LISTS) };
     if !heapfeed::on() {
         return original(batch, b, c);
     }
@@ -646,9 +646,9 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
 
 /// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
 /// batch's freed pages are final; then the function.
-extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
+extern "win64" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
+    let original: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
     if !heapfeed::on() {
         return original(queue, batch, c);
     }
@@ -663,9 +663,9 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
 /// pages on the batch's freed chains go back to the free list unexecuted;
 /// nothing goes up (no list reads them), and their marks are forgotten so
 /// that none outlives the release. Then the function.
-extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
+extern "win64" fn discarding(queue: usize, batch: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(DISCARD_BATCH) };
+    let original: extern "win64" fn(usize, usize) -> u64 = unsafe { original(DISCARD_BATCH) };
     if !heapfeed::on() {
         return original(queue, batch);
     }
@@ -685,9 +685,9 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
 /// In place of `gctx_kick_q(cmdbuf, &token, ctx)`: the kick is noted on
 /// this thread for the nested `frame_gpuqueue_enqueue_lists`, which
 /// reports the kept page after the close and the trim; then the function.
-extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
+extern "win64" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(KICK) };
+    let original: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { original(KICK) };
     if !heapfeed::on() {
         return original(cmdbuf, token, ctx);
     }
@@ -699,9 +699,9 @@ extern "system" fn kicking(cmdbuf: usize, token: usize, ctx: usize) -> u64 {
 
 /// In place of `gctx_end_phase_submit(ctx)`: when the context's flag says
 /// it enqueues, as [`kicking`] for its page state; then the function.
-extern "system" fn phase_submitting(ctx: usize) -> u64 {
+extern "win64" fn phase_submitting(ctx: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(END_PHASE_SUBMIT) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { original(END_PHASE_SUBMIT) };
     if !heapfeed::on() {
         return original(ctx);
     }
@@ -722,9 +722,9 @@ extern "system" fn phase_submitting(ctx: usize) -> u64 {
 /// thread before the function returns); then the function, and if the
 /// cursor fell beyond the trim meanwhile on the same page, those bytes too,
 /// counted, with the mark lowered to the cursor.
-extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u64 {
+extern "win64" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(KICK_ASYNC) };
+    let original: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { original(KICK_ASYNC) };
     if !heapfeed::on() {
         return original(cmdbuf, token, cctx);
     }
@@ -945,9 +945,9 @@ fn material_written(material: usize, blocks: bool, table: bool) {
 
 /// In place of `gbuf_material_cb_instances_create_q(material)`: the
 /// function, then every block and the table.
-extern "system" fn material_created(material: usize) -> u64 {
+extern "win64" fn material_created(material: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(MATERIAL_CREATE) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { original(MATERIAL_CREATE) };
     if !heapfeed::on() {
         return original(material);
     }
@@ -961,9 +961,9 @@ extern "system" fn material_created(material: usize) -> u64 {
 /// the function, which may have replaced it); parameter 0 writes nothing.
 /// A setter in flight ([`Setting`]) from before the function to after the
 /// block.
-extern "system" fn material_param_set(material: usize, param: usize, source: usize, size: usize) -> u64 {
+extern "win64" fn material_param_set(material: usize, param: usize, source: usize, size: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { original(MATERIAL_SET_PARAM) };
+    let original: extern "win64" fn(usize, usize, usize, usize) -> u64 = unsafe { original(MATERIAL_SET_PARAM) };
     if !heapfeed::on() {
         return original(material, param, source, size);
     }
@@ -994,9 +994,9 @@ extern "system" fn material_param_set(material: usize, param: usize, source: usi
 /// In place of `gbuf_material_copy_param_q(material, param, source, source
 /// param)`: the function, then, for a constant parameter, its block, which
 /// the function wrote whole in place whatever the instance's stamp.
-extern "system" fn material_param_copied(material: usize, param: usize, source: usize, source_param: usize) -> u64 {
+extern "win64" fn material_param_copied(material: usize, param: usize, source: usize, source_param: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { original(MATERIAL_COPY_PARAM) };
+    let original: extern "win64" fn(usize, usize, usize, usize) -> u64 = unsafe { original(MATERIAL_COPY_PARAM) };
     if !heapfeed::on() {
         return original(material, param, source, source_param);
     }
@@ -1028,9 +1028,9 @@ extern "system" fn material_param_copied(material: usize, param: usize, source: 
 /// In place of `gbuf_material_set_texture_index_q(material, slot)`: the
 /// function, then the table; its value passed back. A setter in flight
 /// ([`Setting`]) from before the function to after the table.
-extern "system" fn material_texture_set(material: usize, slot: usize) -> u64 {
+extern "win64" fn material_texture_set(material: usize, slot: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(MATERIAL_SET_TEXTURE) };
+    let original: extern "win64" fn(usize, usize) -> u64 = unsafe { original(MATERIAL_SET_TEXTURE) };
     if !heapfeed::on() {
         return original(material, slot);
     }
@@ -1044,9 +1044,9 @@ extern "system" fn material_texture_set(material: usize, slot: usize) -> u64 {
 /// In place of `gbuf_material_rebuild_texture_indices_q(material)`: the
 /// function, then the table. A setter in flight ([`Setting`]) from before
 /// the function to after the table.
-extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
+extern "win64" fn material_textures_rebuilt(material: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(MATERIAL_REBUILD_TEXTURES) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { original(MATERIAL_REBUILD_TEXTURES) };
     if !heapfeed::on() {
         return original(material);
     }
@@ -1070,9 +1070,9 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// (the title's stores and loads keep their order on x86-64, and the entry
 /// is a locked instruction). Once per draw: a load per named handle when
 /// there is nothing to copy, the fence, and a load of the count.
-extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
+extern "win64" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
+    let original: extern "win64" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }
@@ -1145,9 +1145,9 @@ unsafe fn table_looked(place: usize, material: usize, of: &Instances) {
 /// Diagnostics, in place of the hit records' builder `sub_144EE0570`: the
 /// function, then the material's table when the record names it.
 #[cfg(feature = "diagnostics")]
-extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> u64 {
+extern "win64" fn hit_record_built(geometry: usize, record: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, usize, usize, usize, usize) -> u64 = unsafe { original(HIT_RECORD) };
+    let original: extern "win64" fn(usize, usize, usize, usize, usize, usize) -> u64 = unsafe { original(HIT_RECORD) };
     let result = original(geometry, record, a3, a4, a5, a6);
     if let Some((t, _)) = TABLE.get()
         && geometry != 0
@@ -1171,9 +1171,9 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
-extern "system" fn record_rebuilt(set: usize) -> u64 {
+extern "win64" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };
     if !heapfeed::on() {
         return original(set);
     }
@@ -1205,9 +1205,9 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the
 /// stack, passed on there): the function, then the item's 92-byte draw
 /// record, which it writes on every path after its write-backs.
-extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
+extern "win64" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize, u64, u64, u64) -> u64 = unsafe { original(DRAWPACKET_BUILD) };
+    let original: extern "win64" fn(usize, usize, u64, u64, u64) -> u64 = unsafe { original(DRAWPACKET_BUILD) };
     if !heapfeed::on() {
         return original(item, model, a, b, e);
     }
@@ -1256,9 +1256,9 @@ unsafe fn view_item(t: &HeapEvents, entity: usize, view: u32) -> usize {
 /// the per-LOD instance lists of the items it filled, final now: the items
 /// of the view's CPU-path entities, each list whole (as many entries as the
 /// item's draw record says; the function fills a part).
-extern "system" fn view_finished(vis: usize) -> u64 {
+extern "win64" fn view_finished(vis: usize) -> u64 {
     // SAFETY: the function as it was.
-    let original: extern "system" fn(usize) -> u64 = unsafe { original(VIEW_FINISH) };
+    let original: extern "win64" fn(usize) -> u64 = unsafe { original(VIEW_FINISH) };
     if !heapfeed::on() {
         return original(vis);
     }

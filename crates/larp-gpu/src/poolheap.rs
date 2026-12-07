@@ -60,6 +60,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{HeapId, MemoryKind, MemoryPool, ResourceDesc, SampleDesc};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
@@ -67,6 +70,16 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
     ID3D12Resource,
 };
+
+#[cfg(windows)]
+type Desc = D3D12_RESOURCE_DESC;
+#[cfg(target_os = "linux")]
+type Desc = ResourceDesc;
+
+#[cfg(windows)]
+type HostHeap = ID3D12Heap;
+#[cfg(target_os = "linux")]
+type HostHeap = HeapId;
 
 const PAGE: usize = 64 << 10;
 
@@ -80,7 +93,7 @@ struct Member {
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
     /// the formats a texture's host copy is made castable to
     /// (`crate::formatviews::casts_for`).
-    desc: D3D12_RESOURCE_DESC,
+    desc: Desc,
     casts: Box<[u32]>,
 }
 
@@ -88,7 +101,7 @@ struct Member {
 struct Place {
     heap: usize,
     offset: u64,
-    desc: D3D12_RESOURCE_DESC,
+    desc: Desc,
 }
 
 /// A reservation's layout.
@@ -97,8 +110,22 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Vec<HostHeap>,
+    #[cfg(target_os = "linux")]
+    heap_sizes: Vec<u64>,
     places: HashMap<usize, Place>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Layout {
+    fn drop(&mut self) {
+        if let Some(backend) = crate::backend::backend() {
+            for (&heap, &size) in self.heaps.iter().zip(&self.heap_sizes) {
+                backend.destroy_heap(heap);
+                crate::hostmem::sub(crate::hostmem::Pool::AliasPool as usize, crate::hostmem::Place::Card as usize, size);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -142,7 +169,7 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// end)` (a buffer's: its bytes on 64 KiB): a member, if the address is in
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
-pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
+pub(crate) fn member(object: usize, address: usize, end: usize, desc: Desc, casts: Box<[u32]>) {
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
@@ -161,7 +188,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn texture(address: usize, desc: &Desc) -> Option<(HostHeap, u64)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -171,7 +198,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(HostHeap, u64)> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -187,6 +214,7 @@ pub(crate) fn refused() {
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
+#[cfg(windows)]
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
     const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
@@ -202,8 +230,14 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn hold(_resource: u64, _heap: HeapId) -> bool {
+    true
+}
+
 /// The description of a host buffer of `size` bytes, as
 /// `Host::uav_buffer_from` makes it.
+#[cfg(windows)]
 pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -220,12 +254,34 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn buffer_desc(size: u64) -> ResourceDesc {
+    ResourceDesc {
+        dimension: 1,
+        width: size.max(1),
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        sample_desc: SampleDesc { count: 1, quality: 0 },
+        layout: 1,
+        flags: 0x4,
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+#[cfg(target_os = "linux")]
+fn same(a: &ResourceDesc, b: &ResourceDesc) -> bool {
+    (a.dimension, a.width, a.height, a.depth_or_array_size, a.mip_levels, a.format, a.sample_desc, a.flags)
+        == (b.dimension, b.width, b.height, b.depth_or_array_size, b.mip_levels, b.format, b.sample_desc, b.flags)
+}
+
+fn place(address: usize, desc: &Desc) -> Option<(HostHeap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -275,6 +331,7 @@ enum Why {
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
+#[cfg(windows)]
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         2
@@ -287,6 +344,7 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
+#[cfg(windows)]
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
@@ -435,6 +493,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
+#[cfg(windows)]
 fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -461,6 +520,91 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     // SAFETY: one description, its one list of `count` formats.
     let info = unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), None) };
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
+}
+
+#[cfg(target_os = "linux")]
+fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let backend = crate::backend::backend().ok_or(Why::NoHeap)?;
+    let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
+    let under = |from: usize, to: usize| {
+        let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
+        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+    };
+    struct One {
+        address: usize,
+        desc: ResourceDesc,
+        size: u64,
+        alignment: u64,
+    }
+    let mut ones: Vec<One> = Vec::new();
+    let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    for (&address, m) in members.range(range.0..range.1) {
+        let mut any = false;
+        for page in under(address, m.end) {
+            by_page.entry(page).or_default().push(ones.len());
+            any = true;
+        }
+        if !any {
+            continue;
+        }
+        let (size, alignment) = if m.desc.dimension == 1 {
+            (m.desc.width.next_multiple_of(PAGE as u64), PAGE as u64)
+        } else {
+            let (sz, align) = backend.resource_allocation_info(&m.desc);
+            if sz == u64::MAX || align == 0 {
+                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                continue;
+            }
+            (sz, align.max(PAGE as u64))
+        };
+        ones.push(One { address, desc: m.desc, size, alignment });
+    }
+    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    for there in by_page.values() {
+        for &i in there {
+            for &j in there {
+                shares[i][j] = i != j;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..ones.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    let mut placed: Vec<(u64, u64, usize)> = Vec::new();
+    let mut ends: Vec<u64> = vec![0];
+    let mut offsets = vec![0u64; ones.len()];
+    for &i in &order {
+        let one = &ones[i];
+        let at = ends
+            .iter()
+            .map(|&end| end.next_multiple_of(one.alignment))
+            .find(|&at| placed.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .unwrap_or(0);
+        offsets[i] = at;
+        placed.push((at, at + one.size, i));
+        let end = at + one.size;
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    let top = placed.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+    let alignment = placed.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+    let heap_size = top.next_multiple_of(alignment);
+    let Ok(heap) = backend.create_heap(MemoryKind::Card, MemoryPool::AliasPool, heap_size, true) else {
+        tracing::warn!(bytes = heap_size, "alias pool: no heap for its host copies: each gets memory of its own");
+        return Err(Why::NoHeap);
+    };
+    crate::hostmem::add(crate::hostmem::Pool::AliasPool, crate::hostmem::Place::Card, heap_size);
+    let own: u64 = ones.iter().map(|o| o.size).sum();
+    COUNT[LAID_OUT].fetch_add(1, Relaxed);
+    LAST[0].store(ones.len() as u64, Relaxed);
+    LAST[1].store(own, Relaxed);
+    LAST[2].store(heap_size, Relaxed);
+    let places = ones
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.address, Place { heap: 0, offset: offsets[i], desc: o.desc }))
+        .collect();
+    Ok(Layout { range, placement, heaps: vec![heap], heap_sizes: vec![heap_size], places })
 }
 
 /// The diagnostics report's line.

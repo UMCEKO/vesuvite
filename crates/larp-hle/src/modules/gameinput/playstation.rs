@@ -17,6 +17,8 @@
 //! Linux's `hid-playstation` and `hid-sony` drivers read and write. This
 //! reader opens Sony's pads only; other HID pads are [`super::generic`]'s.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -89,7 +91,9 @@ pub(super) struct Triggers {
 /// Real adaptive-trigger & lightbar presets as the title's PlayStation version sets them
 /// (its control settings), for the 1.0.2.1 build.
 pub(super) mod title_presets {
-    use super::{Trigger, encode_multi_position};
+    #![cfg_attr(not(windows), allow(dead_code))]
+
+use super::{Trigger, encode_multi_position};
 
     /// 10-zone `Strength` curves (`0` = disabled, `1..=8` = resistance level).
     pub const RIFLE_SHOTGUN_SNIPER: [u8; 10] = [1, 1, 1, 1, 1, 1, 1, 2, 2, 1];
@@ -399,23 +403,13 @@ fn effect(ty: i32, params: [f32; 3]) -> Trigger {
     }
 }
 
-/// Where the title's `pad` class apply lives in the 1.0.2.1 image, and the
-/// vtable slot that holds it (also the base vtable's slot 22).
-#[cfg(windows)]
 const APPLY_RVA: usize = 0xc16250;
-#[cfg(windows)]
 const APPLY_SLOT_RVA: usize = 0x65f1cf0;
-/// Upper bound on the mapped image, for validating pointers the title passes.
-#[cfg(windows)]
 const IMAGE_MAX: usize = 0xb06c200;
 
-/// Points the title's pad apply at [`apply_hook`], which forwards the effects
-/// it builds and then runs the original. Only with `LARP_DS_TRIGGERS=1`,
-/// and only when the slot still holds the expected function.
-#[cfg(windows)]
 pub(super) fn install_hook() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    const PAGE_READWRITE: u32 = 0x04;
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::AcqRel) {
@@ -429,45 +423,33 @@ pub(super) fn install_hook() {
     };
     let slot = (base + APPLY_SLOT_RVA) as *mut usize;
     let original = base + APPLY_RVA;
-    // SAFETY: the slot is in the mapped image's read-only data.
     if unsafe { std::ptr::read_volatile(slot) } != original {
         tracing::debug!("adaptive triggers: the pad apply slot is not this build's");
         return;
     }
-    let mut old = 0;
-    // SAFETY: the slot is inside the mapped image.
-    if unsafe {
-        VirtualProtect(
+    let mut old = 0u32;
+    if !unsafe {
+        crate::os::mem::virtual_protect(
             slot.cast(),
             std::mem::size_of::<usize>(),
             PAGE_READWRITE,
             &mut old,
         )
-    } == 0
-    {
+    } {
         tracing::warn!("adaptive triggers: could not make the pad apply slot writable");
         return;
     }
-    // SAFETY: writable now, and the original is called before it is replaced.
     unsafe { std::ptr::write_volatile(slot, apply_hook as *const () as usize) };
-    // SAFETY: restore the page's protection.
-    unsafe {
-        VirtualProtect(
-            slot.cast(),
-            std::mem::size_of::<usize>(),
-            old,
-            &mut old,
-        )
+    let _ = unsafe {
+        crate::os::mem::virtual_protect(slot.cast(), std::mem::size_of::<usize>(), old, &mut old)
     };
     ORIGINAL.store(original, std::sync::atomic::Ordering::Release);
     tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
 }
 
-#[cfg(windows)]
 static ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(windows)]
-unsafe extern "system" fn apply_hook(
+unsafe extern "win64" fn apply_hook(
     pad: *mut std::ffi::c_void,
     list: *const std::ffi::c_void,
 ) -> u8 {
@@ -476,21 +458,15 @@ unsafe extern "system" fn apply_hook(
     if original == 0 {
         return 0;
     }
-    // SAFETY: the slot held this function until [`install_hook`] replaced it.
-    let original: unsafe extern "system" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> u8 =
+    let original: unsafe extern "win64" fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> u8 =
         unsafe { std::mem::transmute(original) };
-    // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
     if let Some(base) = crate::runtime::main_image() {
-        // SAFETY: the list is the title's, and `capture` checks every pointer.
         unsafe { capture(base, list) };
     }
     result
 }
 
-/// Reads the effect objects the title built and keeps the last one of each
-/// trigger. The list is `{ pointer, count }` at `list`.
-#[cfg(windows)]
 unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     let empty = Triggers::default();
     if list.is_null() {
@@ -531,7 +507,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         if !in_image(getter, 1) {
             continue;
         }
-        let getter: unsafe extern "system" fn(*const std::ffi::c_void) -> i32 =
+        let getter: unsafe extern "win64" fn(*const std::ffi::c_void) -> i32 =
             unsafe { std::mem::transmute(getter) };
         // SAFETY: a method of this object's vtable.
         let ty = unsafe { getter(object) };
@@ -820,6 +796,29 @@ pub(super) fn mode() -> Mode {
 #[cfg(windows)]
 pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+}
+
+#[cfg(not(windows))]
+pub(super) fn mode() -> Mode {
+    Mode::Off
+}
+
+#[cfg(not(windows))]
+pub(super) fn present() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub(super) fn pads() -> Vec<(u64, PadState)> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub(super) fn rumble(_id: u64, _low: u16, _high: u16) {}
+
+#[cfg(not(windows))]
+pub(super) fn stop_rumble() -> bool {
+    false
 }
 
 /// The PlayStation pad a HID device path names by its vendor and product
@@ -1455,7 +1454,9 @@ mod host {
 mod tests {
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
-        use super::{Sony, in_path};
+        #![cfg_attr(not(windows), allow(dead_code))]
+
+use super::{Sony, in_path};
         let usb = r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         let bluetooth = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
         let edge = r"\\?\HID#VID_054C&PID_0DF2#7&aa&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";

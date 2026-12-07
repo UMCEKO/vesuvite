@@ -80,10 +80,12 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
+#[cfg(windows)]
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -112,6 +114,12 @@ pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
+const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
+
+fn is_uav_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS)
+}
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 const LAYOUT_SHADER_RESOURCE: u32 = 6;
@@ -185,22 +193,23 @@ const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
 const _: () = assert!(size_of::<BufferRecord>() == 40);
 const _: () = assert!(size_of::<TextureRecord>() == 64);
+#[cfg(windows)]
 const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
+#[cfg(windows)]
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
+#[cfg(windows)]
 const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 
-/// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
-/// sync, access and layout before and after, the texture (borrowed: whoever
-/// records the barrier holds it), the subresource range (an index with no
-/// mip count, all of them for `u32::MAX`; or first mip, mips, first slice,
-/// slices, first plane, planes) and the flags (1: discard).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
+    #[cfg(windows)]
     resource: *mut core::ffi::c_void,
+    #[cfg(target_os = "linux")]
+    image: larp_gpu_abi::ImageId,
     pub(crate) sub: [u32; 6],
     flags: u32,
 }
@@ -214,7 +223,7 @@ pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 /// as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -227,7 +236,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        layout if is_uav_layout(layout) && depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -309,7 +318,16 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
         if holds(layout, access) {
             continue;
         }
+        #[cfg(windows)]
         let [to, from] = around(&texture.texture, sub, layout, access);
+        #[cfg(target_os = "linux")]
+        let [to, from] = {
+            let pair = around(texture.image, sub, layout, access);
+            if layout == LAYOUT_UNDEFINED {
+                texture.stated(sub, LAYOUT_COMMON);
+            }
+            pair
+        };
         there.push(to);
         back.push(from);
     }
@@ -318,9 +336,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
-/// The two barriers that take the subresources `sub` of `texture` from
-/// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+#[cfg(windows)]
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
     let (to, used) = match access {
@@ -329,7 +345,6 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
     let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
@@ -337,19 +352,22 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
-/// Diagnostics (the pass recorder's and the capture's copies inside a
-/// title list): the two barriers around a copy out of the first
-/// subresource of title texture `texture` where a command of the title's
-/// in the list just used it with legacy state `last`
-/// (`crate::host::HostList::last_use`), by the layout that use needs: a
-/// target's, an unordered access view's, a written depth plane's. None
-/// where the layout holds the copy's read: any use that reads the texture
-/// through a shader's view ([`side`]), and unordered access to a depth
-/// texture, which is its twin's. (Not told apart: a depth view that
-/// writes the stencil plane alone, which has the depth plane in a read
-/// layout; a depth view that writes no plane and is not sampled, whose
-/// layout, DEPTH_STENCIL_READ, does not hold the copy's read.)
-#[cfg(feature = "diagnostics")]
+#[cfg(target_os = "linux")]
+pub(crate) fn around(image: larp_gpu_abi::ImageId, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    let (to, used) = match access {
+        ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
+        ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
+    };
+    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let return_layout = if layout == LAYOUT_UNDEFINED { LAYOUT_COMMON } else { layout };
+    [
+        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], image, sub, flags: 0 },
+        Texture { sync: [used, SYNC_ALL], access: [access, ACCESS_COMMON], layout: [to, return_layout], image, sub, flags: 0 },
+    ]
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Option<[Texture; 2]> {
     let layout = match last {
         0x4 => LAYOUT_RENDER_TARGET,
@@ -360,8 +378,18 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
-/// One `Barrier` call of the texture barriers `barriers` into `list`, a
-/// list of the layer's own (nothing for none).
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) fn read_first(image: larp_gpu_abi::ImageId, last: u32, depth: bool) -> Option<[Texture; 2]> {
+    let layout = match last {
+        0x4 => LAYOUT_RENDER_TARGET,
+        0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
+        0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
+        _ => return None,
+    };
+    Some(around(image, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+#[cfg(windows)]
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;
@@ -372,20 +400,29 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
 }
 
-/// The barriers that take the whole of a depth texture from the common
-/// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
-/// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
-/// where an entry takes the whole texture out of UNORDERED_ACCESS.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_textures(cmd: larp_gpu_abi::CmdListHandle, barriers: &[Texture]) {
+    if barriers.is_empty() {
+        return;
+    }
+    record(cmd, &[], barriers);
+}
+
 pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
-    use windows::core::Interface;
-    let resource = texture.texture.as_raw();
+    #[cfg(windows)]
+    let resource = windows::core::Interface::as_raw(&texture.texture);
+    #[cfg(target_os = "linux")]
+    let image = texture.image;
     let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
     [
         Texture {
             sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
             access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [common, write],
+            #[cfg(windows)]
             resource,
+            #[cfg(target_os = "linux")]
+            image,
             sub: WHOLE,
             flags: 0,
         },
@@ -393,7 +430,10 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
             access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
             layout: [write, common],
+            #[cfg(windows)]
             resource,
+            #[cfg(target_os = "linux")]
+            image,
             sub: WHOLE,
             flags: 0,
         },
@@ -740,14 +780,11 @@ impl Read {
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
-        use windows::core::Interface;
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
             return;
         };
-        // A texture of the layer's own (an object at a loaded handle,
-        // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {
             return;
         }
@@ -761,15 +798,11 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            if is_uav_layout(to) && !is_uav_layout(from) && from != LAYOUT_UNDEFINED {
                 self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            } else if is_uav_layout(from) && !is_uav_layout(to) && to != LAYOUT_UNDEFINED {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
@@ -777,7 +810,10 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            #[cfg(windows)]
+            resource: windows::core::Interface::as_raw(&copy.texture),
+            #[cfg(target_os = "linux")]
+            image: copy.image,
             sub: r.sub,
             flags: r.flags,
         });
@@ -976,13 +1012,15 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         }
         recorded(list, wait.site());
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(windows, feature = "diagnostics"))]
     crate::passes::by(wait.site());
+    #[cfg(windows)]
     record(&list.list7, &[wait.global()], &[]);
+    #[cfg(target_os = "linux")]
+    record(list.cmd(), &[wait.global()], &[]);
 }
 
-/// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
+#[cfg(windows)]
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
@@ -1002,10 +1040,27 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
+}
+
+#[cfg(target_os = "linux")]
+fn record(cmd: larp_gpu_abi::CmdListHandle, globals: &[Global], textures: &[Texture]) {
+    let g: Vec<larp_gpu_abi::GlobalBarrier> = globals
+        .iter()
+        .map(|b| larp_gpu_abi::GlobalBarrier { sync: b.sync, access: b.access })
+        .collect();
+    let t: Vec<larp_gpu_abi::TextureBarrier> = textures
+        .iter()
+        .map(|b| larp_gpu_abi::TextureBarrier {
+            sync: b.sync,
+            access: b.access,
+            layout: b.layout,
+            image: b.image,
+            sub: b.sub,
+            discard: (b.flags & 1) != 0,
+        })
+        .collect();
+    crate::backend::require_backend().cmd_barrier(cmd, &g, &t, &[]);
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -1048,9 +1103,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(all(windows, feature = "diagnostics"))]
             crate::passes::by(stats::SITE_TITLE);
+            #[cfg(windows)]
             record(&list.list7, &read.kept, &read.textures);
+            #[cfg(target_os = "linux")]
+            record(list.cmd(), &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1072,35 +1130,51 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+    title_transitions(list, &[(resource, subresource, before, after)]);
+}
+
+pub(crate) fn title_transitions(list: &HostList, items: &[(usize, u32, u32, u32)]) {
+    if items.is_empty() {
+        return;
+    }
+    let records: Vec<TextureRecord> = items
+        .iter()
+        .map(|&(resource, subresource, before, after)| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout: [state_layout(before), state_layout(after)],
+            resource,
+            sub: [subresource, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        })
+        .collect();
+    let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(all(windows, feature = "diagnostics"))]
     crate::passes::by(stats::SITE_SYNC);
+    #[cfg(windows)]
     record(&list.list7, &[FULL], &[]);
+    #[cfg(target_os = "linux")]
+    record(list.cmd(), &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
 
-/// The title's wait for earlier work as [`sync_wait`] records it, into
-/// `list`, a list of ours; the error of its cast to
-/// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
-/// have the interface, `crate::host` `enhanced_barriers`).
+#[cfg(windows)]
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
     record(&list.cast()?, &[FULL], &[]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_on(cmd: larp_gpu_abi::CmdListHandle) -> larp_gpu_abi::BackendResult<()> {
+    record(cmd, &[FULL], &[]);
     Ok(())
 }
 

@@ -89,7 +89,7 @@ pub fn code_key(bytes: &[u8]) -> u64 {
 
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Rules {
+pub(crate) struct Rules {
     /// `ds_swizzle_b32` gives 0 for a source lane outside EXEC, as the ISA has it (the
     /// instruction reads `thread_valid[j] ? data[j] : 0`), where every lane of the wave walks
     /// the code and EXEC is each lane's guard. Without the rule a swizzle reads whatever the
@@ -105,7 +105,7 @@ pub(super) struct Rules {
 /// Registers no lane carries to a read over one edge into a join: the join's and the
 /// predecessor's block, each by the offset of its first instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Unread {
+pub(crate) struct Unread {
     pub join: usize,
     pub from: usize,
     pub regs: &'static [Reg],
@@ -124,7 +124,7 @@ fn key(c: &Container) -> Option<u64> {
 }
 
 /// The rules of the program in `c`.
-pub(super) fn rules(c: &Container) -> Rules {
+pub(crate) fn rules(c: &Container) -> Rules {
     let Some(key) = key(c) else {
         return Rules::default();
     };
@@ -141,7 +141,7 @@ thread_local! {
 }
 
 /// Restores the rules that held before [`enter`] when dropped.
-pub(super) struct Entered(Rules);
+pub(crate) struct Entered(Rules);
 
 impl Drop for Entered {
     fn drop(&mut self) {
@@ -151,12 +151,12 @@ impl Drop for Entered {
 
 /// Makes `rules` the current ones on this thread until the result is dropped: the lowering
 /// reads them ([`current`]) for every form of the program it tries.
-pub(super) fn enter(rules: Rules) -> Entered {
+pub(crate) fn enter(rules: Rules) -> Entered {
     Entered(CURRENT.replace(rules))
 }
 
 /// The rules of the program being emitted on this thread; none outside [`enter`].
-pub(super) fn current() -> Rules {
+pub(crate) fn current() -> Rules {
     CURRENT.get()
 }
 
@@ -166,7 +166,7 @@ thread_local! {
 }
 
 /// Restores the hash that held before [`enter_hash`] when dropped.
-pub(super) struct EnteredHash(u64);
+pub(crate) struct EnteredHash(u64);
 
 impl Drop for EnteredHash {
     fn drop(&mut self) {
@@ -175,18 +175,18 @@ impl Drop for EnteredHash {
 }
 
 /// Makes `hash` ([`hash`]) the current program's on this thread until the result is dropped.
-pub(super) fn enter_hash(hash: u64) -> EnteredHash {
+pub(crate) fn enter_hash(hash: u64) -> EnteredHash {
     EnteredHash(HASH.replace(hash))
 }
 
 /// The hash of the program being emitted on this thread; 0 outside [`enter_hash`].
-pub(super) fn current_hash() -> u64 {
+pub(crate) fn current_hash() -> u64 {
     HASH.get()
 }
 
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Rule {
+pub(crate) enum Rule {
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: the program as it is, with the per-lane branches around its cross-lane
     /// code taken by the whole console wave (`widen` in the parent module) and the two host
@@ -253,7 +253,7 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 
 /// Whether the program in `c` is one of [`IDLE_LDS_READS`].
-pub(super) fn idle_lds_reads(c: &Container) -> bool {
+pub(crate) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
 }
 
@@ -326,7 +326,7 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Lowering {
+pub(crate) struct Lowering {
     /// [`ALIKE`].
     pub alike: bool,
     /// [`HALF_WAVE_LDS`].
@@ -346,7 +346,7 @@ pub(super) struct Lowering {
 }
 
 /// The lowering details of the program in `c`.
-pub(super) fn lowering(c: &Container) -> Lowering {
+pub(crate) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
@@ -379,7 +379,7 @@ thread_local! {
 }
 
 /// Restores the details that held before [`enter_lowering`] when dropped.
-pub(super) struct EnteredLowering(Lowering);
+pub(crate) struct EnteredLowering(Lowering);
 
 impl Drop for EnteredLowering {
     fn drop(&mut self) {
@@ -389,13 +389,13 @@ impl Drop for EnteredLowering {
 
 /// Makes `l` the current details on this thread until the result is dropped: the lowering
 /// reads them ([`current_lowering`]) for every form of the program it tries.
-pub(super) fn enter_lowering(l: Lowering) -> EnteredLowering {
+pub(crate) fn enter_lowering(l: Lowering) -> EnteredLowering {
     EnteredLowering(LOWERING.replace(l))
 }
 
 /// The lowering details of the program being emitted on this thread; none outside
 /// [`enter_lowering`].
-pub(super) fn current_lowering() -> Lowering {
+pub(crate) fn current_lowering() -> Lowering {
     LOWERING.get()
 }
 
@@ -408,10 +408,10 @@ pub(super) fn current_lowering() -> Lowering {
 /// Keyed by hash so that no other program reaches the code: CS_ClusterLightsWorldSpace
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
-pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
+pub(crate) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
-pub(super) fn stripped_gone(c: &Container) -> bool {
+pub(crate) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
 }
 
@@ -420,13 +420,13 @@ fn stripped_gone_of(h: u64) -> bool {
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
-pub(super) fn hash(c: &Container) -> u64 {
+pub(crate) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
 /// The rule for the program in `c`, if it has one.
-pub(super) fn rule(c: &Container) -> Option<Rule> {
+pub(crate) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
@@ -528,30 +528,30 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
 /// length first, a choice by a number of its own.
-pub(super) struct Feed(blake3::Hasher);
+pub(crate) struct Feed(blake3::Hasher);
 
 impl Feed {
-    pub(super) fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.0.update(&v.to_le_bytes());
     }
 
-    pub(super) fn usize(&mut self, v: usize) {
+    pub(crate) fn usize(&mut self, v: usize) {
         self.u64(v as u64);
     }
 
-    pub(super) fn u32(&mut self, v: u32) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.u64(u64::from(v));
     }
 
-    pub(super) fn u8(&mut self, v: u8) {
+    pub(crate) fn u8(&mut self, v: u8) {
         self.u64(u64::from(v));
     }
 
-    pub(super) fn bool(&mut self, v: bool) {
+    pub(crate) fn bool(&mut self, v: bool) {
         self.u64(u64::from(v));
     }
 
-    pub(super) fn reg(&mut self, r: Reg) {
+    pub(crate) fn reg(&mut self, r: Reg) {
         match r {
             Reg::S(n) => {
                 self.u64(0);
@@ -565,7 +565,7 @@ impl Feed {
         }
     }
 
-    pub(super) fn list<T>(&mut self, items: &[T], mut each: impl FnMut(&mut Self, &T)) {
+    pub(crate) fn list<T>(&mut self, items: &[T], mut each: impl FnMut(&mut Self, &T)) {
         self.usize(items.len());
         for item in items {
             each(self, item);

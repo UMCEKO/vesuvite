@@ -40,13 +40,23 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{BufferId, MemoryKind, MemoryPool};
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
-use crate::host::{HostList, host};
+#[cfg(windows)]
+use crate::host::host;
+use crate::host::HostList;
 use crate::shadow::Shadow;
+
+#[cfg(windows)]
+type HostBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostBuffer = BufferId;
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
@@ -62,12 +72,12 @@ const SECTION: u64 = crate::pieces::LARGE;
 
 struct Memory {
     /// Buffer, its mapping, its GPU address.
-    directory: (ID3D12Resource, *mut u32, u64),
+    directory: (HostBuffer, *mut u32, u64),
     /// What the CPU wrote to the directory, two dwords a page: read here,
     /// not through the mapping (shaders never write the directory, and a
     /// directory in the card's memory is slow to read from the CPU).
     entries: Vec<u32>,
-    faults: (ID3D12Resource, *mut u32, u64),
+    faults: (HostBuffer, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
@@ -158,6 +168,7 @@ pub(crate) struct Ready {
 }
 
 impl Memory {
+    #[cfg(windows)]
     fn new() -> Option<Memory> {
         let host = host()?;
         let make = |dwords: u64, what: &str| {
@@ -218,6 +229,48 @@ impl Memory {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn new() -> Option<Memory> {
+        let backend = crate::backend::backend()?;
+        let make = |kind: MemoryKind, dwords: u64, uav: bool, what: &str| {
+            let bytes = dwords * 4;
+            let buffer = backend.create_buffer(kind, MemoryPool::Bind, bytes, uav, false).ok()?;
+            let Some(data) = backend.buffer_mapped_ptr(buffer) else {
+                backend.destroy_buffer(buffer);
+                return None;
+            };
+            backend.set_buffer_debug_name(buffer, &format!("title memory by address: {what}"));
+            // SAFETY: fresh mapped buffer of at least `bytes` bytes.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            let gpu = backend.buffer_gpu_address(buffer);
+            Some((buffer, data.cast::<u32>(), gpu))
+        };
+        tracing::debug!("title memory by address: a shader reads or writes through raw addresses");
+        let dwords = u64::from(MEMORY_PAGES) * 2;
+        let (directory, on_card) = match make(MemoryKind::CardMapped, dwords, false, "directory") {
+            Some(d) => (d, true),
+            None => (make(MemoryKind::Shared, dwords, false, "directory")?, false),
+        };
+        #[cfg(feature = "diagnostics")]
+        DIRECTORY_ON_CARD.store(if on_card { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        let _ = on_card;
+        let fault_dwords = u64::from(MEMORY_FAULTS);
+        let faults = make(MemoryKind::Shared, fault_dwords, true, "faults")?;
+        Some(Memory {
+            directory,
+            entries: vec![0; dwords as usize],
+            faults,
+            copies: Vec::new(),
+            by_shadow: HashMap::new(),
+            free: Vec::new(),
+            handed: 0,
+            heaps: HashMap::new(),
+            frame: u64::MAX,
+            now: crate::frame::current(),
+            refused: Default::default(),
+        })
+    }
+
     /// Gives the page of `address` its copy, if it has none and the memory
     /// is the title's; why not, if it has none after. A page that has one is
     /// noted used this frame.
@@ -254,9 +307,14 @@ impl Memory {
         else {
             return Err("no copy holds the page");
         };
-        // SAFETY: a live buffer.
-        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-        if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        #[cfg(windows)]
+        let uav_ok = {
+            // SAFETY: a live buffer.
+            unsafe { shadow.buffer.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+        };
+        #[cfg(target_os = "linux")]
+        let uav_ok = shadow.host_shape().1 & 0x4 != 0;
+        if !uav_ok {
             return Err("its copy cannot be written by shaders");
         }
         // A buffer of pieces: the section around the page.
@@ -500,10 +558,12 @@ pub(crate) fn where_text() -> String {
             format!("{p} {n} ({:.1} MB; named this frame {n_now}, {:.1} MB)", *len as f64 / 1e6, *len_now as f64 / 1e6)
         })
         .collect();
+    #[cfg(windows)]
+    let (dir_kind, fault_kind) = (crate::host::heap_kind(&m.directory.0), crate::host::heap_kind(&m.faults.0));
+    #[cfg(target_os = "linux")]
+    let (dir_kind, fault_kind) = ("HostBackend".to_owned(), "HostBackend".to_owned());
     format!(
-        "directory {}, fault notes {}, numbered copies by placement: {}",
-        crate::host::heap_kind(&m.directory.0),
-        crate::host::heap_kind(&m.faults.0),
+        "directory {dir_kind}, fault notes {fault_kind}, numbered copies by placement: {}",
         copies.join(", ")
     )
 }
@@ -683,9 +743,36 @@ pub(crate) fn ready(
             }
         }
     }
+    #[cfg(windows)]
     if first_read {
         list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
+    #[cfg(target_os = "linux")]
+    let _ = first_read;
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_address(
+    list: &crate::host::HostList,
+    address: u64,
+    len: u64,
+    ask: Ask,
+) -> Option<u64> {
+    let s = crate::shadow::find(address, len)?;
+    s.refresh(list, address, len, ask);
+    Some(s.gpu(address))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn host_buffer(
+    list: &crate::host::HostList,
+    address: u64,
+    len: u64,
+    ask: Ask,
+) -> Option<(larp_gpu_abi::BufferId, u64)> {
+    let s = crate::shadow::find(address, len)?;
+    s.refresh(list, address, len, ask);
+    Some((s.buffer, s.offset(address)))
 }

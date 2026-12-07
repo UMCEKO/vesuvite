@@ -92,6 +92,7 @@ pub(crate) fn function(dll: &str, name: &str) -> Option<usize> {
     imp::resolve(dll, &name)
 }
 
+#[cfg(windows)]
 mod imp {
     use std::collections::HashMap;
     use std::ffi::CString;
@@ -136,5 +137,14 @@ mod imp {
             )
         } as usize;
         (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use larp_pe::ImportSymbol;
+
+    pub(super) fn resolve(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
+        larp_win32_linux::resolve(dll, symbol)
     }
 }

@@ -22,12 +22,18 @@
 //! gives the interface first (the layer reports no such mode).
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+#[cfg(windows)]
+use std::sync::Mutex;
 
+#[cfg(windows)]
 use windows::Win32::Foundation::RECT;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+#[cfg(windows)]
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
@@ -113,13 +119,10 @@ pub fn exposure_status() -> String {
     }
 }
 
-/// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
+#[cfg(windows)]
 const VIEWS: u32 = 64;
 
-/// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
-/// (`None`: the host refused).
+#[cfg(windows)]
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -130,11 +133,14 @@ struct Pass {
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
 }
 
+#[cfg(windows)]
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
-// SAFETY: as above.
+#[cfg(windows)]
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Sync for Pass {}
 
+#[cfg(windows)]
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| match Pass::new(device) {
@@ -147,6 +153,7 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     .as_ref()
 }
 
+#[cfg(windows)]
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -297,7 +304,7 @@ impl Pass {
 /// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
 /// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
 /// already matches within 1% (all 16:9 monitors) or when `LARP_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+fn aspect_viewport_abi(buf: [u32; 2], win: [u32; 2]) -> Option<larp_gpu_abi::Viewport> {
     if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
         return None;
     }
@@ -308,33 +315,59 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     }
     let (bw, bh) = (buf[0] as f32, buf[1] as f32);
     let (x, y, w, h) = if win_ar < buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
         let h = bh * (win_ar / buf_ar);
         (0.0, (bh - h) * 0.5, bw, h)
     } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
         let w = bw * (buf_ar / win_ar);
         ((bw - w) * 0.5, 0.0, w, bh)
     };
-    Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
+    Some(larp_gpu_abi::Viewport {
+        top_left_x: x,
+        top_left_y: y,
+        width: w,
+        height: h,
+        min_depth: 0.0,
+        max_depth: 1.0,
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+#[cfg(windows)]
+fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    let vp = aspect_viewport_abi(buf, win)?;
+    Some(D3D12_VIEWPORT {
+        TopLeftX: vp.top_left_x,
+        TopLeftY: vp.top_left_y,
+        Width: vp.width,
+        Height: vp.height,
+        MinDepth: vp.min_depth,
+        MaxDepth: vp.max_depth,
+    })
+}
+
+fn stretch_enabled() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(windows)]
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if stretch_enabled() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
     aspect_viewport_for(buf, win)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<larp_gpu_abi::Viewport> {
+    if stretch_enabled() {
+        return None;
+    }
+    let win = crate::host::shown_client_size()?;
+    aspect_viewport_abi(buf, win)
+}
+
+#[cfg(windows)]
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -400,22 +433,45 @@ pub(crate) fn record(
     true
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn record(
+    cmd: larp_gpu_abi::CmdListHandle,
+    back: larp_gpu_abi::ImageId,
+    size: [u32; 2],
+    format: larp_gpu_abi::DxgiFormat,
+    plane: larp_gpu_abi::ImageId,
+    viewed: larp_gpu_abi::DxgiFormat,
+    blend: bool,
+) -> bool {
+    let Some(backend) = crate::backend::backend() else { return false };
+    let hdr = crate::hdr::hdr_active();
+    let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+    let paper_white = crate::hdr::paper_white();
+    let flags: u32 = if hdr && blend {
+        2
+    } else if hdr {
+        1
+    } else {
+        0
+    };
+    backend.cmd_present_plane(cmd, back, size, format, plane, viewed, blend, exposure_mul, paper_white, flags);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
+        assert!(aspect_viewport_abi([3840, 2160], [1920, 1080]).is_none());
+        assert!(aspect_viewport_abi([3840, 2160], [2560, 1440]).is_none());
+        let vp = aspect_viewport_abi([3840, 2160], [1920, 1200]).unwrap();
+        assert_eq!(vp.top_left_x, 0.0);
+        assert!((vp.height - 1944.0).abs() < 0.5);
+        assert!((vp.top_left_y - 108.0).abs() < 0.5);
+        let uw = aspect_viewport_abi([3840, 2160], [3440, 1440]).unwrap();
+        assert_eq!(uw.top_left_y, 0.0);
+        assert!((uw.width - 2857.67).abs() < 1.0);
     }
 }

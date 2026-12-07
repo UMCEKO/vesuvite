@@ -96,24 +96,25 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
-mod alike;
+pub(crate) mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
-mod container;
+pub(crate) mod container;
 mod counted;
 #[cfg(feature = "host")]
 pub mod host;
-mod lower;
-mod made;
-mod own_bits;
+pub(crate) mod lower;
+pub(crate) mod made;
+pub(crate) mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
-mod threading;
+pub(crate) mod threading;
+#[cfg(windows)]
 pub mod validator;
-mod wave;
+pub(crate) mod wave;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -393,7 +394,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
-fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
+pub(crate) fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
@@ -847,7 +848,7 @@ fn widen(
 /// 19 and 29), which is no part of the index. `LARP_MESH_EDGE_FLAGS=1` reads it so;
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
-fn corner_index_mask() -> u32 {
+pub(crate) fn corner_index_mask() -> u32 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
         0x1FF
@@ -1008,7 +1009,7 @@ fn emit_program(
 
 /// Per-element interpolation modes from a console container's `PSV0` part,
 /// keyed by `(allocated, row, col, unallocated_kind)`.
-fn psv_interps(
+pub(crate) fn psv_interps(
     d: &[u8],
     inputs: bool,
 ) -> Option<std::collections::HashMap<(bool, u32, u8, u8), u8>> {
@@ -1058,7 +1059,7 @@ fn psv_interps(
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
-fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+pub(crate) fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;

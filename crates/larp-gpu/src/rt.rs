@@ -95,6 +95,21 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+pub(crate) const SLOT_POOL: u8 = 254;
+pub(crate) const SLOT_INSTANCES: u8 = larp_shader::emit::sites::SLOT_RTAS;
+pub(crate) const POSITION_COUNTS_AT: u32 = 34000 / 4;
+
+pub(crate) fn instances_view(slot: u8) -> Option<usize> {
+    let k = slot.checked_sub(SLOT_INSTANCES)?;
+    (k < larp_shader::emit::sites::RTAS_VIEWS).then_some(usize::from(k))
+}
+
+pub(crate) fn is_positions_slot(slot: u8) -> bool {
+    slot == SLOT_POOL || instances_view(slot).is_some()
+}
+
+#[cfg(windows)]
+mod win {
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -105,6 +120,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
+use super::{POSITION_COUNTS_AT, SLOT_INSTANCES, SLOT_POOL, instances_view, is_positions_slot};
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
@@ -133,25 +149,6 @@ const POOL_CHUNK: u64 = 1 << 20;
 /// (where the title's allocators put a structure in a block was not read).
 const BLOCK_CHUNK: u64 = 64 << 10;
 
-/// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
-/// ([`Range`]), read only.
-pub(crate) const SLOT_POOL: u8 = 254;
-/// The root UAV `u<SLOT_INSTANCES + k> space1`: the instance array of the top level bound at
-/// `t<SLOT_RTAS + k>` (in the pool, read only), beside the structure view `k`.
-pub(crate) const SLOT_INSTANCES: u8 = larp_shader::emit::sites::SLOT_RTAS;
-
-/// The structure view whose instance array root UAV `slot` is.
-pub(crate) fn instances_view(slot: u8) -> Option<usize> {
-    let k = slot.checked_sub(SLOT_INSTANCES)?;
-    (k < larp_shader::emit::sites::RTAS_VIEWS).then_some(usize::from(k))
-}
-
-/// Whether root UAV `slot` is one of the positions' ([`SLOT_POOL`], [`SLOT_INSTANCES`]).
-pub(crate) fn is_positions_slot(slot: u8) -> bool {
-    slot == SLOT_POOL || instances_view(slot).is_some()
-}
-
-/// An instance array's dword for an instance whose bottom level has no copy.
 const NONE: u32 = u32::MAX;
 
 /// What the host side needs, made once: the device's ray-tracing interface, our passes,
@@ -299,13 +296,6 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
 /// samples of the committed hits (`larp_shader::emit::sites::SAMPLES_AT`).
 const COUNT_DWORDS: u32 = larp_shader::emit::sites::SAMPLES_AT + larp_shader::emit::sites::SAMPLES;
 
-/// The counts buffer has [`POSITION_COUNTS`] dwords from here: what a
-/// replacement that reads positions counts (`shaders/replace/README.md`, "Ray tracing"): per
-/// block b (0 to 3) at 3b lanes at the block's position test, lanes with positions, normals of
-/// length 0; at 12 lanes at the facing test, lanes passing it. The replacement writes them at
-/// byte 4 x this (34000), which its sources state (`RT_COUNTS_AT`); the dwords between
-/// [`COUNT_DWORDS`] and it are unused.
-pub(crate) const POSITION_COUNTS_AT: u32 = 34000 / 4;
 const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
@@ -4951,3 +4941,1539 @@ pub(crate) fn report(frames: f64) {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
     }
 }
+}
+
+#[cfg(windows)]
+pub(crate) use win::{
+    Range, block, built, copied, counters, freed, heap_structures, pool, prebuild, rehydrated, released, show,
+    size_copied, structure, walks_bound, walks_unbuilt, window_opened,
+};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use win::report;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use larp_gpu_abi::{
+        AccelStructBuildFlags, AccelStructCopyMode, AccelStructHandle, AccelStructInputs, AccelStructLevel,
+        BarrierAccess, BarrierSync, BufferId, CmdListHandle, DescHeapHandle, DxgiFormat, GlobalBarrier, MemoryKind,
+        MemoryPool, QueueKind, RtInstancesPassDesc, RtTriangleGeometry, RtTrianglesPassDesc,
+    };
+
+    use super::POSITION_COUNTS_AT;
+    use crate::askwhy::{Ask, Who};
+    use crate::host::HostList;
+
+    const POOL_MB: u64 = 512;
+    const POSITION_COUNTS: u32 = 16;
+    const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+    const MOST_GEOMETRIES: u32 = 4096;
+    const ALLOW_UPDATE: u32 = AccelStructBuildFlags::ALLOW_UPDATE.0;
+    const ALLOW_COMPACTION: u32 = AccelStructBuildFlags::ALLOW_COMPACTION.0;
+    const PERFORM_UPDATE: u32 = AccelStructBuildFlags::PERFORM_UPDATE.0;
+
+    fn trace_ops() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_TRACE_OPS").is_ok_and(|v| v == "1"))
+    }
+
+    fn emit_barrier(
+        backend: &dyn larp_gpu_abi::HostBackend,
+        list: CmdListHandle,
+        src_sync: u32,
+        src_access: u32,
+        dst_sync: u32,
+        dst_access: u32,
+    ) {
+        let barrier = GlobalBarrier { sync: [src_sync, dst_sync], access: [src_access, dst_access] };
+        backend.cmd_barrier(list, &[barrier], &[], &[]);
+    }
+
+    fn pool_bytes() -> u64 {
+        let mb = std::env::var("LARP_RT_POSITIONS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| (1..4096).contains(&mb))
+            .unwrap_or(POOL_MB);
+        mb << 20
+    }
+
+    struct Ready {
+        empty: AccelStructHandle,
+        empty_buf: BufferId,
+        empty_gpu: u64,
+        counts_buf: BufferId,
+        counts_gpu: u64,
+        pool_buf: BufferId,
+        pool_gpu: u64,
+        pool_size: u64,
+    }
+
+    static READY: OnceLock<Option<Ready>> = OnceLock::new();
+
+    fn ready() -> Option<&'static Ready> {
+        if !crate::bvh::hooked() {
+            return None;
+        }
+        READY
+            .get_or_init(|| {
+                let r = make_ready();
+                if r.is_none() {
+                    tracing::warn!("host ray tracing: off on HostBackend");
+                }
+                r
+            })
+            .as_ref()
+    }
+
+    fn made() -> Option<&'static Ready> {
+        READY.get().and_then(Option::as_ref)
+    }
+
+    fn make_ready() -> Option<Ready> {
+        let backend = crate::backend::backend()?;
+        let caps = backend.capabilities();
+        if caps.raytracing_tier < 11 {
+            tracing::warn!(tier = caps.raytracing_tier, "host ray tracing: needs tier 1.1");
+            return None;
+        }
+        let pool_size = pool_bytes();
+        let pool_buf = backend
+            .create_buffer(MemoryKind::Card, MemoryPool::RayTracing, pool_size, true, false)
+            .ok()?;
+        let pool_gpu = backend.buffer_gpu_address(pool_buf);
+        backend.set_buffer_debug_name(pool_buf, "host ray tracing: the positions' pool");
+        *ranges() = Some(Pool::new(pool_size));
+
+        let counts_bytes = u64::from(COUNTS_DWORDS) * 4;
+        let counts_buf = backend
+            .create_buffer(MemoryKind::Shared, MemoryPool::RayTracing, counts_bytes, true, false)
+            .ok()?;
+        let counts_gpu = backend.buffer_gpu_address(counts_buf);
+        if let Some(ptr) = backend.buffer_mapped_ptr(counts_buf) {
+            unsafe { std::ptr::write_bytes(ptr, 0, counts_bytes as usize) };
+        }
+        backend.set_buffer_debug_name(counts_buf, "host ray tracing counts");
+
+        let empty_inputs = AccelStructInputs::TopLevel { num_instances: 0, instance_descs_va: 0 };
+        let info = backend.rt_prebuild_info(&empty_inputs, 0).ok()?;
+        let empty_size = info.result_data_max_size.max(256).next_multiple_of(256);
+        let scratch_size = info.scratch_data_size.max(256).next_multiple_of(256);
+        let empty_buf = backend
+            .create_buffer(MemoryKind::Card, MemoryPool::RayTracing, empty_size, true, true)
+            .ok()?;
+        let empty = backend
+            .create_accel_struct(AccelStructLevel::TopLevel, empty_buf, 0, empty_size)
+            .ok()?;
+        let empty_gpu = backend.accel_struct_gpu_address(empty);
+        let scratch_buf = backend
+            .create_buffer(MemoryKind::Card, MemoryPool::RayTracing, scratch_size + 256, true, false)
+            .ok()?;
+        let scratch_va = backend.buffer_gpu_address(scratch_buf).next_multiple_of(256);
+        let cmd = backend.create_cmd_list(QueueKind::Graphics, true).ok()?;
+        backend.cmd_build_accel_struct(cmd, empty, None, &empty_inputs, 0, scratch_va, None);
+        let _ = backend.close_cmd_list(cmd);
+        let fence = backend.create_fence(0).ok()?;
+        let _ = backend.queue_submit(QueueKind::Graphics, &[cmd], &[], &[(fence, 1)]);
+        let _ = backend.fence_wait_cpu(fence, 1, 2_000_000_000);
+        backend.destroy_fence(fence);
+        backend.destroy_cmd_list(cmd);
+        backend.destroy_buffer(scratch_buf);
+
+        Some(Ready { empty, empty_buf, empty_gpu, counts_buf, counts_gpu, pool_buf, pool_gpu, pool_size })
+    }
+
+    pub(crate) struct Range {
+        at: u64,
+        len: u64,
+    }
+
+    impl Drop for Range {
+        fn drop(&mut self) {
+            if let Some(p) = ranges().as_mut() {
+                let retire_at = crate::host::started().saturating_add(1);
+                p.retired.push_back((retire_at, self.at, self.len));
+            }
+        }
+    }
+
+    struct Runs(BTreeMap<u64, u64>);
+
+    impl Runs {
+        fn new(len: u64) -> Self {
+            Self(BTreeMap::from([(0, len)]))
+        }
+
+        fn take(&mut self, len: u64) -> Option<u64> {
+            let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
+            self.0.remove(&at);
+            if free > len {
+                self.0.insert(at + len, free - len);
+            }
+            Some(at)
+        }
+
+        fn give(&mut self, at: u64, len: u64) {
+            let (mut from, mut n) = (at, len);
+            if let Some((&before, &l)) = self.0.range(..at).next_back()
+                && before + l == at
+            {
+                self.0.remove(&before);
+                from = before;
+                n += l;
+            }
+            if let Some(l) = self.0.remove(&(at + len)) {
+                n += l;
+            }
+            self.0.insert(from, n);
+        }
+    }
+
+    struct Pool {
+        free: Runs,
+        retired: std::collections::VecDeque<(u64, u64, u64)>,
+        used: u64,
+    }
+
+    impl Pool {
+        fn new(size: u64) -> Self {
+            Self { free: Runs::new(size), retired: std::collections::VecDeque::new(), used: 0 }
+        }
+
+        fn sweep(&mut self) {
+            let done = crate::host::finished();
+            while self.retired.front().is_some_and(|&(v, _, _)| v <= done) {
+                if let Some((_, at, len)) = self.retired.pop_front() {
+                    self.free.give(at, len);
+                    self.used = self.used.saturating_sub(len);
+                }
+            }
+        }
+    }
+
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+
+    fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
+        POOL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn allocate_range(len: u64) -> Option<Arc<Range>> {
+        let len = len.max(16).next_multiple_of(16);
+        let mut p = ranges();
+        let p = p.as_mut()?;
+        p.sweep();
+        let at = p.free.take(len)?;
+        p.used += len;
+        Some(Arc::new(Range { at, len }))
+    }
+
+    struct PostBuild {
+        buf: BufferId,
+        data: *const u64,
+    }
+
+    unsafe impl Send for PostBuild {}
+    unsafe impl Sync for PostBuild {}
+
+    impl Drop for PostBuild {
+        fn drop(&mut self) {
+            if let Some(h) = crate::host::host() {
+                h.retire_buffer(self.buf);
+            } else if let Some(backend) = crate::backend::backend() {
+                backend.destroy_buffer(self.buf);
+            }
+        }
+    }
+
+    struct Block {
+        buf: BufferId,
+        gpu: u64,
+        len: u64,
+    }
+
+    #[derive(Default)]
+    struct Blocks {
+        by_gpu: BTreeMap<u64, Block>,
+        title: BTreeSet<u64>,
+    }
+
+    static BLOCKS: Mutex<Blocks> = Mutex::new(Blocks { by_gpu: BTreeMap::new(), title: BTreeSet::new() });
+
+    fn blocks() -> std::sync::MutexGuard<'static, Blocks> {
+        BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct AccelOwned {
+        handle: AccelStructHandle,
+        buf: BufferId,
+        owned_buf: bool,
+    }
+
+    impl Drop for AccelOwned {
+        fn drop(&mut self) {
+            if let Some(h) = crate::host::host() {
+                h.retire_accel_struct(self.handle);
+                if self.owned_buf {
+                    h.retire_buffer(self.buf);
+                }
+            } else if let Some(backend) = crate::backend::backend() {
+                backend.destroy_accel_struct(self.handle);
+                if self.owned_buf {
+                    backend.destroy_buffer(self.buf);
+                }
+            }
+        }
+    }
+
+    struct Structure {
+        owned: Arc<AccelOwned>,
+        gpu: u64,
+        top: bool,
+        flags: u32,
+        size: u64,
+        range: Option<Arc<Range>>,
+        post: Option<(Arc<PostBuild>, u32)>,
+        holds: Vec<Arc<Structure>>,
+    }
+
+    impl Structure {
+        fn compacted_size(&self) -> Option<u64> {
+            let (pb, slot) = self.post.as_ref()?;
+            let n = unsafe { pb.data.add(*slot as usize).read_volatile() };
+            (n > 0).then(|| n.max(256).next_multiple_of(256))
+        }
+    }
+
+    struct BlasTableCache {
+        generation: u64,
+        entries: u32,
+        tbl_buf: crate::host::OwnedBuffer,
+        cpy_buf: crate::host::OwnedBuffer,
+        tbl_va: u64,
+        cpy_va: u64,
+        holds: Vec<Arc<Structure>>,
+    }
+
+    static MAP: Mutex<BTreeMap<u64, Arc<Structure>>> = Mutex::new(BTreeMap::new());
+    static POST_MAP: Mutex<BTreeMap<usize, (Arc<PostBuild>, u32)>> = Mutex::new(BTreeMap::new());
+    static SHOWN: Mutex<BTreeMap<u64, (u64, Option<AccelStructHandle>)>> = Mutex::new(BTreeMap::new());
+    static BLAS_GEN: AtomicU64 = AtomicU64::new(1);
+    static BLAS_TABLE: Mutex<Option<BlasTableCache>> = Mutex::new(None);
+    static BUILDS: AtomicU64 = AtomicU64::new(0);
+    static BLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
+    static TLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
+    static LIVE_TLAS_BINDS: AtomicU64 = AtomicU64::new(0);
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+
+    fn bump_blas_gen() {
+        BLAS_GEN.fetch_add(1, Ordering::Release);
+        *BLAS_TABLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn blas_table(
+        backend: &'static dyn larp_gpu_abi::HostBackend,
+    ) -> Option<(u32, u64, u64, crate::host::OwnedBuffer, crate::host::OwnedBuffer, Vec<Arc<Structure>>)> {
+        let generation = BLAS_GEN.load(Ordering::Acquire);
+        {
+            let guard = BLAS_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = guard.as_ref()
+                && c.generation == generation
+            {
+                return Some((c.entries, c.tbl_va, c.cpy_va, c.tbl_buf.clone(), c.cpy_buf.clone(), c.holds.clone()));
+            }
+        }
+        let (table, holds): (Vec<(u64, u64, u32)>, Vec<Arc<Structure>>) = {
+            let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tbl = Vec::new();
+            let mut h = Vec::new();
+            for (&k, s) in m.iter().filter(|(_, s)| !s.top) {
+                tbl.push((k, s.gpu, s.range.as_ref().map_or(u32::MAX, |r| r.at as u32)));
+                h.push(s.clone());
+            }
+            (tbl, h)
+        };
+        let entries = table.len() as u32;
+        let table_bytes = (table.len().max(1) * 16) as u64;
+        let copies_bytes = (table.len().max(1) * 4) as u64;
+        let tbl_raw = backend.create_buffer(MemoryKind::Upload, MemoryPool::RayTracing, table_bytes, false, false).ok()?;
+        let cpy_raw = match backend.create_buffer(MemoryKind::Upload, MemoryPool::RayTracing, copies_bytes, false, false) {
+            Ok(b) => b,
+            Err(_) => {
+                backend.destroy_buffer(tbl_raw);
+                return None;
+            }
+        };
+        if let Some(ptr) = backend.buffer_mapped_ptr(tbl_raw) {
+            for (idx, &(k, gpu, _)) in table.iter().enumerate() {
+                unsafe {
+                    ptr.add(idx * 16).cast::<u64>().write(k);
+                    ptr.add(idx * 16 + 8).cast::<u64>().write(gpu);
+                }
+            }
+        }
+        if let Some(ptr) = backend.buffer_mapped_ptr(cpy_raw) {
+            for (idx, &(_, _, off)) in table.iter().enumerate() {
+                unsafe { ptr.add(idx * 4).cast::<u32>().write(off) };
+            }
+        }
+        let tbl_va = backend.buffer_gpu_address(tbl_raw);
+        let cpy_va = backend.buffer_gpu_address(cpy_raw);
+        let tbl_buf = crate::host::OwnedBuffer::new(tbl_raw);
+        let cpy_buf = crate::host::OwnedBuffer::new(cpy_raw);
+        let mut guard = BLAS_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(BlasTableCache {
+            generation,
+            entries,
+            tbl_buf: tbl_buf.clone(),
+            cpy_buf: cpy_buf.clone(),
+            tbl_va,
+            cpy_va,
+            holds: holds.clone(),
+        });
+        Some((entries, tbl_va, cpy_va, tbl_buf, cpy_buf, holds))
+    }
+
+    fn post_asks(d: u64) -> Vec<u64> {
+        let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+        let mut asks = Vec::new();
+        for p in 0..u64::from(n.min(16)) {
+            let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+            if dest != 0 && kind == 0 {
+                asks.push(dest);
+            }
+        }
+        asks
+    }
+
+    fn remake_shown(title: u64) {
+        let live_handle = MAP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&title)
+            .filter(|s| s.top)
+            .map(|s| s.owned.handle);
+        let handles: Vec<u64> = {
+            let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            shown
+                .iter()
+                .filter(|(_, (t, last_handle))| *t == title && (last_handle.is_none() || *last_handle != live_handle))
+                .map(|(&h, _)| h)
+                .collect()
+        };
+        let (valid, stale): (Vec<u64>, Vec<u64>) =
+            handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(title));
+        if !stale.is_empty() {
+            let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            for h in stale {
+                shown.remove(&h);
+            }
+        }
+        for handle in valid {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        }
+    }
+
+    fn read<T: Copy + Default>(at: u64) -> Option<T> {
+        if at == 0 {
+            return None;
+        }
+        let mut v = T::default();
+        let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+        crate::host::read_into(at as *const u8, bytes).then_some(v)
+    }
+
+    fn component(format: u32) -> Option<u64> {
+        match format {
+            2 | 6 | 16 | 24 => Some(4),
+            10 | 11 | 13 | 34 | 35 | 37 => Some(2),
+            28 | 31 | 49 | 51 => Some(1),
+            _ => None,
+        }
+    }
+
+    fn vertex_bytes(format: u32) -> u64 {
+        match format {
+            2 => 16,
+            6 => 12,
+            16 | 10 | 11 | 13 => 8,
+            24 | 28 | 31 | 34 | 35 | 37 => 4,
+            _ => 2,
+        }
+    }
+
+    struct Header {
+        top: bool,
+        flags: u32,
+        count: u32,
+        descs: u64,
+    }
+
+    fn header(at: u64) -> Option<Header> {
+        let kind: u32 = read(at)?;
+        let flags: u32 = read(at + 4)?;
+        let count: u32 = read(at + 8)?;
+        let layout: u32 = read(at + 12)?;
+        let descs: u64 = read(at + 16)?;
+        if layout != 0 || kind > 1 {
+            return None;
+        }
+        Some(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    }
+
+    fn describe_geometry(g: u64, stand_in: u64) -> Option<RtTriangleGeometry> {
+        let kind: u32 = read(g)?;
+        if kind != 0 {
+            return None;
+        }
+        let flags: u32 = read(g + 4)?;
+        let transform: u64 = read(g + 8)?;
+        let index_format: u32 = read(g + 16)?;
+        let vertex_format: u32 = read(g + 20)?;
+        let indices: u32 = read(g + 24)?;
+        let vertices: u32 = read(g + 28)?;
+        let ib: u64 = read(g + 32)?;
+        let vb: u64 = read(g + 40)?;
+        let stride_word: u64 = read(g + 48)?;
+        let stride = stride_word & 0x7FFF;
+        let align = component(vertex_format)?;
+        if vertices > 0 && !stride.is_multiple_of(align) {
+            return None;
+        }
+        let (vf, vs) = if vertex_format == 16 { (DxgiFormat::R32G32B32_FLOAT, 12) } else { (DxgiFormat(vertex_format), stride) };
+        let (ifmt, icount) = match index_format {
+            0 => (DxgiFormat::UNKNOWN, indices),
+            57 | 42 => (DxgiFormat(index_format), indices),
+            53 => (DxgiFormat::R16_UINT, indices / 3 * 3),
+            _ => return None,
+        };
+        Some(RtTriangleGeometry {
+            transform_va: if transform != 0 { stand_in } else { 0 },
+            index_format: ifmt,
+            vertex_format: vf,
+            index_count: icount,
+            vertex_count: vertices,
+            index_buffer_va: if ib != 0 { stand_in } else { 0 },
+            vertex_buffer_va: if vertices > 0 { stand_in } else { 0 },
+            vertex_stride: vs,
+            flags: flags & 3,
+        })
+    }
+
+    pub(crate) fn prebuild(inputs: u64, _stream: u64) -> Option<[u64; 3]> {
+        let ready = ready()?;
+        let backend = crate::backend::backend()?;
+        let Some(h) = header(inputs) else {
+            return Some([0; 3]);
+        };
+        let accel_inputs = if h.top {
+            AccelStructInputs::TopLevel {
+                num_instances: h.count,
+                instance_descs_va: if h.count > 0 { ready.empty_gpu } else { 0 },
+            }
+        } else {
+            let mut geometries = Vec::new();
+            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+                let Some(geo) = describe_geometry(h.descs + i * 56, ready.empty_gpu) else {
+                    return Some([0; 3]);
+                };
+                geometries.push(geo);
+            }
+            AccelStructInputs::BottomLevel { geometries }
+        };
+        let Ok(info) = backend.rt_prebuild_info(&accel_inputs, h.flags) else {
+            return Some([0; 3]);
+        };
+        let result = info.result_data_max_size;
+        let scratch = if result > 0 { info.scratch_data_size.max(256) } else { info.scratch_data_size };
+        Some([result, scratch, info.update_scratch_data_size])
+    }
+
+    pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
+        if ready().is_none() {
+            return title(size);
+        }
+        let Some(backend) = crate::backend::backend() else {
+            return title(size);
+        };
+        let alloc_size = size.max(256).next_multiple_of(256);
+        let Ok(buf) = backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, alloc_size, true, true) else {
+            let at = title(size);
+            if at != 0 {
+                blocks().title.insert(at);
+            }
+            return at;
+        };
+        let gpu = backend.buffer_gpu_address(buf);
+        blocks().by_gpu.insert(gpu, Block { buf, gpu, len: size });
+        gpu
+    }
+
+    pub(crate) fn freed(at: u64) -> bool {
+        if at == 0 || made().is_none() {
+            return true;
+        }
+        if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+            if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&at).is_some_and(|s| !s.top) {
+                bump_blas_gen();
+            }
+            POST_MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at as usize));
+            return true;
+        }
+        let removed = {
+            let mut b = blocks();
+            match b.by_gpu.remove(&at) {
+                Some(block) => Some(block),
+                None => {
+                    b.title.remove(&at);
+                    None
+                }
+            }
+        };
+        if let Some(block) = removed {
+            let mut m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<u64> = m.range(at..at + block.len).map(|(&k, _)| k).collect();
+            let mut removed_blas = false;
+            for k in keys {
+                if m.remove(&k).is_some_and(|s| !s.top) {
+                    removed_blas = true;
+                }
+            }
+            drop(m);
+            if removed_blas {
+                bump_blas_gen();
+            }
+            let mut pm = POST_MAP.lock().unwrap_or_else(|e| e.into_inner());
+            let pkeys: Vec<usize> = pm.range(at as usize..(at.saturating_add(block.len)) as usize).map(|(&k, _)| k).collect();
+            for k in pkeys {
+                pm.remove(&k);
+            }
+            drop(pm);
+            if let Some(h) = crate::host::host() {
+                h.retire_buffer(block.buf);
+            } else if let Some(backend) = crate::backend::backend() {
+                backend.destroy_buffer(block.buf);
+            }
+            return false;
+        }
+        if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&at).is_some_and(|s| !s.top) {
+            bump_blas_gen();
+        }
+        POST_MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at as usize));
+        true
+    }
+
+    fn find_block_offset(dest: u64) -> Option<(BufferId, u64, u64)> {
+        let in_arena = crate::bvh::in_arena(dest);
+        let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
+        let b = blocks();
+        let (&base, block) = b.by_gpu.range(..=dest).next_back()?;
+        let offset = dest.checked_sub(base)?;
+        if offset >= block.len {
+            return None;
+        }
+        let avail = if in_arena {
+            handed.min(block.len - offset)
+        } else if dest == base {
+            block.len
+        } else {
+            0
+        };
+        (avail > 0).then_some((block.buf, offset, avail))
+    }
+
+    pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+        record_batched(list, count, descs, false);
+    }
+
+    pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, _cpu: *const u64) {
+        record_batched(list, count, descs, true);
+    }
+
+    fn record_batched(list: usize, count: u32, descs: *const u8, rehydrate: bool) {
+        let Some(ready) = ready() else { return };
+        let Some(backend) = crate::backend::backend() else { return };
+        if count == 0 || descs.is_null() {
+            return;
+        }
+        let base = descs as u64;
+        let stride = if rehydrate { 0x30u64 } else { 0x50u64 };
+        let mut raw_blas = Vec::new();
+        let mut raw_tlas = Vec::new();
+        for i in 0..u64::from(count) {
+            let d = base + i * stride;
+            let Some(dest) = read::<u64>(d) else { continue };
+            let Some(mut h) = header(d + 8) else { continue };
+            if rehydrate {
+                h.flags &= !PERFORM_UPDATE;
+            }
+            let source = if rehydrate { 0 } else { read::<u64>(d + 32).unwrap_or(0) };
+            let posts = if rehydrate { Vec::new() } else { post_asks(d) };
+            if h.top {
+                raw_tlas.push((dest, h, source, posts));
+            } else {
+                raw_blas.push((dest, h, source, posts));
+            }
+        }
+        if raw_blas.is_empty() && raw_tlas.is_empty() {
+            return;
+        }
+        struct PendingBuild {
+            dest: u64,
+            source: u64,
+            top: bool,
+            count: u32,
+            flags: u32,
+            handle: AccelStructHandle,
+            src_handle: Option<AccelStructHandle>,
+            inputs: AccelStructInputs,
+            scratch_offset: u64,
+            post: Option<(Arc<PostBuild>, u32)>,
+            posts: Vec<u64>,
+            tri_range: Option<Arc<Range>>,
+            created_new: bool,
+        }
+        crate::list::with_recording(list as crate::object::This, |l, state| {
+            let mut decoded_bufs: Vec<BufferId> = Vec::new();
+            let mut remake_titles: Vec<u64> = Vec::new();
+            let mut pending: Vec<PendingBuild> = Vec::new();
+            let mut scratch_len = 0u64;
+            let mut prep_barrier = false;
+            let mut ran_compute = false;
+            let mut ensure_prep_barrier = |cmd: CmdListHandle| {
+                if !prep_barrier {
+                    prep_barrier = true;
+                    emit_barrier(
+                        backend,
+                        cmd,
+                        BarrierSync::ALL.0,
+                        BarrierAccess::COMMON.0,
+                        BarrierSync::COMPUTE_SHADING.0,
+                        BarrierAccess::SHADER_RESOURCE.0 | BarrierAccess::UNORDERED_ACCESS.0,
+                    );
+                }
+            };
+            for (dest, mut h, source, posts) in raw_blas.into_iter().chain(raw_tlas.into_iter()) {
+                let mut geometries = Vec::new();
+                let mut instance_va = 0u64;
+                let mut tlas_range: Option<Arc<Range>> = None;
+                let mut tlas_holds: Vec<Arc<Structure>> = Vec::new();
+                if h.top {
+                    if h.count > 0 {
+                        let Some(src_va) = crate::memory::host_address(l, h.descs, u64::from(h.count) * 64, Ask::sized(Who::RtRange, u64::from(h.count) * 64)) else {
+                            continue;
+                        };
+                        let Some(range) = allocate_range(u64::from(h.count) * 4) else {
+                            if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&dest).is_some() {
+                                remake_titles.push(dest);
+                            }
+                            continue;
+                        };
+                        let Some((entries, table_va, copies_va, tbl_buf, cpy_buf, blas_holds)) = blas_table(backend) else {
+                            if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&dest).is_some() {
+                                remake_titles.push(dest);
+                            }
+                            continue;
+                        };
+                        let Ok(inst_buf) = backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, u64::from(h.count) * 64, true, false) else {
+                            continue;
+                        };
+                        let out_va = backend.buffer_gpu_address(inst_buf);
+                        decoded_bufs.push(inst_buf);
+                        let array_va = ready.pool_gpu + range.at;
+                        l.hold(Box::new(range.clone()));
+                        tlas_range = Some(range);
+                        let bias = (src_va & 3) as u32;
+                        ensure_prep_barrier(l.list);
+                        let params = RtInstancesPassDesc {
+                            count: h.count,
+                            entries,
+                            bias,
+                            src_va: src_va - u64::from(bias),
+                            table_va,
+                            copies_va,
+                            out_va,
+                            misses_va: ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
+                            array_va,
+                        };
+                        if crate::host::breadcrumbs_on() {
+                            backend.cmd_set_marker(l.list, &format!("rt:instances count={}", h.count));
+                        }
+                        backend.cmd_rt_build_instances(l.list, &params);
+                        ran_compute = true;
+                        tlas_holds = blas_holds;
+                        l.hold(Box::new((tbl_buf, cpy_buf)));
+                        instance_va = out_va;
+                    }
+                } else {
+                    let mut ok = true;
+                    let mut transforms: Vec<(usize, [u32; 12])> = Vec::new();
+                    for gi in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+                        let g = h.descs + gi * 56;
+                        let Some(mut geo) = describe_geometry(g, ready.empty_gpu) else {
+                            ok = false;
+                            break;
+                        };
+                        let ib_title: u64 = read(g + 32).unwrap_or(0);
+                        let vb_title: u64 = read(g + 40).unwrap_or(0);
+                        let tf_title: u64 = read(g + 8).unwrap_or(0);
+                        let index_format: u32 = read(g + 16).unwrap_or(0);
+                        let vertex_format: u32 = read(g + 20).unwrap_or(0);
+                        let stride_word: u64 = read(g + 48).unwrap_or(0);
+                        let stride = stride_word & 0x7FFF;
+                        let swap = (stride_word & 0x8000) != 0;
+                        if geo.vertex_count > 0 && vb_title != 0 {
+                            let vlen = u64::from(geo.vertex_count - 1) * stride + vertex_bytes(vertex_format);
+                            if vertex_format == 16 {
+                                if let (Some(hdr_va), Some(src_va)) = (
+                                    crate::memory::host_address(l, vb_title.saturating_sub(32), 32, Ask::sized(Who::RtRange, 32)),
+                                    crate::memory::host_address(l, vb_title, vlen, Ask::sized(Who::RtRange, vlen)),
+                                ) && let Ok(dst_buf) = backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, u64::from(geo.vertex_count) * 12, true, false)
+                                {
+                                    let dst_va = backend.buffer_gpu_address(dst_buf);
+                                    ensure_prep_barrier(l.list);
+                                    backend.cmd_rt_decode_positions(l.list, geo.vertex_count, stride as u32, hdr_va, src_va, dst_va);
+                                    ran_compute = true;
+                                    decoded_bufs.push(dst_buf);
+                                    geo.vertex_buffer_va = dst_va;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else if let Some(va) = crate::memory::host_address(l, vb_title, vlen, Ask::sized(Who::RtRange, vlen)) {
+                                geo.vertex_buffer_va = va;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            geo.vertex_buffer_va = 0;
+                        }
+                        if ib_title != 0 && geo.index_count > 0 {
+                            if index_format == 53 {
+                                let tris = geo.index_count / 3;
+                                let packed_len = crate::bvh::packed_indices(ib_title).max(16);
+                                if let Some(src_va) = crate::memory::host_address(l, ib_title, packed_len, Ask::sized(Who::RtRange, packed_len))
+                                    && let Ok(dst_buf) = backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, u64::from(tris).next_multiple_of(2) * 6, true, false)
+                                {
+                                    let dst_va = backend.buffer_gpu_address(dst_buf);
+                                    let bias = (src_va & 3) as u32;
+                                    ensure_prep_barrier(l.list);
+                                    backend.cmd_rt_decode_indices(l.list, tris, swap, bias, src_va - u64::from(bias), dst_va);
+                                    ran_compute = true;
+                                    decoded_bufs.push(dst_buf);
+                                    geo.index_buffer_va = dst_va;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                let ilen = u64::from(geo.index_count) * if index_format == 42 { 4 } else { 2 };
+                                if let Some(va) = crate::memory::host_address(l, ib_title, ilen, Ask::sized(Who::RtRange, ilen)) {
+                                    geo.index_buffer_va = va;
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            geo.index_buffer_va = 0;
+                        }
+                        geo.transform_va = 0;
+                        if tf_title != 0 {
+                            let Some(tf_bytes) = read::<[u32; 12]>(tf_title) else {
+                                ok = false;
+                                break;
+                            };
+                            transforms.push((geometries.len(), tf_bytes));
+                        }
+                        geometries.push(geo);
+                    }
+                    if ok && !transforms.is_empty() {
+                        let tf_size = (transforms.len() as u64) * 48 + 16;
+                        match backend.create_buffer(MemoryKind::Upload, MemoryPool::RayTracing, tf_size, false, false) {
+                            Ok(tf_buf) => {
+                                if let Some(ptr) = backend.buffer_mapped_ptr(tf_buf) {
+                                    let raw_va = backend.buffer_gpu_address(tf_buf);
+                                    let aligned_va = raw_va.next_multiple_of(16);
+                                    let pad = (aligned_va - raw_va) as usize;
+                                    for (idx, (gi, bytes)) in transforms.into_iter().enumerate() {
+                                        let off = idx * 48;
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<u8>(), ptr.add(pad + off), 48);
+                                        }
+                                        geometries[gi].transform_va = aligned_va + off as u64;
+                                    }
+                                    decoded_bufs.push(tf_buf);
+                                } else {
+                                    backend.destroy_buffer(tf_buf);
+                                    ok = false;
+                                }
+                            }
+                            Err(_) => {
+                                ok = false;
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                }
+
+                let accel_inputs = if h.top {
+                    AccelStructInputs::TopLevel { num_instances: h.count, instance_descs_va: instance_va }
+                } else {
+                    AccelStructInputs::BottomLevel { geometries }
+                };
+                let src_key = if source != 0 { source } else { dest };
+                let mut updating = (h.flags & PERFORM_UPDATE) != 0;
+                if updating {
+                    let can_update = {
+                        let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+                        m.get(&src_key).is_some_and(|s| s.top == h.top && (s.flags & ALLOW_UPDATE) != 0)
+                    };
+                    if can_update {
+                        h.flags |= ALLOW_UPDATE;
+                    } else {
+                        h.flags &= !PERFORM_UPDATE;
+                        updating = false;
+                    }
+                }
+                let Ok(info) = backend.rt_prebuild_info(&accel_inputs, h.flags) else { continue };
+                let result_size = info.result_data_max_size.max(256).next_multiple_of(256);
+
+                let in_place = if updating && src_key == dest {
+                    let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+                    m.get(&dest).filter(|s| s.top == h.top && (s.flags & ALLOW_UPDATE) != 0 && s.size >= result_size).cloned()
+                } else {
+                    None
+                };
+                if updating && src_key == dest && in_place.is_none() {
+                    h.flags &= !PERFORM_UPDATE;
+                    updating = false;
+                }
+                let src_struct = if let Some(ref existing) = in_place {
+                    Some(existing.clone())
+                } else if updating {
+                    let found = MAP.lock().unwrap_or_else(|e| e.into_inner()).get(&src_key).filter(|s| s.top == h.top && (s.flags & ALLOW_UPDATE) != 0).cloned();
+                    if found.is_none() {
+                        h.flags &= !PERFORM_UPDATE;
+                        updating = false;
+                    }
+                    found
+                } else {
+                    None
+                };
+                let src_handle = src_struct.as_ref().map(|s| s.owned.handle);
+                if let Some(ref src_s) = src_struct {
+                    l.hold(Box::new(src_s.clone()));
+                }
+
+                let (owned, gpu, size, created_new) = if let Some(ref existing) = in_place {
+                    (existing.owned.clone(), existing.gpu, existing.size, false)
+                } else {
+                    let (buf, offset, owned_buf) = match find_block_offset(dest) {
+                        Some((b, off, avail)) if avail >= result_size && off.is_multiple_of(256) => (b, off, false),
+                        _ => match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, result_size, true, true) {
+                            Ok(b) => (b, 0, true),
+                            Err(_) => continue,
+                        },
+                    };
+                    let level = if h.top { AccelStructLevel::TopLevel } else { AccelStructLevel::BottomLevel };
+                    let Ok(handle) = backend.create_accel_struct(level, buf, offset, result_size) else {
+                        if owned_buf {
+                            backend.destroy_buffer(buf);
+                        }
+                        continue;
+                    };
+                    let gpu = backend.accel_struct_gpu_address(handle);
+                    (Arc::new(AccelOwned { handle, buf, owned_buf }), gpu, result_size, true)
+                };
+                let handle = owned.handle;
+
+                let raw_scratch = if updating {
+                    info.scratch_data_size.max(info.update_scratch_data_size)
+                } else {
+                    info.scratch_data_size
+                };
+                let need = raw_scratch.max(256).next_multiple_of(256);
+                let scratch_offset = scratch_len;
+                scratch_len += need;
+
+                let post = if !posts.is_empty() && (h.flags & ALLOW_COMPACTION) != 0 {
+                    backend
+                        .create_buffer(MemoryKind::ReadBack, MemoryPool::RayTracing, 8, false, false)
+                        .ok()
+                        .and_then(|pb| {
+                            let ptr = backend.buffer_mapped_ptr(pb)?;
+                            unsafe { std::ptr::write_bytes(ptr, 0, 8) };
+                            Some((Arc::new(PostBuild { buf: pb, data: ptr.cast() }), 0u32))
+                        })
+                } else {
+                    None
+                };
+
+                let mut tri_range = None;
+                let mut blas_changed = created_new && !h.top;
+                if let AccelStructInputs::BottomLevel { geometries } = &accel_inputs {
+                    let tris: u64 = geometries
+                        .iter()
+                        .map(|g| u64::from(if g.index_format == DxgiFormat::UNKNOWN { g.vertex_count / 3 } else { g.index_count / 3 }))
+                        .sum();
+                    if tris > 0 {
+                        let need_tri = 4 * (geometries.len() as u64 + 2) + 36 * tris;
+                        let reused = in_place
+                            .as_ref()
+                            .and_then(|s| s.range.clone())
+                            .filter(|r| r.len >= need_tri);
+                        tri_range = reused.or_else(|| {
+                            blas_changed = true;
+                            allocate_range(need_tri)
+                        });
+                    }
+                }
+
+                let new_s = Arc::new(Structure {
+                    owned,
+                    gpu,
+                    top: h.top,
+                    flags: h.flags,
+                    size,
+                    range: if h.top { tlas_range } else { tri_range.clone() },
+                    post: post.clone(),
+                    holds: tlas_holds,
+                });
+                MAP.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, new_s.clone());
+                l.hold(Box::new(new_s));
+                if blas_changed {
+                    bump_blas_gen();
+                }
+                if h.top {
+                    remake_titles.push(dest);
+                }
+
+                pending.push(PendingBuild {
+                    dest,
+                    source: if updating { src_key } else { 0 },
+                    top: h.top,
+                    count: h.count,
+                    flags: h.flags,
+                    handle,
+                    src_handle,
+                    inputs: accel_inputs,
+                    scratch_offset,
+                    post,
+                    posts,
+                    tri_range,
+                    created_new,
+                });
+            }
+
+            if !pending.is_empty() {
+                match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, scratch_len + 256, true, false) {
+                    Ok(scratch_buf) => {
+                        let scratch_base = backend.buffer_gpu_address(scratch_buf).next_multiple_of(256);
+                        decoded_bufs.push(scratch_buf);
+                        emit_barrier(
+                            backend,
+                            l.list,
+                            BarrierSync::ALL.0,
+                            BarrierAccess::COMMON.0,
+                            BarrierSync::BUILD_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
+                            BarrierAccess::RTAS_READ.0
+                                | BarrierAccess::RTAS_WRITE.0
+                                | BarrierAccess::SHADER_RESOURCE.0
+                                | BarrierAccess::UNORDERED_ACCESS.0,
+                        );
+                        for job in &pending {
+                            if let (AccelStructInputs::BottomLevel { geometries }, Some(range)) = (&job.inputs, &job.tri_range) {
+                                let mut first = 0u32;
+                                for (gi, g) in geometries.iter().enumerate() {
+                                    let gt = if g.index_format == DxgiFormat::UNKNOWN { g.vertex_count / 3 } else { g.index_count / 3 };
+                                    if gt > 0 && g.vertex_buffer_va != 0 {
+                                        let params = RtTrianglesPassDesc {
+                                            triangles: gt,
+                                            first,
+                                            geometry: gi as u32,
+                                            geometries: geometries.len() as u32,
+                                            format: g.vertex_format.0,
+                                            stride: g.vertex_stride as u32,
+                                            vertices: g.vertex_count,
+                                            vbias: 0,
+                                            index_size: if g.index_format == DxgiFormat::R32_UINT { 4 } else if g.index_format == DxgiFormat::R16_UINT { 2 } else { 0 },
+                                            ibias: 0,
+                                            transform: u32::from(g.transform_va != 0),
+                                            tbias: 0,
+                                            threads: gt,
+                                            vb_va: g.vertex_buffer_va,
+                                            ib_va: g.index_buffer_va,
+                                            tf_va: g.transform_va,
+                                            out_va: ready.pool_gpu + range.at,
+                                        };
+                                        backend.cmd_rt_copy_triangles(l.list, &params);
+                                        ran_compute = true;
+                                        first += gt;
+                                    }
+                                }
+                            }
+                        }
+                        let mut has_blas = false;
+                        let mut emitted_tlas_barrier = false;
+                        let mut written_dests = BTreeSet::new();
+                        for job in &pending {
+                            if job.top && has_blas && !emitted_tlas_barrier {
+                                emitted_tlas_barrier = true;
+                                emit_barrier(
+                                    backend,
+                                    l.list,
+                                    BarrierSync::BUILD_RTAS.0,
+                                    BarrierAccess::RTAS_WRITE.0,
+                                    BarrierSync::BUILD_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
+                                    BarrierAccess::RTAS_READ.0
+                                        | BarrierAccess::RTAS_WRITE.0
+                                        | BarrierAccess::SHADER_RESOURCE.0,
+                                );
+                                written_dests.clear();
+                            } else if written_dests.contains(&job.dest)
+                                || (job.source != 0 && written_dests.contains(&job.source))
+                            {
+                                emit_barrier(
+                                    backend,
+                                    l.list,
+                                    BarrierSync::BUILD_RTAS.0,
+                                    BarrierAccess::RTAS_WRITE.0,
+                                    BarrierSync::BUILD_RTAS.0,
+                                    BarrierAccess::RTAS_READ.0 | BarrierAccess::RTAS_WRITE.0,
+                                );
+                                written_dests.clear();
+                            }
+                            let scratch_va = scratch_base + job.scratch_offset;
+                            let post_arg = job.post.as_ref().map(|(pb, slot)| (pb.buf, u64::from(*slot) * 8));
+                            if trace_ops() {
+                                l.note_pipeline(&format!(
+                                    "[bvh build top={} count={} flags={:#x} scratch_va={:#x} posts={}]",
+                                    job.top, job.count, job.flags, scratch_va, job.posts.len()
+                                ));
+                            }
+                            if crate::host::breadcrumbs_on() {
+                                let kind = if job.top { "tlas" } else { "blas" };
+                                backend.cmd_set_marker(l.list, &format!("rt:build:{kind} count={} flags={:#x}", job.count, job.flags));
+                            }
+                            backend.cmd_build_accel_struct(
+                                l.list,
+                                job.handle,
+                                job.src_handle,
+                                &job.inputs,
+                                job.flags,
+                                scratch_va,
+                                post_arg,
+                            );
+                            if let Some((pb, slot)) = &job.post {
+                                let mut pm = POST_MAP.lock().unwrap_or_else(|e| e.into_inner());
+                                for &post_addr in &job.posts {
+                                    pm.insert(post_addr as usize, (pb.clone(), *slot));
+                                }
+                            }
+                            written_dests.insert(job.dest);
+                            if !job.top {
+                                has_blas = true;
+                                BLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                TLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            BUILDS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        emit_barrier(
+                            backend,
+                            l.list,
+                            BarrierSync::BUILD_RTAS.0 | BarrierSync::COPY_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
+                            BarrierAccess::RTAS_WRITE.0 | BarrierAccess::UNORDERED_ACCESS.0,
+                            BarrierSync::BUILD_RTAS.0 | BarrierSync::COPY_RTAS.0 | BarrierSync::ALL_SHADING.0,
+                            BarrierAccess::RTAS_READ.0
+                                | BarrierAccess::RTAS_WRITE.0
+                                | BarrierAccess::SHADER_RESOURCE.0
+                                | BarrierAccess::UNORDERED_ACCESS.0,
+                        );
+                    }
+                    Err(_) => {
+                        let mut m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut removed_blas = false;
+                        for job in &pending {
+                            if job.created_new && m.remove(&job.dest).is_some_and(|s| !s.top) {
+                                removed_blas = true;
+                            }
+                        }
+                        drop(m);
+                        if removed_blas {
+                            bump_blas_gen();
+                        }
+                        remake_titles.clear();
+                    }
+                }
+            }
+            for title in remake_titles {
+                remake_shown(title);
+            }
+            if ran_compute {
+                state.host_compute_lost();
+            }
+            if !decoded_bufs.is_empty() {
+                struct TempBufs(Vec<BufferId>);
+                impl Drop for TempBufs {
+                    fn drop(&mut self) {
+                        if let Some(h) = crate::host::host() {
+                            for &id in &self.0 {
+                                h.retire_buffer(id);
+                            }
+                        } else if let Some(b) = crate::backend::backend() {
+                            for &id in &self.0 {
+                                b.destroy_buffer(id);
+                            }
+                        }
+                    }
+                }
+                l.hold(Box::new(TempBufs(decoded_bufs)));
+            }
+        });
+    }
+
+    pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+        let Some(ready) = ready() else { return };
+        let Some(backend) = crate::backend::backend() else { return };
+        let Some(src) = MAP.lock().unwrap_or_else(|e| e.into_inner()).get(&source).cloned() else { return };
+        let compact = if mode == 1 && (src.flags & ALLOW_COMPACTION) != 0 {
+            src.compacted_size()
+        } else {
+            None
+        };
+        let copy_mode = if compact.is_some() { AccelStructCopyMode::Compact } else { AccelStructCopyMode::Clone };
+        let size = compact.unwrap_or(src.size);
+        let (buf, offset, owned_buf) = match find_block_offset(dest) {
+            Some((b, off, avail)) if avail >= size && off.is_multiple_of(256) => (b, off, false),
+            _ => match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, size, true, true) {
+                Ok(b) => (b, 0, true),
+                Err(_) => return,
+            },
+        };
+        let level = if src.top { AccelStructLevel::TopLevel } else { AccelStructLevel::BottomLevel };
+        let Ok(dst_handle) = backend.create_accel_struct(level, buf, offset, size) else {
+            if owned_buf {
+                backend.destroy_buffer(buf);
+            }
+            return;
+        };
+        let gpu = backend.accel_struct_gpu_address(dst_handle);
+        let dst_range = src.range.as_ref().and_then(|r| {
+            let new_r = allocate_range(r.len)?;
+            Some((r.at, new_r))
+        });
+        let dst = Arc::new(Structure {
+            owned: Arc::new(AccelOwned { handle: dst_handle, buf, owned_buf }),
+            gpu,
+            top: src.top,
+            flags: if compact.is_some() { src.flags & !ALLOW_COMPACTION } else { src.flags },
+            size,
+            range: dst_range.as_ref().map(|(_, r)| r.clone()),
+            post: if compact.is_some() { None } else { src.post.clone() },
+            holds: src.holds.clone(),
+        });
+        let recorded = crate::list::with_recording(list as crate::object::This, |l, state| {
+            l.hold(Box::new(src.clone()));
+            l.hold(Box::new(dst.clone()));
+            if trace_ops() {
+                l.note_pipeline(&format!("[bvh copy top={} mode={}]", src.top, mode));
+            }
+            emit_barrier(
+                backend,
+                l.list,
+                BarrierSync::BUILD_RTAS.0 | BarrierSync::COPY_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
+                BarrierAccess::RTAS_WRITE.0 | BarrierAccess::UNORDERED_ACCESS.0,
+                BarrierSync::COPY_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
+                BarrierAccess::RTAS_READ.0
+                    | BarrierAccess::RTAS_WRITE.0
+                    | BarrierAccess::SHADER_RESOURCE.0
+                    | BarrierAccess::UNORDERED_ACCESS.0,
+            );
+            if crate::host::breadcrumbs_on() {
+                let kind = if src.top { "tlas" } else { "blas" };
+                backend.cmd_set_marker(l.list, &format!("rt:copy:{kind} mode={mode}"));
+            }
+            backend.cmd_copy_accel_struct(l.list, dst_handle, src.owned.handle, copy_mode);
+            if let Some((src_at, ref new_r)) = dst_range {
+                backend.cmd_rt_copy_pool(l.list, new_r.at as u32, src_at as u32, (new_r.len / 4) as u32, ready.pool_gpu);
+                state.host_compute_lost();
+            }
+            emit_barrier(
+                backend,
+                l.list,
+                BarrierSync::COPY_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
+                BarrierAccess::RTAS_WRITE.0 | BarrierAccess::UNORDERED_ACCESS.0,
+                BarrierSync::BUILD_RTAS.0 | BarrierSync::COPY_RTAS.0 | BarrierSync::ALL_SHADING.0,
+                BarrierAccess::RTAS_READ.0
+                    | BarrierAccess::RTAS_WRITE.0
+                    | BarrierAccess::SHADER_RESOURCE.0
+                    | BarrierAccess::UNORDERED_ACCESS.0,
+            );
+        });
+        if recorded.is_none() {
+            return;
+        }
+        let top = dst.top;
+        MAP.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, dst);
+        if top {
+            remake_shown(dest);
+        } else {
+            bump_blas_gen();
+        }
+        COPIES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> bool {
+        if len != 8 {
+            return false;
+        }
+        let found = POST_MAP.lock().unwrap_or_else(|e| e.into_inner()).get(&from).cloned();
+        let Some((pb, slot)) = found else {
+            return false;
+        };
+        let ptr = unsafe { pb.data.add(slot as usize) } as usize;
+        l.defer_write(to as *mut u8, crate::queue::Written::Mapped(ptr), 8);
+        l.hold(Box::new(pb));
+        true
+    }
+
+    pub(crate) fn released(at: usize, len: usize) {
+        let start = at as u64;
+        let end = start.saturating_add(len as u64);
+        let mut m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = m.range(start..end).map(|(&k, _)| k).collect();
+        let mut removed_blas = false;
+        for k in keys {
+            if m.remove(&k).is_some_and(|s| !s.top) {
+                removed_blas = true;
+            }
+        }
+        drop(m);
+        if removed_blas {
+            bump_blas_gen();
+        }
+        let mut pm = POST_MAP.lock().unwrap_or_else(|e| e.into_inner());
+        let pkeys: Vec<usize> = pm.range(at..at.saturating_add(len)).map(|(&k, _)| k).collect();
+        for k in pkeys {
+            pm.remove(&k);
+        }
+    }
+
+    pub(crate) fn window_opened(_base: u64, _len: u64) {}
+
+    pub(crate) fn structure(list: &HostList, title: Option<u64>, _hash: &str, _view: u32) -> Option<(u64, u64)> {
+        let ready = made()?;
+        let pool = ready.pool_gpu;
+        if let Some(title) = title {
+            let found = MAP.lock().unwrap_or_else(|e| e.into_inner()).get(&title).filter(|s| s.top).cloned();
+            if let Some(s) = found {
+                let array = match &s.range {
+                    Some(r) => pool + r.at,
+                    None => pool,
+                };
+                let gpu = s.gpu;
+                list.hold(Box::new(s));
+                note_live_tlas_bind();
+                return Some((gpu, array));
+            }
+        }
+        Some((ready.empty_gpu, pool))
+    }
+
+    pub(crate) fn structure_bda(
+        list: &HostList,
+        title: Option<u64>,
+        _hash: &str,
+        _view: u32,
+    ) -> Option<(u64, u64, u32)> {
+        let ready = made()?;
+        let pool = ready.pool_gpu;
+        let full = ready.pool_size.min(u64::from(u32::MAX)) as u32;
+        if let Some(title) = title {
+            let found = MAP.lock().unwrap_or_else(|e| e.into_inner()).get(&title).filter(|s| s.top).cloned();
+            if let Some(s) = found {
+                let (array, size) = match &s.range {
+                    Some(r) => (pool + r.at, r.len.min(u64::from(u32::MAX)) as u32),
+                    None => (pool, full),
+                };
+                let gpu = s.gpu;
+                list.hold(Box::new(s));
+                note_live_tlas_bind();
+                return Some((gpu, array, size));
+            }
+        }
+        Some((ready.empty_gpu, pool, full))
+    }
+
+    fn note_live_tlas_bind() {
+        if LIVE_TLAS_BINDS.fetch_add(1, Ordering::Relaxed) == 0 {
+            log_stats("first_live_tlas");
+        }
+    }
+
+    pub(crate) fn log_stats(reason: &str) {
+        let shown_slots = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::info!(
+            reason,
+            blas_builds = BLAS_BUILDS.load(Ordering::Relaxed),
+            tlas_builds = TLAS_BUILDS.load(Ordering::Relaxed),
+            shown_slots,
+            live_tlas_binds = LIVE_TLAS_BINDS.load(Ordering::Relaxed),
+            drawn = crate::draw::drawn(),
+            dispatched = crate::draw::dispatched(),
+            dropped = crate::draw::dropped_now(),
+            "host ray tracing: live status"
+        );
+    }
+
+    pub(crate) fn show(handle: u64, title: u64, heap: DescHeapHandle, slot: u32) -> Option<BufferId> {
+        let Some(ready) = made() else {
+            if handle != 0 {
+                SHOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, (title, None));
+            }
+            return None;
+        };
+        let backend = crate::backend::backend()?;
+        let (accel, gpu, buf, is_live) = {
+            let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+            m.get(&title)
+                .filter(|s| s.top)
+                .map_or((ready.empty, ready.empty_gpu, ready.empty_buf, false), |s| (s.owned.handle, s.gpu, s.owned.buf, true))
+        };
+        if handle != 0 {
+            SHOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, (title, Some(accel)));
+        }
+        if is_live {
+            note_live_tlas_bind();
+        }
+        backend.write_srv_accel_struct(heap, slot, gpu);
+        Some(buf)
+    }
+
+    pub(crate) fn show_on(list: &HostList, title: u64, heap: DescHeapHandle, slot: u32) -> Option<BufferId> {
+        let ready = made()?;
+        let backend = crate::backend::backend()?;
+        let found = MAP.lock().unwrap_or_else(|e| e.into_inner()).get(&title).filter(|s| s.top).cloned();
+        let (gpu, buf) = if let Some(s) = found {
+            let gpu = s.gpu;
+            let buf = s.owned.buf;
+            list.hold(Box::new(s));
+            note_live_tlas_bind();
+            (gpu, buf)
+        } else {
+            (ready.empty_gpu, ready.empty_buf)
+        };
+        backend.write_srv_accel_struct(heap, slot, gpu);
+        Some(buf)
+    }
+
+    pub(crate) fn heap_structures(list: &HostList, _hash: &str) -> bool {
+        if made().is_none() {
+            return false;
+        }
+        let entries: Vec<(u64, u64, Option<AccelStructHandle>)> = {
+            let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            shown.iter().map(|(&h, &(t, a))| (h, t, a)).collect()
+        };
+        let mut stale = Vec::new();
+        let mut unmade = Vec::new();
+        let mut titles = Vec::new();
+        {
+            let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+            for &(h, title, last_handle) in &entries {
+                if crate::descriptor::structure_view_at(h) != Some(title) {
+                    stale.push(h);
+                    continue;
+                }
+                let live_handle = m.get(&title).filter(|s| s.top).map(|s| s.owned.handle);
+                if last_handle.is_none() || (live_handle.is_some() && last_handle != live_handle) {
+                    unmade.push(h);
+                }
+                if !titles.contains(&title) {
+                    titles.push(title);
+                }
+            }
+        }
+        if !stale.is_empty() {
+            let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            for h in stale {
+                shown.remove(&h);
+            }
+        }
+        for handle in unmade {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+        }
+        if !titles.is_empty() {
+            let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
+            for title in titles {
+                if let Some(s) = m.get(&title).filter(|s| s.top) {
+                    list.hold(Box::new(s.clone()));
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn pool() -> Option<u64> {
+        Some(made()?.pool_gpu)
+    }
+
+    pub(crate) fn pool_bda() -> Option<(u64, u32)> {
+        let r = made()?;
+        Some((r.pool_gpu, r.pool_size.min(u64::from(u32::MAX)) as u32))
+    }
+
+    pub(crate) fn counters() -> Option<u64> {
+        Some(made()?.counts_gpu)
+    }
+
+    pub(crate) fn counts_bda() -> Option<(u64, u32)> {
+        let r = made()?;
+        Some((r.counts_gpu, COUNTS_DWORDS * 4))
+    }
+
+    pub(crate) fn walks_bound(_hash: &str) {}
+    pub(crate) fn walks_unbuilt(_hash: &str) {}
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn report(frames: f64) {
+        let b = BUILDS.swap(0, Ordering::Relaxed) as f64 / frames;
+        let c = COPIES.swap(0, Ordering::Relaxed) as f64 / frames;
+        tracing::debug!("  host ray tracing (HostBackend): {:.1} builds, {:.1} copies per frame", b, c);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn show_records_handle_before_ready() {
+            let handle = 0xdead_beef_0001u64;
+            let title = 0x1000_2000u64;
+            SHOWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+            let heap = DescHeapHandle(std::num::NonZeroU64::new(1).unwrap());
+            let res = show(handle, title, heap, 0);
+            assert!(res.is_none());
+            let entry = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+            assert_eq!(entry, Some((title, None)));
+            assert!(show(0, title, heap, 0).is_none());
+            assert!(!SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&0));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{
+    Range, block, built, copied, counters, counts_bda, freed, heap_structures, log_stats, pool, pool_bda, prebuild,
+    rehydrated, released, show, show_on, size_copied, structure, structure_bda, walks_bound, walks_unbuilt,
+    window_opened,
+};
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub(crate) use linux::report;

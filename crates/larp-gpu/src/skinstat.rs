@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
 };
@@ -41,7 +42,13 @@ const GAP: u64 = 16;
 
 /// Whether `desc` is a sun-tan texture's: 256x256, one mip, a 10:10:10:2
 /// format (typeless, unorm or uint), unordered access allowed.
-fn is(desc: &D3D12_RESOURCE_DESC) -> bool {
+#[cfg(windows)]
+type Desc = D3D12_RESOURCE_DESC;
+#[cfg(target_os = "linux")]
+type Desc = larp_gpu_abi::ResourceDesc;
+
+#[cfg(windows)]
+fn is(desc: &Desc) -> bool {
     desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.Width == 256
         && desc.Height == 256
@@ -50,7 +57,17 @@ fn is(desc: &D3D12_RESOURCE_DESC) -> bool {
         && desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
 }
 
-fn with(resource: usize, desc: &D3D12_RESOURCE_DESC, f: impl FnOnce(&mut Seen, u64)) {
+#[cfg(target_os = "linux")]
+fn is(desc: &Desc) -> bool {
+    desc.dimension == 3
+        && desc.width == 256
+        && desc.height == 256
+        && desc.mip_levels == 1
+        && (23..=25).contains(&desc.format.0)
+        && desc.flags & 0x4 != 0
+}
+
+fn with(resource: usize, desc: &Desc, f: impl FnOnce(&mut Seen, u64)) {
     if !is(desc) {
         return;
     }
@@ -61,7 +78,7 @@ fn with(resource: usize, desc: &D3D12_RESOURCE_DESC, f: impl FnOnce(&mut Seen, u
 
 /// A draw or dispatch reads texture `resource` (the title's object) through
 /// a shader resource view.
-pub(crate) fn read(resource: usize, desc: &D3D12_RESOURCE_DESC) {
+pub(crate) fn read(resource: usize, desc: &Desc) {
     with(resource, desc, |s, frame| {
         if s.first_read.is_none() || frame > s.last_read + GAP {
             tracing::debug!(
@@ -84,7 +101,7 @@ pub(crate) fn read(resource: usize, desc: &D3D12_RESOURCE_DESC) {
 }
 
 /// A command writes texture `resource` through an unordered access view.
-pub(crate) fn written(resource: usize, desc: &D3D12_RESOURCE_DESC) {
+pub(crate) fn written(resource: usize, desc: &Desc) {
     with(resource, desc, |s, frame| {
         if s.first_write.is_none() || frame > s.last_write + GAP {
             tracing::debug!(

@@ -33,10 +33,18 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
 
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::{BufferId, CmdListHandle, LegacyBarrier, MemoryKind, MemoryPool};
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
 use crate::shadow::Shadow;
+
+#[cfg(windows)]
+type HostBuffer = ID3D12Resource;
+#[cfg(target_os = "linux")]
+type HostBuffer = BufferId;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -58,7 +66,7 @@ pub(crate) struct Readback {
     #[cfg(feature = "diagnostics")]
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
-    buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
+    buffers: Mutex<Vec<(HostBuffer, u64)>>,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
@@ -110,7 +118,7 @@ impl Readback {
 
     /// A read-back buffer of its size that no submission in the air uses,
     /// noted as used by `number`.
-    fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
+    fn buffer(&self, host: &Host, number: u64) -> Option<HostBuffer> {
         const MOST: usize = 4;
         let finished = crate::host::finished();
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -118,14 +126,37 @@ impl Readback {
             b.1 = number;
             return Some(b.0.clone());
         }
-        let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
-        crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
+        #[cfg(windows)]
+        let buffer = {
+            let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
+            crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
+            buffer
+        };
+        #[cfg(target_os = "linux")]
+        let buffer = {
+            let _ = host;
+            let backend = crate::backend::backend()?;
+            let buffer = backend.create_buffer(MemoryKind::ReadBack, MemoryPool::ReadBack, self.len as u64, false, false).ok()?;
+            backend.set_buffer_debug_name(buffer, &format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
+            buffer
+        };
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
         }
         Some(buffer)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Readback {
+    fn drop(&mut self) {
+        if let Some(backend) = crate::backend::backend() {
+            for (buf, _) in self.buffers.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                backend.destroy_buffer(buf);
+            }
+        }
     }
 }
 
@@ -302,7 +333,7 @@ pub(crate) fn released(start: usize) -> bool {
 pub(super) struct Span {
     rb: Arc<Readback>,
     shadow: Arc<Shadow>,
-    buffer: ID3D12Resource,
+    buffer: HostBuffer,
     /// The range copied, as offsets in the object.
     from: usize,
     to: usize,
@@ -317,7 +348,7 @@ pub(crate) struct Back {
     rb: Arc<Readback>,
     /// Holds the card buffer until the copy has run.
     _shadow: Arc<Shadow>,
-    buffer: ID3D12Resource,
+    buffer: HostBuffer,
     from: usize,
     to: usize,
     /// The frame it was sent in.
@@ -396,6 +427,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> 
 }
 
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
+#[cfg(windows)]
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Span]) {
     if copies.is_empty() {
         return;
@@ -408,6 +440,18 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Span]) {
         for c in copies {
             list.CopyBufferRegion(&c.buffer, c.from as u64, &c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn record(list: CmdListHandle, copies: &[Span]) {
+    if copies.is_empty() {
+        return;
+    }
+    let Some(backend) = crate::backend::backend() else { return };
+    backend.cmd_legacy_barriers(list, &[LegacyBarrier::Uav { buffer: None }]);
+    for c in copies {
+        backend.cmd_copy_buffer_region(list, c.buffer, c.from as u64, c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
     }
 }
 
@@ -484,23 +528,39 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         let len = back.to - back.from;
-        let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: back.from, End: back.to };
-        // SAFETY: our read-back buffer, written by the submission that has
-        // run; the range lies inside it.
-        if unsafe { back.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
-            add(NOT_MAPPED, 1);
-            once!("a readback object's read-back buffer could not be mapped: not written");
-            continue;
-        }
+        #[cfg(windows)]
+        let data = {
+            let mut data = std::ptr::null_mut();
+            let read = D3D12_RANGE { Begin: back.from, End: back.to };
+            // SAFETY: our read-back buffer, written by the submission that has
+            // run; the range lies inside it.
+            if unsafe { back.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+                add(NOT_MAPPED, 1);
+                once!("a readback object's read-back buffer could not be mapped: not written");
+                continue;
+            }
+            data.cast::<u8>()
+        };
+        #[cfg(target_os = "linux")]
+        let data = {
+            let Some(ptr) = crate::backend::backend().and_then(|b| b.buffer_mapped_ptr(back.buffer)) else {
+                add(NOT_MAPPED, 1);
+                once!("a readback object's read-back buffer could not be mapped: not written");
+                continue;
+            };
+            ptr
+        };
         let at = rb.start + back.from;
         rb.seq.fetch_add(1, Relaxed);
         crate::watch::our_write(at, len, || {
             // SAFETY: the mapped range read above.
-            crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(back.from) }, len);
+            crate::host::write_mapped(at as *mut u8, unsafe { data.add(back.from) }, len);
         });
+        #[cfg(windows)]
         // SAFETY: mapped above; nothing written.
-        unsafe { back.buffer.Unmap(0, None) };
+        unsafe {
+            back.buffer.Unmap(0, None);
+        }
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
@@ -647,18 +707,31 @@ fn verify(back: &Back, (hash, seq, sent): ([u8; 32], u64, u64)) {
         add(VERIFY_SKIPPED, 1);
         return;
     }
-    let mut data = std::ptr::null_mut();
-    let read = D3D12_RANGE { Begin: 0, End: rb.len };
-    // SAFETY: our read-back buffer of the object's size, written by the
-    // submission that has run.
-    if unsafe { back.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
-        add(VERIFY_SKIPPED, 1);
-        return;
-    }
-    // SAFETY: mapped above, `len` bytes.
-    let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
-    // SAFETY: mapped above; nothing written.
-    unsafe { back.buffer.Unmap(0, None) };
+    #[cfg(windows)]
+    let card = {
+        let mut data = std::ptr::null_mut();
+        let read = D3D12_RANGE { Begin: 0, End: rb.len };
+        // SAFETY: our read-back buffer of the object's size, written by the
+        // submission that has run.
+        if unsafe { back.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+            add(VERIFY_SKIPPED, 1);
+            return;
+        }
+        // SAFETY: mapped above, `len` bytes.
+        let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
+        // SAFETY: mapped above; nothing written.
+        unsafe { back.buffer.Unmap(0, None) };
+        card
+    };
+    #[cfg(target_os = "linux")]
+    let card = {
+        let Some(data) = crate::backend::backend().and_then(|b| b.buffer_mapped_ptr(back.buffer)) else {
+            add(VERIFY_SKIPPED, 1);
+            return;
+        };
+        // SAFETY: persistently mapped read-back buffer of at least `rb.len` bytes.
+        *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast_const(), rb.len) }).as_bytes()
+    };
     if card == hash {
         add(VERIFY_EQUAL, 1);
     } else {

@@ -3,6 +3,7 @@
 //! `LARP_DARK_TITLE`: unset or `auto` follows the system theme, `1` is always
 //! dark, `0` leaves the window alone. Ported from Darner (`theme.rs`, GPL-3.0-or-later).
 
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Auto,
@@ -10,6 +11,7 @@ enum Mode {
     Off,
 }
 
+#[cfg(windows)]
 impl Mode {
     fn parse(text: Option<&str>) -> Mode {
         match text.map(str::trim) {
@@ -20,6 +22,7 @@ impl Mode {
     }
 }
 
+#[cfg(windows)]
 fn wants_dark(mode: Mode, apps_use_light_theme: Option<u32>) -> Option<bool> {
     match mode {
         Mode::Off => None,
@@ -30,6 +33,12 @@ fn wants_dark(mode: Mode, apps_use_light_theme: Option<u32>) -> Option<bool> {
 
 #[cfg(windows)]
 pub(crate) use imp::{apply, apply_for_setting};
+
+#[cfg(not(windows))]
+pub(crate) fn apply(_: *mut std::ffi::c_void) {}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_for_setting(_: *mut std::ffi::c_void, _: isize) {}
 
 #[cfg(windows)]
 mod imp {

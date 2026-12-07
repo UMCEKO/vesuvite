@@ -14,7 +14,10 @@
 use std::cell::RefCell;
 use std::sync::Mutex;
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+};
 
 use crate::detour::{DetourError, call_site};
 
@@ -34,13 +37,15 @@ thread_local! {
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
+extern "win64" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
     SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
 }
 
-extern "C" fn leave() -> usize {
-    let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
+extern "win64" fn leave() -> usize {
+    let (site, back, first) = UNDER_WAY
+        .with_borrow_mut(|calls| calls.pop())
+        .expect("a call that was entered");
     let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
     (site.after)(first, site.cookie);
     back
@@ -50,10 +55,9 @@ unsafe extern "C" {
     fn larp_after_thunk();
 }
 
-std::arch::global_asm!(
-    "
-    .globl larp_after_thunk
-    .def larp_after_thunk; .scl 2; .type 32; .endef
+macro_rules! after_thunk_body {
+    () => {
+        "
 larp_after_thunk:
     push rcx
     push rdx
@@ -92,7 +96,31 @@ larp_after_thunk:
     movups xmm0, [rsp + 0x28]
     add rsp, 0x40
     jmp r11
-    ",
+    "
+    };
+}
+
+#[cfg(windows)]
+std::arch::global_asm!(
+    concat!(
+        "
+    .globl larp_after_thunk
+    .def larp_after_thunk; .scl 2; .type 32; .endef",
+        after_thunk_body!()
+    ),
+    enter = sym enter,
+    leave = sym leave,
+);
+
+#[cfg(target_os = "linux")]
+std::arch::global_asm!(
+    concat!(
+        "
+    .globl larp_after_thunk
+    .type larp_after_thunk, @function",
+        after_thunk_body!(),
+        ".size larp_after_thunk, .-larp_after_thunk\n"
+    ),
     enter = sym enter,
     leave = sym leave,
 );
@@ -105,12 +133,22 @@ larp_after_thunk:
 /// `target` is a call instruction of mapped title code with the bytes
 /// `old`; the function it names returns to its caller (no jump out past
 /// it, no exception through it); no title code runs yet.
-pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
+pub unsafe fn call_after(
+    target: usize,
+    old: &[u8; 5],
+    after: fn(usize, usize),
+    cookie: usize,
+) -> Result<(), DetourError> {
     const STUB: usize = 24;
-    let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
+    let callee = (target + 5)
+        .wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
     let site = {
         let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        sites.push(Site { callee, after, cookie });
+        sites.push(Site {
+            callee,
+            after,
+            cookie,
+        });
         sites.len() - 1
     };
     // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
@@ -120,16 +158,41 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
     code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);
-    // SAFETY: a fresh allocation of ours, written and then made executable;
-    // the call is replaced as `call_site` requires, by contract.
     unsafe {
-        let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
-        if stub == 0 {
-            return Err(DetourError::NoRoom(target));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
-        let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        #[cfg(windows)]
+        let stub = {
+            let stub = VirtualAlloc(
+                std::ptr::null(),
+                STUB,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            ) as usize;
+            if stub == 0 {
+                return Err(DetourError::NoRoom(target));
+            }
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
+            let mut was = 0u32;
+            VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+            stub
+        };
+        #[cfg(target_os = "linux")]
+        let stub = {
+            let len = STUB.next_multiple_of(4096);
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return Err(DetourError::NoRoom(target));
+            }
+            std::ptr::copy_nonoverlapping(code.as_ptr(), p.cast::<u8>(), STUB);
+            libc::mprotect(p, len, libc::PROT_READ | libc::PROT_EXEC);
+            p as usize
+        };
         call_site(target, old, stub)
     }
 }

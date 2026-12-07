@@ -76,8 +76,8 @@ float4 table_cbv(uint e, uint row)
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
 ConstantBuffer<BindlessCBV_1_1_1> heap_cbv_nu(uint i) { ConstantBuffer<BindlessCBV_1_1_1> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
-Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
-Buffer<float4> heap_buf_nu(uint i) { Buffer<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
+Buffer<uint4> heap_buf_u32(uint i) { Buffer<uint4> r = ResourceDescriptorHeap[i]; return r; }
+Buffer<uint4> heap_buf_u32_nu(uint i) { Buffer<uint4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d_nu(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
 
@@ -365,7 +365,7 @@ void comp_main()
     uint _370;
     uint _371;
     uint _372;
-    if (asuint(heap_buf(min(asuint(asfloat(_35.Load<uint>((min((((_98 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_99, 134217727u)).x) > _125)
+    if (heap_buf_u32(min(asuint(asfloat(_35.Load<uint>((min((((_98 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(min(_99, 134217727u)).x > _125)
     {
         uint _157 = min(asuint(asfloat(_35.Load<uint>((min((((_98 + 160u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
         uint _170 = asuint(asfloat(heap_srv_raw(_157).Load<uint>(shifted(_157, (min(((_99 * 12u) + 8u), 2147483584u) >> 2u) * 4 + 0)))) + _125;
@@ -3748,7 +3748,7 @@ void comp_main()
                             {
                                 uint _7942 = _7661 << 5u;
                                 uint _7943 = (_7940 + _7674) * _7676;
-                                uint _7952 = asuint(heap_buf_nu(min(min((_7942 >> 5u), 606782u), 999999u)).Load(min(_7943, 134217727u)).x);
+                                uint _7952 = heap_buf_u32_nu(min(min((_7942 >> 5u), 606782u), 999999u)).Load(min(_7943, 134217727u)).x;
                                 bool _7953 = 2u == _7594;
                                 uint _8059;
                                 uint _8060;
@@ -4081,7 +4081,7 @@ void comp_main()
                             {
                                 uint _8300 = _7661 << 5u;
                                 uint _8301 = (_8295 + _7674) * _7676;
-                                uint _8310 = asuint(heap_buf_nu(min(min((_8300 >> 5u), 606782u), 999999u)).Load(min(_8301, 134217727u)).x);
+                                uint _8310 = heap_buf_u32_nu(min(min((_8300 >> 5u), 606782u), 999999u)).Load(min(_8301, 134217727u)).x;
                                 bool _8311 = 2u == _7594;
                                 uint _8413;
                                 uint _8414;
@@ -4437,7 +4437,7 @@ void comp_main()
                             {
                                 uint _8664 = _8658 << 5u;
                                 uint _8665 = (_8662 + _8659) * _8660;
-                                uint _8674 = asuint(heap_buf_nu(min(min((_8664 >> 5u), 606782u), 999999u)).Load(min(_8665, 134217727u)).x);
+                                uint _8674 = heap_buf_u32_nu(min(min((_8664 >> 5u), 606782u), 999999u)).Load(min(_8665, 134217727u)).x;
                                 bool _8675 = 2u == _8657;
                                 uint _8783;
                                 uint _8784;
