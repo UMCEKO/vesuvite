@@ -146,6 +146,38 @@ fn order_listed_for_warm_partitions_and_preserves_all_jobs() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn order_listed_with_hot_puts_drawn_graphics_before_other_graphics_and_compute() {
+    let [vs1, vs2, vs3] = ["vs_h1", "vs_h2", "vs_h3"].map(|h| test_shader("vertex", h));
+    let [ps1, ps2, ps3] = ["ps_h1", "ps_h2", "ps_h3"].map(|h| test_shader("pixel", h));
+    let cold1 = test_gfx(&vs1, Some(&ps1), 1, 3);
+    let cold2 = test_gfx(&vs2, Some(&ps2), 1, 3);
+    let hot = test_gfx(&vs3, Some(&ps3), 1, 3);
+    let hot_dup = test_gfx(&vs3, Some(&ps3), 2, 3);
+    let compute = Arc::new(Pending::new(vec![test_shader("compute", "cs_h1")], None));
+    let drawn: HashSet<String> = [hot.key().to_owned(), hot_dup.key().to_owned()].into();
+
+    let input = vec![cold1.clone(), cold2.clone(), compute.clone(), hot.clone(), hot_dup.clone()];
+    let (ordered, _) = order_listed_with_hot(input, &drawn);
+    assert_eq!(ordered.len(), 5);
+    let pos = |p: &Arc<Pending>| ordered.iter().position(|x| Arc::ptr_eq(x, p)).unwrap();
+    assert!(pos(&hot).max(pos(&hot_dup)) < pos(&cold1).min(pos(&cold2)));
+    assert!(pos(&cold1).max(pos(&cold2)) < pos(&compute));
+    assert!(pos(&hot) < pos(&hot_dup));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn order_listed_with_hot_is_the_plain_order_when_nothing_was_drawn() {
+    let [vs1, vs2] = [test_shader("vertex", "vs_n1"), test_shader("vertex", "vs_n2")];
+    let [ps1, ps2] = [test_shader("pixel", "ps_n1"), test_shader("pixel", "ps_n2")];
+    let jobs = vec![test_gfx(&vs1, Some(&ps1), 1, 3), test_gfx(&vs2, Some(&ps2), 1, 3)];
+    let (ordered, unique_len) = order_listed_with_hot(jobs.clone(), &HashSet::new());
+    assert_eq!(unique_len, 2);
+    assert!(ordered.iter().zip(&jobs).all(|(a, b)| Arc::ptr_eq(a, b)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn order_listed_for_warm_interleaves_to_avoid_adjacent_shader_convoys() {
     let vs1 = test_shader("vertex", "vs_a");
     let vs2 = test_shader("vertex", "vs_b");
@@ -226,6 +258,50 @@ fn queue_makes_asked_first_then_compute_then_graphics() {
     assert_eq!(queue.push(&v2, REQUESTED), Some(false));
     assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
     assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+}
+
+#[test]
+fn queue_makes_hot_before_compute_and_queued_and_asked_before_hot() {
+    let mut queue = Queue::new();
+    let [v1, c1, h1, h2, r] = [
+        pending("vertex", "v1"),
+        pending("compute", "c1"),
+        pending("vertex", "h1"),
+        pending("vertex", "h2"),
+        pending("vertex", "r"),
+    ];
+    for p in [&v1, &c1] {
+        assert_eq!(queue.push(p, QUEUED), Some(true));
+    }
+    for p in [&h1, &h2] {
+        assert_eq!(queue.push(p, HOT), Some(true));
+    }
+    assert_eq!(queue.push(&r, REQUESTED), Some(true));
+    assert_eq!(queue.push(&h1, HOT), None);
+    assert_eq!(drained(&mut queue), ["r", "h1", "h2", "c1", "v1"]);
+    assert_eq!(h1.queue_state.load(Ordering::Relaxed), MAKING);
+}
+
+#[test]
+fn queue_raises_a_queued_pipeline_to_hot_once_and_passes_over_its_stale_entry() {
+    let mut queue = Queue::new();
+    let [v1, v2] = [pending("vertex", "v1"), pending("vertex", "v2")];
+    queue.push(&v1, QUEUED);
+    queue.push(&v2, QUEUED);
+    assert_eq!(queue.push(&v2, HOT), Some(false));
+    assert_eq!(queue.push(&v2, QUEUED), None);
+    assert_eq!(queue.pop_background().map(|p| p.shaders[0].hash.clone()).as_deref(), Some("v2"));
+    assert_eq!(drained(&mut queue), ["v1"]);
+}
+
+#[test]
+fn queue_passes_over_a_hot_pipeline_a_title_thread_claimed() {
+    let mut queue = Queue::new();
+    let [a, b] = [pending("vertex", "a"), pending("vertex", "b")];
+    queue.push(&a, HOT);
+    queue.push(&b, HOT);
+    a.queue_state.store(MAKING, Ordering::Relaxed);
+    assert_eq!(drained(&mut queue), ["b"]);
 }
 
 #[test]

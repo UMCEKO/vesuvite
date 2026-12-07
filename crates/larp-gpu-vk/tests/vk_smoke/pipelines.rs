@@ -186,6 +186,83 @@ fn vk_pipeline_cache_cross_device_hit_and_no_bloat() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn vk_pipeline_cache_prewarm_private_cache_merges_on_flush() {
+    use ash::vk;
+    use larp_gpu_abi::pipeline::CompileScope;
+
+    let dir = std::env::temp_dir().join(format!("larp-vk-prewarm-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spv_bytes = include_bytes!("../../src/shaders/indirect_clamp.comp.spv").to_vec();
+    let desc = ComputePipelineDesc {
+        cs: ShaderBytecode {
+            target: ShaderTarget::Spirv,
+            stage: ShaderStage::Compute,
+            bytes: Arc::from(spv_bytes.as_slice()),
+            hash: 0xCACE_CAFE_0003,
+            required_subgroup_size: None,
+        },
+        schema: StageBindingSchema::default(),
+        cache_key: 0xCACE_CAFE_0003,
+    };
+
+    let uuid_hex = {
+        let backend = create_backend();
+        backend.pipeline_cache_set_dir(&dir);
+        let prev = backend.set_compile_scope(CompileScope::Prewarm);
+        assert_eq!(prev, CompileScope::Default);
+        let p = backend
+            .create_compute_pipeline(&desc)
+            .expect("prewarm create_compute_pipeline failed");
+        assert_eq!(backend.set_compile_scope(CompileScope::Default), CompileScope::Prewarm);
+        backend.pipeline_cache_flush();
+        backend.destroy_pipeline(p);
+        backend.pipeline_cache_uuid_hex().expect("uuid hex")
+    };
+
+    let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
+    let blob = std::fs::read(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
+    assert!(blob.len() > 32, "prewarm compile was not merged into the flushed cache: {}", blob.len());
+
+    let instance = VkInstance::new(&[]).expect("VkInstance::new failed");
+    let device = VkDevice::new(instance, &[]).expect("VkDevice::new failed");
+    let memory = Arc::new(MemoryManager::new(Arc::clone(&device)));
+    let resources = Arc::new(ResourceStore::new(Arc::clone(&device), Arc::clone(&memory)));
+    let descriptors = DescriptorManager::new(Arc::clone(&device), Arc::clone(&resources))
+        .expect("DescriptorManager::new failed");
+    let cache_info = vk::PipelineCacheCreateInfo::default().initial_data(&blob);
+    let cache = unsafe { device.raw.create_pipeline_cache(&cache_info, None) }
+        .expect("create_pipeline_cache failed");
+    let (layout, _, _) = descriptors
+        .create_pipeline_layout(&[], &[])
+        .expect("create_pipeline_layout failed");
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mod_info = vk::ShaderModuleCreateInfo::default().code(&words);
+    let module = unsafe { device.raw.create_shader_module(&mod_info, None) }
+        .expect("create_shader_module failed");
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let create_info = [vk::ComputePipelineCreateInfo::default()
+        .flags(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED)
+        .stage(stage)
+        .layout(layout)];
+    let res = unsafe { device.raw.create_compute_pipelines(cache, &create_info, None) };
+    unsafe { device.raw.destroy_shader_module(module, None) };
+    let pipes = res.expect("expected VkPipelineCache HIT for a pipeline compiled under Prewarm");
+    assert_ne!(pipes[0], vk::Pipeline::null());
+    unsafe {
+        device.raw.destroy_pipeline(pipes[0], None);
+        device.raw.destroy_pipeline_cache(cache, None);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn vk_gpl_dynamic_state_and_independent_stage_layouts() {
     let instance = VkInstance::new(&[]).expect("VkInstance::new failed");

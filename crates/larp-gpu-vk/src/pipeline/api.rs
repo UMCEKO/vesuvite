@@ -18,13 +18,16 @@ impl PipelineManager {
             None
         };
         let cache = Arc::new(RwLock::new(vk_cache));
+        let private = PrivateCachePool::new(VkCacheOps(Arc::clone(&device)));
 
         Ok(Self {
             device,
             descriptors,
             cache,
+            private,
             cache_path: Mutex::new(None),
-            loaded_cache_bytes: AtomicU64::new(0),
+            cache_load: Arc::new(CacheLoadLatch::new()),
+            loaded_cache_bytes: Arc::new(AtomicU64::new(0)),
             cache_dirty: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             flush_seq: AtomicU64::new(1),
@@ -39,11 +42,31 @@ impl PipelineManager {
         })
     }
 
-    pub(super) fn current_cache(&self) -> (Option<Arc<OwnedPipelineCache>>, vk::PipelineCache) {
-        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
-            Some(c) => (Some(Arc::clone(c)), c.raw),
-            None => (None, vk::PipelineCache::null()),
+    pub(super) fn current_cache(&self) -> (VkCacheLease<'_>, vk::PipelineCache) {
+        // Prewarm uses a private cache and never waits on the async disk load; main_cache waits.
+        if current_compile_scope() == CompileScope::Prewarm && use_in_memory_pipeline_cache() {
+            let (lease, raw) = self.private.lease_private();
+            return (lease, raw.unwrap_or_else(vk::PipelineCache::null));
+        }
+        self.main_cache()
+    }
+
+    pub(super) fn main_cache(&self) -> (VkCacheLease<'_>, vk::PipelineCache) {
+        self.cache_load.wait_ready();
+        let (lease, raw) = self.private.lease_main(|| {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|c| (c.raw, Arc::clone(c)))
+        });
+        (lease, raw.unwrap_or_else(vk::PipelineCache::null))
+    }
+
+    fn merge_private(&self) {
+        let merged = self.private.merge_into(|| {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|c| (c.raw, Arc::clone(c)))
+        });
+        if merged {
+            self.cache_dirty.store(true, Ordering::Release);
         }
     }
 
@@ -251,60 +274,31 @@ impl PipelineManager {
         if !use_in_memory_pipeline_cache() {
             return;
         }
-        let _ = std::fs::create_dir_all(dir);
-        let (path, initial) = load_initial_pipeline_cache(
+        let path = pipeline_cache_path(
             dir,
-            self.device.instance.vendor_id,
-            self.device.instance.device_id,
             &self.device.instance.pipeline_cache_uuid,
             self.device.has_maintenance8,
         );
-
-        let loaded_bytes = initial.as_ref().map_or(0, Vec::len);
-        let create_info = match initial.as_deref() {
-            Some(data) => vk::PipelineCacheCreateInfo::default().initial_data(data),
-            None => vk::PipelineCacheCreateInfo::default(),
-        };
-        match unsafe { self.device.raw.create_pipeline_cache(&create_info, None) } {
-            Ok(new_raw) => {
-                let new_cache = Arc::new(OwnedPipelineCache {
-                    device: Arc::clone(&self.device),
-                    raw: new_raw,
-                });
-                let old = {
-                    let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-                    if let Some(prev) = guard.as_ref() {
-                        let _ = unsafe {
-                            self.device
-                                .raw
-                                .merge_pipeline_caches(new_cache.raw, &[prev.raw])
-                        };
-                    }
-                    guard.replace(new_cache)
-                };
-                drop(old);
-                self.loaded_cache_bytes.store(loaded_bytes as u64, Ordering::Relaxed);
-                tracing::info!(
-                    path = %path.display(),
-                    bytes = loaded_bytes,
-                    maintenance8 = self.device.has_maintenance8,
-                    "Vulkan pipeline cache ready"
-                );
-            }
-            Err(e) => {
-                self.loaded_cache_bytes.store(0, Ordering::Relaxed);
-                tracing::warn!(
-                    path = %path.display(),
-                    error = ?e,
-                    "failed to create Vulkan pipeline cache from disk"
-                );
-            }
+        if !self.cache_load.begin_load(&path) {
+            return;
         }
-        *self.cache_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        let guard = LoadGuard::new(Arc::clone(&self.cache_load));
+        let _ = std::fs::create_dir_all(dir);
+        *self.cache_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+        self.cache_load.start(LoadJob {
+            device: Arc::clone(&self.device),
+            cache: Arc::clone(&self.cache),
+            loaded_bytes: Arc::clone(&self.loaded_cache_bytes),
+            dir: dir.to_path_buf(),
+            path,
+            guard,
+        });
     }
 
     pub fn pipeline_cache_flush(&self) {
         let _flush = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.cache_load.wait_ready();
+        self.merge_private();
         let Some(path) = self
             .cache_path
             .lock()
@@ -317,7 +311,7 @@ impl PipelineManager {
         if disk_bytes > 0 && !self.cache_dirty.swap(false, Ordering::AcqRel) {
             return;
         }
-        let (_cache_guard, cache) = self.current_cache();
+        let (_cache_guard, cache) = self.main_cache();
         if cache == vk::PipelineCache::null() {
             return;
         }

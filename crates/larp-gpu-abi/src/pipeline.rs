@@ -160,6 +160,14 @@ pub enum ShaderStage {
     Amplification,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompileScope {
+    #[default]
+    Default,
+    Foreground,
+    Prewarm,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct ShaderBytecode {
     pub target: ShaderTarget,

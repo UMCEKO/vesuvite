@@ -299,6 +299,9 @@ pub trait HostBackend: Send + Sync + 'static {
     fn pipeline_cache_uuid_hex(&self) -> Option<String> {
         None
     }
+    fn set_compile_scope(&self, _scope: crate::pipeline::CompileScope) -> crate::pipeline::CompileScope {
+        crate::pipeline::CompileScope::Default
+    }
     fn create_command_signature(
         &self,
         kind: IndirectKind,

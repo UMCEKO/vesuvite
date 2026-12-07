@@ -250,6 +250,28 @@ impl HostPipeline {
         })
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn warm_fingerprint(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<[u8; 16]> {
+        let mut hasher = blake3::Hasher::new();
+        if let [cs] = shaders
+            && cs.stage == "compute"
+        {
+            let (bc, _) = spirv_bytecode(cs, cs.translated()?, larp_gpu_abi::ShaderStage::Compute, false)?;
+            hasher.update(b"compute");
+            hasher.update(&(bc.bytes.len() as u64).to_le_bytes());
+            hasher.update(&bc.bytes);
+            hasher.update(format!("{:?}", bc.required_subgroup_size).as_bytes());
+        } else {
+            if shaders.iter().any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh")) {
+                return None;
+            }
+            hash_warm_desc(&mut hasher, &Self::warm_desc(shaders, g?, quad)?);
+        }
+        let mut fp = [0u8; 16];
+        fp.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        Some(fp)
+    }
+
     pub(crate) fn warm_graphics(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> bool {
         let _zone = larp_tracy::zone!("host pipeline warm", "{shaders:?}");
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
@@ -270,24 +292,36 @@ impl HostPipeline {
         if stages_already_warmed(&pre_rast_key, &frag_key) {
             return true;
         }
+        let Some(mut desc) = Self::warm_desc(shaders, g, quad) else { return false };
+        if backend.warm_graphics_pipeline(&desc).is_ok() {
+            record_warmed_stages(Some(pre_rast_key), frag_key);
+            return true;
+        }
+        if desc.gs.is_some() {
+            desc.gs = None;
+            if backend.warm_graphics_pipeline(&desc).is_ok() {
+                record_warmed_stages(None, frag_key);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn warm_desc(shaders: &[Arc<Shader>], g: &GraphicsState, quad: bool) -> Option<larp_gpu_abi::GraphicsPipelineDesc> {
+        let find = |stage| shaders.iter().find(|s| s.stage == stage);
+        let mesh = find("mesh");
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let (first_shader, first_stage) = match (mesh, find("vertex")) {
             (Some(ms), _) => (ms, larp_gpu_abi::ShaderStage::Mesh),
             (None, Some(vs)) => (vs, larp_gpu_abi::ShaderStage::Vertex),
-            (None, None) => return false,
+            (None, None) => return None,
         };
-        let Some(first_tr) = first_shader.translated() else { return false };
-        let Some((first_bc, first_spv)) = spirv_bytecode(first_shader, first_tr, first_stage, false) else {
-            return false;
-        };
+        let first_tr = first_shader.translated()?;
+        let (first_bc, first_spv) = spirv_bytecode(first_shader, first_tr, first_stage, false)?;
         let stage0_schema = stage_schema_warm(&first_tr.host, 1);
         let (ps_bc, ps_spv, ps_schema) = if let Some(ps) = find("pixel") {
-            let Some(ps_tr) = (if quad { ps.quad_translated() } else { ps.translated() }) else {
-                return false;
-            };
-            let Some((bc, spv)) = spirv_bytecode(ps, ps_tr, larp_gpu_abi::ShaderStage::Pixel, quad) else {
-                return false;
-            };
+            let ps_tr = if quad { ps.quad_translated()? } else { ps.translated()? };
+            let (bc, spv) = spirv_bytecode(ps, ps_tr, larp_gpu_abi::ShaderStage::Pixel, quad)?;
             let schema = stage_schema_warm(&ps_tr.host, 5);
             (Some(bc), spv, schema)
         } else if quad {
@@ -333,7 +367,7 @@ impl HostPipeline {
             _ => larp_gpu_abi::PrimitiveTopologyType::Undefined,
         };
         let (vs, ms) = if mesh.is_some() { (None, Some(first_bc)) } else { (Some(first_bc), None) };
-        let mut desc = larp_gpu_abi::GraphicsPipelineDesc {
+        Some(larp_gpu_abi::GraphicsPipelineDesc {
             vs,
             ms,
             ps: ps_bc,
@@ -355,18 +389,32 @@ impl HostPipeline {
             sample_desc: g.samples,
             quad_mask: quad.then_some(0xff),
             cache_key: 0,
-        };
-        if backend.warm_graphics_pipeline(&desc).is_ok() {
-            record_warmed_stages(Some(pre_rast_key), frag_key);
-            return true;
-        }
-        if desc.gs.is_some() {
-            desc.gs = None;
-            if backend.warm_graphics_pipeline(&desc).is_ok() {
-                record_warmed_stages(None, frag_key);
-                return true;
-            }
-        }
-        false
+        })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn hash_warm_desc(hasher: &mut blake3::Hasher, desc: &larp_gpu_abi::GraphicsPipelineDesc) {
+    for (tag, stage) in [(b'v', &desc.vs), (b'm', &desc.ms), (b'p', &desc.ps), (b'g', &desc.gs)] {
+        hasher.update(&[tag]);
+        if let Some(bc) = stage {
+            hasher.update(&(bc.bytes.len() as u64).to_le_bytes());
+            hasher.update(&bc.bytes);
+            hasher.update(format!("{:?}{:?}", bc.stage, bc.required_subgroup_size).as_bytes());
+        }
+    }
+    let state = (
+        &desc.stage0_schema,
+        &desc.ps_schema,
+        &desc.blend,
+        desc.sample_mask,
+        &desc.rasterizer,
+        &desc.strip_cut,
+        &desc.topology_type,
+        &desc.rt_formats,
+        &desc.dsv_format,
+        &desc.sample_desc,
+        &desc.quad_mask,
+    );
+    hasher.update(format!("{state:?}").as_bytes());
 }

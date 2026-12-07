@@ -294,6 +294,12 @@ impl HostBackend for VulkanBackend {
     fn pipeline_cache_uuid_hex(&self) -> Option<String> {
         Some(self.pipelines.pipeline_cache_uuid_hex())
     }
+    fn set_compile_scope(
+        &self,
+        scope: larp_gpu_abi::pipeline::CompileScope,
+    ) -> larp_gpu_abi::pipeline::CompileScope {
+        super::pipeline::set_compile_scope(scope)
+    }
     fn create_command_signature(
         &self,
         kind: IndirectKind,

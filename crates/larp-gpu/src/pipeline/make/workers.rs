@@ -147,7 +147,7 @@ pub(super) fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, background) = next_for_worker(steady);
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]).
@@ -171,6 +171,7 @@ pub(super) fn workers() -> bool {
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        drop(background);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -186,6 +187,63 @@ pub(super) fn workers() -> bool {
         }
         running
     })
+}
+
+/// Workers making a background (unasked) pipeline now, counted under `QUEUE`.
+pub(super) static BACKGROUND_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// A worker's claim on one background pipeline; wakes parked workers on drop.
+pub(super) struct BackgroundGuard;
+
+impl Drop for BackgroundGuard {
+    fn drop(&mut self) {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        BACKGROUND_BUSY.fetch_sub(1, Ordering::AcqRel);
+        AVAILABLE.notify_all();
+    }
+}
+
+/// `LARP_PREWARM_YIELD` (default on): `0`, `false`, `off` or `no` turns the pause off.
+pub(super) fn parse_prewarm_yield(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+pub(super) fn prewarm_yield_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_prewarm_yield(std::env::var("LARP_PREWARM_YIELD").ok().as_deref()))
+}
+
+/// Whether a worker parks instead of taking a background pipeline: yield on, title not held, a foreground burst on, and busy background workers at a quarter of `steady` (at least one).
+pub(super) fn should_yield_background(
+    yield_enabled: bool,
+    holding: bool,
+    foreground: u64,
+    busy: usize,
+    steady: usize,
+) -> bool {
+    yield_enabled && !holding && foreground > 0 && busy >= (steady / 4).max(1)
+}
+
+/// The pipeline a worker makes next: one asked for always, else a background one unless the workers yield to a foreground burst ([`should_yield_background`]). The guard is held for a background pipeline.
+pub(super) fn next_for_worker(steady: usize) -> (Arc<Pending>, Option<BackgroundGuard>) {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(p) = queue.pop_requested() {
+            return (p, None);
+        }
+        let yields = should_yield_background(
+            prewarm_yield_enabled(),
+            holding_input(),
+            FOREGROUND.load(Ordering::Acquire),
+            BACKGROUND_BUSY.load(Ordering::Acquire),
+            steady,
+        );
+        if !yields && let Some(p) = queue.pop_background() {
+            BACKGROUND_BUSY.fetch_add(1, Ordering::AcqRel);
+            return (p, Some(BackgroundGuard));
+        }
+        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// Whether the workers run at normal priority while the title is held at
@@ -227,7 +285,10 @@ pub(super) fn say_drained() {
         #[cfg(target_os = "linux")]
         super::super::blobs::flush_now_async();
         let (from_blob, compiled) = super::super::blobs::in_play_counts();
+        let kept = super::super::kept();
         tracing::debug!(
+            translations_kept = kept[2],
+            translation_bytes = kept[3],
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
@@ -368,4 +429,62 @@ pub(super) fn flush_limit_s(value: Option<&str>) -> u64 {
 /// wait of 10 s a run of 12 workers left 5,722 of 74,632 blobs unwritten.
 pub(super) fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_prewarm_yield, should_yield_background};
+
+    #[test]
+    fn yields_only_during_a_foreground_burst_with_enough_busy_workers() {
+        assert!(should_yield_background(true, false, 1, 4, 16));
+        assert!(should_yield_background(true, false, 3, 9, 16));
+        assert!(!should_yield_background(true, false, 0, 16, 16));
+    }
+
+    #[test]
+    fn never_yields_while_the_title_is_held() {
+        for steady in 1..=16 {
+            assert!(!should_yield_background(true, true, 5, steady, steady));
+        }
+    }
+
+    #[test]
+    fn never_yields_when_disabled() {
+        for steady in 1..=16 {
+            assert!(!should_yield_background(false, false, 5, steady, steady));
+        }
+    }
+
+    #[test]
+    fn keeps_a_reserve_of_a_quarter_of_the_steady_workers_at_least_one() {
+        for steady in 1..=16usize {
+            let reserve = (steady / 4).max(1);
+            assert!(!should_yield_background(true, false, 1, reserve - 1, steady), "steady {steady}");
+            assert!(should_yield_background(true, false, 1, reserve, steady), "steady {steady}");
+            assert!(should_yield_background(true, false, 1, steady, steady), "steady {steady}");
+        }
+        assert_eq!((1usize / 4).max(1), 1);
+        assert_eq!((16usize / 4).max(1), 4);
+    }
+
+    #[test]
+    fn the_first_idle_worker_may_always_start_when_nothing_is_busy() {
+        for steady in 1..=16 {
+            assert!(!should_yield_background(true, false, 7, 0, steady));
+        }
+    }
+
+    #[test]
+    fn prewarm_yield_is_on_unless_turned_off() {
+        assert!(parse_prewarm_yield(None));
+        assert!(parse_prewarm_yield(Some("1")));
+        assert!(parse_prewarm_yield(Some("")));
+        assert!(parse_prewarm_yield(Some("yes")));
+        assert!(!parse_prewarm_yield(Some("0")));
+        assert!(!parse_prewarm_yield(Some(" 0 ")));
+        assert!(!parse_prewarm_yield(Some("False")));
+        assert!(!parse_prewarm_yield(Some("OFF")));
+        assert!(!parse_prewarm_yield(Some("no")));
+    }
 }

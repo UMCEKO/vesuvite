@@ -43,7 +43,7 @@
 #[cfg(windows)]
 use std::collections::{BTreeMap, HashMap};
 #[cfg(target_os = "linux")]
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -607,6 +607,9 @@ mod disk;
 pub use disk::*;
 
 #[cfg(all(test, target_os = "linux"))]
+mod vk_cache_tests;
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -628,14 +631,22 @@ mod tests {
     fn warmed_names_round_trip_with_valid_vk_cache() {
         let dir = test_dir("roundtrip");
         write_valid_vk_cache(&dir);
-        let names: HashSet<String> = ["aaaa1111bbbb2222", "cccc3333dddd4444"].into_iter().map(str::to_owned).collect();
+        let names = WarmedNames {
+            trusted: [("aaaa1111bbbb2222", None), ("cccc3333dddd4444", Some([7u8; 16]))]
+                .into_iter()
+                .map(|(k, fp)| (k.to_owned(), fp))
+                .collect(),
+            candidates: HashMap::new(),
+        };
         save_warmed_names_to(&dir, "build_v1", &names).unwrap();
         assert!(dir.join(VK_WARMED_FILE).is_file());
         assert!(!dir.join("vk-warmed-names.txt.tmp").exists());
         let loaded = load_warmed_names_from(&dir, "build_v1");
         assert_eq!(loaded, names);
-        assert!(load_warmed_names_from(&dir, "build_v2").is_empty());
-        assert!(!dir.join(VK_WARMED_FILE).exists());
+        let other_build = load_warmed_names_from(&dir, "build_v2");
+        assert!(other_build.trusted.is_empty());
+        assert_eq!(other_build.candidates.len(), 1);
+        assert!(dir.join(VK_WARMED_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -658,7 +669,8 @@ mod tests {
         assert!(load_warmed_names_from(&dir, "b1").is_empty());
         assert!(!dir.join(VK_WARMED_FILE).exists());
 
-        let names: HashSet<String> = ["should_not_write".to_owned()].into_iter().collect();
+        let mut names = WarmedNames::default();
+        names.note("should_not_write", None);
         save_warmed_names_to(&dir, "b1", &names).unwrap();
         assert!(!dir.join(VK_WARMED_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);

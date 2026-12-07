@@ -31,6 +31,10 @@
 //! EXPRESS OR IMPLIED.
 
 mod layout;
+mod macro_tile;
+mod swizzle;
+
+use swizzle::TableRef;
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -179,9 +183,8 @@ pub struct Layout {
     /// The first mip in the tail; `mips.len()` without one.
     pub first_tail_mip: u32,
     pub mips: Vec<Mip>,
-    /// Byte offsets inside a block of each element coordinate bit, per
-    /// axis; empty for linear and unsupported modes.
-    pattern: [Vec<u32>; 3],
+    /// Block-local byte offsets per axis and the macro-tile copy plan; `None` for linear and unsupported modes.
+    pub(crate) table: Option<TableRef>,
 }
 
 /// What a DXGI format stores per element: bytes, texels per element side

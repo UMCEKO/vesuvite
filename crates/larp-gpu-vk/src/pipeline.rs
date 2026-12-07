@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,10 +23,18 @@ use super::resource::{dxgi_to_vk_format, is_depth_dxgi, vk_format_aspect};
 mod api;
 mod compile;
 mod helpers;
+mod load;
+mod private_cache;
 #[cfg(test)]
 mod tests;
 
 use helpers::*;
+use larp_gpu_abi::pipeline::CompileScope;
+use load::{CacheLoadLatch, LoadGuard, LoadJob, MappedCacheFile};
+pub(crate) use private_cache::{current_compile_scope, set_compile_scope};
+use private_cache::{CacheLease, PrivateCachePool, VkCacheOps};
+
+type VkCacheLease<'a> = CacheLease<'a, VkCacheOps, Arc<OwnedPipelineCache>>;
 
 #[derive(Default)]
 struct FxHasher {
@@ -308,18 +316,28 @@ struct FragOutputKey {
 }
 
 struct ComputeCompileGuard {
-    gate: Arc<(Mutex<usize>, Condvar)>,
+    gate: Option<Arc<(Mutex<usize>, Condvar)>>,
 }
 
 impl Drop for ComputeCompileGuard {
     fn drop(&mut self) {
-        let mut active = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gate) = &self.gate else {
+            return;
+        };
+        let mut active = gate.0.lock().unwrap_or_else(|e| e.into_inner());
         *active = active.saturating_sub(1);
-        self.gate.1.notify_one();
+        gate.1.notify_one();
     }
 }
 
+fn bypass_compile_gate() -> bool {
+    current_compile_scope() == CompileScope::Foreground
+}
+
 fn acquire_compute_compile_slot() -> ComputeCompileGuard {
+    if bypass_compile_gate() {
+        return ComputeCompileGuard { gate: None };
+    }
     static GATE: OnceLock<(Arc<(Mutex<usize>, Condvar)>, usize)> = OnceLock::new();
     let (gate, limit) = GATE.get_or_init(|| {
         let cpus = std::thread::available_parallelism()
@@ -338,10 +356,13 @@ fn acquire_compute_compile_slot() -> ComputeCompileGuard {
         active = gate.1.wait(active).unwrap_or_else(|e| e.into_inner());
     }
     *active += 1;
-    ComputeCompileGuard { gate: Arc::clone(gate) }
+    ComputeCompileGuard { gate: Some(Arc::clone(gate)) }
 }
 
 fn acquire_gfx_compile_slot() -> ComputeCompileGuard {
+    if bypass_compile_gate() {
+        return ComputeCompileGuard { gate: None };
+    }
     static GATE: OnceLock<(Arc<(Mutex<usize>, Condvar)>, usize)> = OnceLock::new();
     let (gate, limit) = GATE.get_or_init(|| {
         let cpus = std::thread::available_parallelism()
@@ -360,7 +381,7 @@ fn acquire_gfx_compile_slot() -> ComputeCompileGuard {
         active = gate.1.wait(active).unwrap_or_else(|e| e.into_inner());
     }
     *active += 1;
-    ComputeCompileGuard { gate: Arc::clone(gate) }
+    ComputeCompileGuard { gate: Some(Arc::clone(gate)) }
 }
 
 struct OwnedPipelineCache {
@@ -499,8 +520,10 @@ pub struct PipelineManager {
     device: Arc<VkDevice>,
     descriptors: Arc<DescriptorManager>,
     cache: Arc<RwLock<Option<Arc<OwnedPipelineCache>>>>,
+    private: PrivateCachePool<VkCacheOps>,
     cache_path: Mutex<Option<PathBuf>>,
-    loaded_cache_bytes: AtomicU64,
+    cache_load: Arc<CacheLoadLatch>,
+    loaded_cache_bytes: Arc<AtomicU64>,
     cache_dirty: AtomicBool,
     flush_lock: Mutex<()>,
     flush_seq: AtomicU64,
@@ -521,7 +544,9 @@ fn use_in_memory_pipeline_cache() -> bool {
 
 impl Drop for PipelineManager {
     fn drop(&mut self) {
+        self.cache_load.join();
         self.pipeline_cache_flush();
+        self.private.destroy_all();
         for entry in self.pipelines.drain_all() {
             self.destroy_pipeline_entry(entry);
         }

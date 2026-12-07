@@ -28,6 +28,21 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// mimalloc, so the translation workers and recording threads do not queue on the system heap's locks.
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Diagnostics builds count every block of ours on its way to mimalloc (`larp_gpu` `copystat` memory lines).
+#[cfg(all(feature = "mimalloc", feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
+/// Diagnostics builds without mimalloc count blocks on their way to the system allocator.
+#[cfg(all(not(feature = "mimalloc"), feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<std::alloc::System> = larp_gpu::Counting(std::alloc::System);
+
 #[derive(Parser)]
 #[command(
     name = "larp",

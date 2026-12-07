@@ -169,27 +169,49 @@ impl Pending {
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
         #[cfg(target_os = "linux")]
+        let mut prewarm_compute = false;
+        #[cfg(target_os = "linux")]
+        let mut compute_fp = None;
+        #[cfg(target_os = "linux")]
         if self.asked.load(Ordering::Relaxed) == u64::MAX {
+            use super::blobs::{CompileScopeGuard, WarmCheck};
+            use larp_gpu_abi::pipeline::CompileScope;
             if compute {
-                if super::blobs::linux_key_warmed(&self.key) {
-                    super::blobs::linux_count_passed_over();
-                    if self.release_if_unasked(false) {
-                        let (lock, done) = &DONE;
-                        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        done.notify_all();
-                        return;
+                let verdict = super::blobs::linux_warm_check(&self.key, || {
+                    compute_fp = HostPipeline::warm_fingerprint(&self.shaders, None, false);
+                    compute_fp
+                });
+                match verdict {
+                    WarmCheck::Trusted | WarmCheck::Verified => {
+                        super::blobs::linux_count_passed_over();
+                        if self.release_if_unasked(false) {
+                            let (lock, done) = &DONE;
+                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            done.notify_all();
+                            return;
+                        }
                     }
+                    WarmCheck::Compile => prewarm_compute = true,
                 }
             } else if !keep_quad {
-                if super::blobs::linux_key_warmed(&self.key) {
-                    super::blobs::linux_count_passed_over();
-                } else {
-                    let graphics = match &self.base {
-                        None => self.graphics.as_deref(),
-                        Some(base) => base.graphics.as_deref(),
-                    };
-                    if HostPipeline::warm_graphics(&self.shaders, graphics, self.base.is_some()) {
-                        super::blobs::linux_note_key_warmed(&self.key);
+                let graphics = match &self.base {
+                    None => self.graphics.as_deref(),
+                    Some(base) => base.graphics.as_deref(),
+                };
+                let quad = self.base.is_some();
+                let mut fp = None;
+                let verdict = super::blobs::linux_warm_check(&self.key, || {
+                    fp = HostPipeline::warm_fingerprint(&self.shaders, graphics, quad);
+                    fp
+                });
+                match verdict {
+                    WarmCheck::Trusted | WarmCheck::Verified => super::blobs::linux_count_passed_over(),
+                    WarmCheck::Compile => {
+                        let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
+                        if HostPipeline::warm_graphics(&self.shaders, graphics, quad) {
+                            let fp = fp.or_else(|| HostPipeline::warm_fingerprint(&self.shaders, graphics, quad));
+                            super::blobs::linux_note_key_warmed_fp(&self.key, fp);
+                        }
                     }
                 }
                 if self.release_if_unasked(false) {
@@ -205,6 +227,10 @@ impl Pending {
         } else {
             compute && self.asked.load(Ordering::Relaxed) == u64::MAX
         };
+        #[cfg(target_os = "linux")]
+        let scope = prewarm_compute.then(|| {
+            super::blobs::CompileScopeGuard::new(larp_gpu_abi::pipeline::CompileScope::Prewarm)
+        });
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             #[cfg(target_os = "linux")]
@@ -219,8 +245,16 @@ impl Pending {
             made = host();
         }
         #[cfg(target_os = "linux")]
-        if made.is_some() && compute {
-            super::blobs::linux_note_warmed(&self.key);
+        {
+            drop(scope);
+            if made.is_some() && compute {
+                if prewarm_compute {
+                    let fp = compute_fp.or_else(|| HostPipeline::warm_fingerprint(&self.shaders, None, false));
+                    super::blobs::linux_note_key_warmed_fp(&self.key, fp);
+                } else {
+                    super::blobs::linux_note_warmed(&self.key);
+                }
+            }
         }
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
@@ -502,6 +536,11 @@ fn interleave_bucket(items: Vec<(String, String, Arc<Pending>)>) -> Vec<Arc<Pend
 
 #[cfg(target_os = "linux")]
 fn order_listed_for_warm(jobs: Vec<Arc<Pending>>) -> (Vec<Arc<Pending>>, usize) {
+    order_listed_with_hot(jobs, &super::created::drawn())
+}
+
+#[cfg(target_os = "linux")]
+fn order_listed_with_hot(jobs: Vec<Arc<Pending>>, hot: &HashSet<String>) -> (Vec<Arc<Pending>>, usize) {
     use super::host::{WarmFragKey, WarmPreRastKey, warm_stage_keys};
     let mut seen_cs: HashSet<String> = HashSet::new();
     let mut seen_pre_rast: HashSet<WarmPreRastKey> = HashSet::new();
@@ -544,9 +583,11 @@ fn order_listed_for_warm(jobs: Vec<Arc<Pending>>) -> (Vec<Arc<Pending>>, usize) 
     let ordered_cs = interleave_bucket(unique_cs);
     let unique_len = ordered_gfx.len() + ordered_cs.len();
     let mut ordered = Vec::with_capacity(unique_len + dupes_gfx.len() + dupes_cs.len());
-    // Drain fast graphics unique+duplicate pipelines first before long compute compiles.
-    ordered.extend(ordered_gfx);
-    ordered.extend(dupes_gfx);
+    let (hot_gfx, cold_gfx): (Vec<_>, Vec<_>) =
+        ordered_gfx.into_iter().chain(dupes_gfx).partition(|p| hot.contains(p.key()));
+    // Drain the hot set, then the fast graphics unique+duplicate pipelines, before long compute compiles.
+    ordered.extend(hot_gfx);
+    ordered.extend(cold_gfx);
     ordered.extend(ordered_cs);
     ordered.extend(dupes_cs);
     (ordered, unique_len)
@@ -554,6 +595,11 @@ fn order_listed_for_warm(jobs: Vec<Arc<Pending>>) -> (Vec<Arc<Pending>>, usize) 
 
 #[cfg(target_os = "linux")]
 fn queue_batch(items: &[Arc<Pending>]) {
+    queue_batch_with_hot(items, &super::created::drawn());
+}
+
+#[cfg(target_os = "linux")]
+fn queue_batch_with_hot(items: &[Arc<Pending>], hot: &HashSet<String>) {
     let eligible: Vec<&Arc<Pending>> = items
         .iter()
         .filter(|p| {
@@ -580,7 +626,8 @@ fn queue_batch(items: &[Arc<Pending>]) {
         if p.warmed.load(Ordering::Relaxed) {
             continue;
         }
-        if let Some(new) = queue.push(p, QUEUED)
+        let priority = if !p.computes() && hot.contains(p.key()) { HOT } else { QUEUED };
+        if let Some(new) = queue.push(p, priority)
             && new
         {
             added += 1;
@@ -666,104 +713,9 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     });
 }
 
-/// Where a pipeline stands with the makers.
-const NOT_QUEUED: u8 = 0;
-/// Listed, or created by the title, and asked for by nothing yet.
-const QUEUED: u8 = 1;
-/// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
-
-struct Queue {
-    /// Compute pipelines, made ahead of the graphics variants: the slowest
-    /// to make start with every worker free, not as the last few. (Each
-    /// lane in the order queued: largest shaders first took a quarter
-    /// longer, 2,164 s against 1,731 s for the whole set made anew.)
-    compute_queued: VecDeque<Arc<Pending>>,
-    queued: VecDeque<Arc<Pending>>,
-    requested: VecDeque<Arc<Pending>>,
-}
-
-impl Queue {
-    const fn new() -> Self {
-        Self {
-            compute_queued: VecDeque::new(),
-            queued: VecDeque::new(),
-            requested: VecDeque::new(),
-        }
-    }
-
-    /// Queues a pipeline, or puts a queued one among those asked for.
-    /// Returns whether it is new to the queue, or `None` if nothing changed.
-    fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
-            return None;
-        }
-        p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
-            self.requested.push_back(p.clone());
-        } else if p.computes() {
-            self.compute_queued.push_back(p.clone());
-        } else {
-            self.queued.push_back(p.clone());
-        }
-        Some(prev == NOT_QUEUED)
-    }
-
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
-    }
-}
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
-
-/// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
-/// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
-    }
-    if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
-        }
-        return;
-    }
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
-        }
-        AVAILABLE.notify_one();
-    }
-}
-
-fn next() -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(p) = queue.pop() {
-            return p;
-        }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
-    }
-}
+mod queue;
+#[allow(unused_imports)]
+use queue::*;
 
 mod workers;
 #[allow(unused_imports)]

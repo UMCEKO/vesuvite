@@ -174,6 +174,27 @@ pub(crate) fn is_bulk_warming() -> bool {
     WAITING.load(Ordering::Relaxed) > 64
 }
 
+/// Title threads inside a foreground pipeline burst ([`ForegroundGuard`]).
+pub(super) static FOREGROUND: AtomicU64 = AtomicU64::new(0);
+
+/// Marks a title thread as inside a foreground pipeline burst; background workers yield meanwhile.
+pub(super) struct ForegroundGuard;
+
+impl ForegroundGuard {
+    pub(super) fn enter() -> Self {
+        FOREGROUND.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        FOREGROUND.fetch_sub(1, Ordering::AcqRel);
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -191,6 +212,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        let _fg = ForegroundGuard::enter();
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),

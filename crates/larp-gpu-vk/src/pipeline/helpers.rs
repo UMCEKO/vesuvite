@@ -499,19 +499,21 @@ pub(super) fn read_valid_pipeline_cache(
     expected_vendor_id: u32,
     expected_device_id: u32,
     expected_uuid: &[u8; 16],
-) -> Option<Vec<u8>> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
-    if file_len < 32 {
-        return None;
-    }
-    let mut header = [0u8; 32];
-    if file.read_exact(&mut header).is_err() {
-        return None;
-    }
+) -> Option<MappedCacheFile> {
+    let mapped = match MappedCacheFile::open(path) {
+        Ok(mapped) => mapped,
+        Err(e) => {
+            if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) {
+                tracing::warn!(path = %path.display(), error = %e, "failed to map Vulkan pipeline cache");
+            }
+            return None;
+        }
+    };
+    let bytes = mapped.as_bytes();
+    let header: &[u8; 32] = bytes.get(..32)?.try_into().ok()?;
     if !vk_cache_header_valid(
-        &header,
-        file_len,
+        header,
+        bytes.len() as u64,
         expected_vendor_id,
         expected_device_id,
         expected_uuid,
@@ -530,11 +532,7 @@ pub(super) fn read_valid_pipeline_cache(
         );
         return None;
     }
-    let cap = usize::try_from(file_len).ok()?;
-    let mut bytes = Vec::with_capacity(cap);
-    bytes.extend_from_slice(&header);
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    Some(mapped)
 }
 
 pub(super) fn uuid_hex(uuid: &[u8; 16]) -> String {
@@ -566,7 +564,7 @@ pub(super) fn load_initial_pipeline_cache(
     device_id: u32,
     uuid: &[u8; 16],
     has_maintenance8: bool,
-) -> (PathBuf, Option<Vec<u8>>) {
+) -> (PathBuf, Option<MappedCacheFile>) {
     let path = pipeline_cache_path(dir, uuid, has_maintenance8);
     let legacy_path = dir.join("vk-pipeline-cache.bin");
     let initial = read_valid_pipeline_cache(&path, vendor_id, device_id, uuid).or_else(|| {

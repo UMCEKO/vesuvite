@@ -447,7 +447,7 @@ pub(super) fn bump(p: &Arc<Pending>) {
 pub(super) fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if state != QUEUED && state != REQUESTED && state != HOT {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -463,6 +463,7 @@ pub(super) fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 pub(super) fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    let _scope = super::super::blobs::CompileScopeGuard::new(larp_gpu_abi::pipeline::CompileScope::Foreground);
     super::super::blobs::in_play(|| p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
