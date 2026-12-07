@@ -24,6 +24,7 @@ use super::device::VkDevice;
 use super::instance::{VkInstance, WindowSurfaceDesc};
 use super::memory::MemoryManager;
 use super::pipeline::PipelineManager;
+use super::prof::GpuProfiler;
 use super::resource::{ResourceStore, dxgi_to_vk_format, is_depth_dxgi};
 use super::rt::RtManager;
 use super::shaders::InternalShaders;
@@ -39,6 +40,7 @@ pub struct VulkanBackend {
     pipelines: Arc<PipelineManager>,
     rt: Arc<RtManager>,
     timing: Arc<TimingManager>,
+    prof: Arc<GpuProfiler>,
     cmd: Arc<CmdManager>,
     swapchain: Arc<SwapchainManager>,
     upscale: UpscaleManager,
@@ -66,6 +68,7 @@ impl VulkanBackend {
             Arc::clone(&descriptors),
         ));
         let timing = Arc::new(TimingManager::new(Arc::clone(&device)));
+        let prof = Arc::new(GpuProfiler::new(Arc::clone(&device)));
         let cmd = Arc::new(CmdManager::new(
             Arc::clone(&device),
             Arc::clone(&resources),
@@ -74,6 +77,7 @@ impl VulkanBackend {
             Arc::clone(&rt),
             shaders,
             Arc::clone(&timing),
+            Arc::clone(&prof),
         )?);
         let swapchain = Arc::new(SwapchainManager::new(
             Arc::clone(&device),
@@ -94,6 +98,7 @@ impl VulkanBackend {
             pipelines,
             rt,
             timing,
+            prof,
             cmd,
             swapchain,
             upscale,
@@ -381,6 +386,10 @@ impl HostBackend for VulkanBackend {
             .copy_descriptors_simple(dst_heap, dst_slot, src_heap, src_slot, count);
     }
 
+    fn advance_descriptor_frame(&self) {
+        self.prof.on_frame_presented(&self.device, &self.pipelines);
+    }
+
     fn create_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<PipelineId> {
         self.pipelines.create_graphics_pipeline(desc)
     }
@@ -602,6 +611,30 @@ impl HostBackend for VulkanBackend {
             .cmd_set_root_table(cmd, compute, param_idx, heap, slot);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn cmd_bind_draw_state(
+        &self,
+        cmd: CmdListHandle,
+        compute: bool,
+        pipeline: Option<PipelineId>,
+        globals_bda: u64,
+        root1_bda: u64,
+        root2_bda: Option<u64>,
+        ud0: Option<&[u32]>,
+        ud1: Option<&[u32]>,
+    ) {
+        self.cmd.cmd_bind_draw_state(
+            cmd,
+            compute,
+            pipeline,
+            globals_bda,
+            root1_bda,
+            root2_bda,
+            ud0,
+            ud1,
+        );
+    }
+
     fn cmd_set_vertex_buffers(
         &self,
         cmd: CmdListHandle,
@@ -670,6 +703,25 @@ impl HostBackend for VulkanBackend {
     ) {
         self.cmd
             .cmd_execute_indirect(cmd, sig, max_count, arg_buf, arg_offset, count_buf);
+    }
+
+    fn cmd_execute_indirect_direct(
+        &self,
+        cmd: CmdListHandle,
+        sig: CmdSigHandle,
+        max_count: u32,
+        arg_buf: BufferId,
+        arg_offset: u64,
+        count_buf: Option<(BufferId, u64)>,
+    ) {
+        self.cmd.cmd_execute_indirect_direct(
+            cmd,
+            sig,
+            max_count,
+            arg_buf,
+            arg_offset,
+            count_buf,
+        );
     }
 
     fn cmd_copy_buffer_region(

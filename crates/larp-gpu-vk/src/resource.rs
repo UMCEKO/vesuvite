@@ -25,6 +25,9 @@ const FLAG_DENY_SHADER_RESOURCE: u32 = 0x8;
 const ROW_PITCH_ALIGNMENT: u64 = 256;
 const SUBRESOURCE_PLACEMENT_ALIGNMENT: u64 = 512;
 const DUMMY_ZERO_BUFFER_SIZE: u64 = 64 << 10;
+const RT_POOL_MAX_BUFFER_BYTES: u64 = 32 << 20;
+const RT_POOL_MAX_TOTAL_BYTES: u64 = 64 << 20;
+const RT_POOL_MAX_COUNT: usize = 64;
 
 pub fn is_depth_dxgi(fmt: DxgiFormat) -> bool {
     matches!(
@@ -304,6 +307,55 @@ impl<T> Table<T> {
     }
 }
 
+struct PooledRtBuffer {
+    buffer: vk::Buffer,
+    alloc: AllocToken,
+    gpu_va: u64,
+    vk_size: u64,
+}
+
+struct RtBufferPool {
+    entries: Vec<PooledRtBuffer>,
+    total_bytes: u64,
+}
+
+impl RtBufferPool {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn try_pop(&mut self, min_size: u64) -> Option<PooledRtBuffer> {
+        let max_size = min_size.saturating_mul(2).max(4096);
+        let mut best_idx: Option<usize> = None;
+        let mut best_size = u64::MAX;
+        for (i, entry) in self.entries.iter().enumerate() {
+            if entry.vk_size >= min_size && entry.vk_size <= max_size && entry.vk_size < best_size {
+                best_size = entry.vk_size;
+                best_idx = Some(i);
+            }
+        }
+        let idx = best_idx?;
+        let item = self.entries.swap_remove(idx);
+        self.total_bytes = self.total_bytes.saturating_sub(item.vk_size);
+        Some(item)
+    }
+
+    fn try_push(&mut self, item: PooledRtBuffer) -> Option<PooledRtBuffer> {
+        if self.entries.len() < RT_POOL_MAX_COUNT
+            && self.total_bytes.saturating_add(item.vk_size) <= RT_POOL_MAX_TOTAL_BYTES
+        {
+            self.total_bytes = self.total_bytes.saturating_add(item.vk_size);
+            self.entries.push(item);
+            None
+        } else {
+            Some(item)
+        }
+    }
+}
+
 pub struct ResourceStore {
     device: Arc<VkDevice>,
     memory: Arc<MemoryManager>,
@@ -311,8 +363,10 @@ pub struct ResourceStore {
     images: RwLock<Table<ImageRecord>>,
     bda_index: RwLock<BTreeMap<u64, (vk::Buffer, u64)>>,
     dummy_zero: Option<(vk::Buffer, AllocToken, u64)>,
+    has_pending_inits: AtomicBool,
     pending_init_images: Mutex<Vec<ImageId>>,
     pending_zero_buffers: Mutex<Vec<BufferId>>,
+    rt_buffer_pool: Mutex<RtBufferPool>,
 }
 
 impl ResourceStore {
@@ -325,12 +379,17 @@ impl ResourceStore {
             images: RwLock::new(Table::new()),
             bda_index: RwLock::new(BTreeMap::new()),
             dummy_zero,
+            has_pending_inits: AtomicBool::new(false),
             pending_init_images: Mutex::new(Vec::new()),
             pending_zero_buffers: Mutex::new(Vec::new()),
+            rt_buffer_pool: Mutex::new(RtBufferPool::new()),
         }
     }
 
     pub fn drain_pending_inits(&self) -> (Vec<VkImageEntry>, Vec<VkBufferEntry>) {
+        if !self.has_pending_inits.swap(false, Ordering::AcqRel) {
+            return (Vec::new(), Vec::new());
+        }
         let img_ids = {
             let mut g = self
                 .pending_init_images
@@ -430,6 +489,38 @@ impl ResourceStore {
         } else {
             byte_size
         };
+        if kind == MemoryKind::Card
+            && pool == MemoryPool::RayTracing
+            && self.device.caps.raytracing_tier > 0
+            && vk_size <= RT_POOL_MAX_BUFFER_BYTES
+            && let Some(reused) = self
+                .rt_buffer_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_pop(vk_size)
+        {
+            if reused.gpu_va != 0 {
+                self.bda_index
+                    .write()
+                    .unwrap()
+                    .insert(reused.gpu_va, (reused.buffer, byte_size));
+            }
+            let entry = VkBufferEntry {
+                buffer: reused.buffer,
+                alloc: Some(reused.alloc),
+                gpu_va: reused.gpu_va,
+                mapped: reused.alloc.mapped,
+                desc: buffer_resource_desc(byte_size, uav),
+                vk_size: reused.vk_size,
+                pool,
+                sparse: false,
+            };
+            let (idx, generation) = self.buffers.write().unwrap().insert(BufferRecord {
+                entry,
+                views: Mutex::new(HashMap::new()),
+            });
+            return Ok(BufferId::from_parts(idx, generation));
+        }
         let usage = self.buffer_usage(accel_struct);
         let create_info = vk::BufferCreateInfo::default()
             .size(vk_size)
@@ -484,11 +575,17 @@ impl ResourceStore {
             views: Mutex::new(HashMap::new()),
         });
         let id = BufferId::from_parts(idx, generation);
-        if zero_init && kind == MemoryKind::Card && size > 0 {
+        if zero_init
+            && kind == MemoryKind::Card
+            && size > 0
+            && !accel_struct
+            && pool != MemoryPool::RayTracing
+        {
             self.pending_zero_buffers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(id);
+            self.has_pending_inits.store(true, Ordering::Release);
         }
         Ok(id)
     }
@@ -626,6 +723,29 @@ impl ResourceStore {
                 }
             }
         }
+        if !record.entry.sparse
+            && record.entry.pool == MemoryPool::RayTracing
+            && self.device.caps.raytracing_tier > 0
+            && record.entry.vk_size <= RT_POOL_MAX_BUFFER_BYTES
+            && let Some(token) = record.entry.alloc
+            && token.kind == MemoryKind::Card
+        {
+            let candidate = PooledRtBuffer {
+                buffer: record.entry.buffer,
+                alloc: token,
+                gpu_va: record.entry.gpu_va,
+                vk_size: record.entry.vk_size,
+            };
+            if self
+                .rt_buffer_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_push(candidate)
+                .is_none()
+            {
+                return;
+            }
+        }
         unsafe {
             self.device.raw.destroy_buffer(record.entry.buffer, None);
         }
@@ -709,6 +829,7 @@ impl ResourceStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(id);
+        self.has_pending_inits.store(true, Ordering::Release);
         Ok(id)
     }
 
@@ -826,6 +947,7 @@ impl ResourceStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(id);
+        self.has_pending_inits.store(true, Ordering::Release);
         Ok((id, info))
     }
 
@@ -1340,6 +1462,15 @@ impl ResourceStore {
 
 impl Drop for ResourceStore {
     fn drop(&mut self) {
+        if let Ok(mut rt_pool) = self.rt_buffer_pool.lock() {
+            for item in rt_pool.entries.drain(..) {
+                unsafe {
+                    self.device.raw.destroy_buffer(item.buffer, None);
+                }
+                self.memory.free(item.alloc);
+            }
+            rt_pool.total_bytes = 0;
+        }
         if let Some((buffer, token, _)) = self.dummy_zero.take() {
             unsafe {
                 self.device.raw.destroy_buffer(buffer, None);

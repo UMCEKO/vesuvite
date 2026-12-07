@@ -583,6 +583,163 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     shapes: 0,
 });
+
+const VIEW_PAGE_SHIFT: usize = 10;
+const VIEW_PAGE: usize = 1 << VIEW_PAGE_SHIFT;
+const VIEW_PAGES_MAX: usize = 4096;
+const VIEW_SLOT_WORDS: usize = 31;
+
+struct ViewSlot {
+    seq: std::sync::atomic::AtomicU64,
+    generation: std::sync::atomic::AtomicU32,
+    words: [std::sync::atomic::AtomicU32; VIEW_SLOT_WORDS],
+}
+
+impl ViewSlot {
+    fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            generation: std::sync::atomic::AtomicU32::new(0),
+            words: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)),
+        }
+    }
+}
+
+static VIEW_PAGES: [std::sync::OnceLock<Box<[ViewSlot]>>; VIEW_PAGES_MAX] =
+    [const { std::sync::OnceLock::new() }; VIEW_PAGES_MAX];
+
+fn encode_view_words(view: &View, words: &[std::sync::atomic::AtomicU32; VIEW_SLOT_WORDS]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let store_u64 = |at: usize, v: u64| {
+        words[at].store(v as u32, Relaxed);
+        words[at + 1].store((v >> 32) as u32, Relaxed);
+    };
+    let store_slice = |at: usize, src: &[u32]| {
+        for (k, &w) in src.iter().enumerate() {
+            words[at + k].store(w, Relaxed);
+        }
+    };
+    match view {
+        View::Constant(addr, size) => {
+            words[0].store(1, Relaxed);
+            store_u64(1, *addr);
+            words[3].store(*size, Relaxed);
+        }
+        View::Shader(r, None) => {
+            words[0].store(2, Relaxed);
+            store_u64(1, *r as u64);
+        }
+        View::Shader(r, Some(d)) => {
+            words[0].store(3, Relaxed);
+            store_u64(1, *r as u64);
+            store_slice(3, d);
+        }
+        View::Unordered(r, c, None) => {
+            words[0].store(4, Relaxed);
+            store_u64(1, *r as u64);
+            store_u64(3, *c as u64);
+        }
+        View::Unordered(r, c, Some(d)) => {
+            words[0].store(5, Relaxed);
+            store_u64(1, *r as u64);
+            store_u64(3, *c as u64);
+            store_slice(5, d);
+        }
+        View::Sampler(d) => {
+            words[0].store(6, Relaxed);
+            store_slice(1, d);
+        }
+        View::ConsoleSampler(d) => {
+            words[0].store(7, Relaxed);
+            store_slice(1, d);
+        }
+        View::Placed(unordered, res, desc) => {
+            words[0].store(if *unordered { 9 } else { 8 }, Relaxed);
+            store_slice(1, res);
+            store_slice(15, desc);
+        }
+    }
+}
+
+fn decode_view_words(words: &[std::sync::atomic::AtomicU32; VIEW_SLOT_WORDS]) -> Option<View> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let load_u64 = |at: usize| -> u64 {
+        u64::from(words[at].load(Relaxed)) | (u64::from(words[at + 1].load(Relaxed)) << 32)
+    };
+    let load_arr10 = |at: usize| -> [u32; 10] { std::array::from_fn(|k| words[at + k].load(Relaxed)) };
+    let tag = words[0].load(Relaxed);
+    match tag {
+        1 => Some(View::Constant(load_u64(1), words[3].load(Relaxed))),
+        2 => Some(View::Shader(load_u64(1) as usize, None)),
+        3 => Some(View::Shader(load_u64(1) as usize, Some(load_arr10(3)))),
+        4 => Some(View::Unordered(load_u64(1) as usize, load_u64(3) as usize, None)),
+        5 => Some(View::Unordered(load_u64(1) as usize, load_u64(3) as usize, Some(load_arr10(5)))),
+        6 => Some(View::Sampler(std::array::from_fn(|k| words[1 + k].load(Relaxed)))),
+        7 => Some(View::ConsoleSampler(std::array::from_fn(|k| words[1 + k].load(Relaxed)))),
+        8 | 9 => {
+            let res = std::array::from_fn(|k| words[1 + k].load(Relaxed));
+            let desc = std::array::from_fn(|k| words[15 + k].load(Relaxed));
+            Some(View::Placed(tag == 9, res, desc))
+        }
+        _ => None,
+    }
+}
+
+fn view_slot_write(i: usize, view: &View, generation: u32) {
+    use std::sync::atomic::{Ordering, fence};
+    let Some(cell) = VIEW_PAGES.get(i >> VIEW_PAGE_SHIFT) else {
+        return;
+    };
+    let page = cell.get_or_init(|| (0..VIEW_PAGE).map(|_| ViewSlot::new()).collect());
+    let slot = &page[i & (VIEW_PAGE - 1)];
+    let s = slot.seq.load(Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+    fence(Ordering::Release);
+    slot.generation.store(generation, Ordering::Relaxed);
+    encode_view_words(view, &slot.words);
+    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+}
+
+fn view_slot_bump(i: usize, generation: u32) {
+    use std::sync::atomic::{Ordering, fence};
+    let Some(page) = VIEW_PAGES.get(i >> VIEW_PAGE_SHIFT).and_then(|c| c.get()) else {
+        return;
+    };
+    let slot = &page[i & (VIEW_PAGE - 1)];
+    let s = slot.seq.load(Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+    fence(Ordering::Release);
+    slot.generation.store(generation, Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+}
+
+fn view_slot_read(i: usize, generation: u32) -> Option<View> {
+    use std::sync::atomic::{Ordering, fence};
+    let page = VIEW_PAGES.get(i >> VIEW_PAGE_SHIFT)?.get()?;
+    let slot = &page[i & (VIEW_PAGE - 1)];
+    loop {
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        if slot.generation.load(Ordering::Relaxed) != generation {
+            fence(Ordering::Acquire);
+            if slot.seq.load(Ordering::Relaxed) == s1 {
+                return None;
+            }
+            std::hint::spin_loop();
+            continue;
+        }
+        let view = decode_view_words(&slot.words);
+        fence(Ordering::Acquire);
+        if slot.seq.load(Ordering::Relaxed) == s1 {
+            return view;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -834,16 +991,17 @@ impl Views {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
-                let i = match self.free.pop() {
+                let (i, generation) = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
-                        i
+                        (i, self.list[i as usize].1)
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        (self.list.len() as u32 - 1, 1)
                     }
                 };
+                view_slot_write(i as usize, &view, generation);
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
@@ -1339,10 +1497,9 @@ pub(crate) fn forget(resource: usize) {
             continue;
         }
         views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
+        let next_gen = ((generation + 1) & GENERATIONS).max(1);
+        views.list[i as usize].1 = next_gen;
+        view_slot_bump(i as usize, next_gen);
         views.free.push(i);
         if ended.len() == ENDED_LOG {
             ended.pop_front();
@@ -1360,8 +1517,15 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
+            if generation == 0 {
+                return None;
+            }
+            let idx = i as usize;
+            if idx < VIEW_PAGES_MAX * VIEW_PAGE {
+                return view_slot_read(idx, generation);
+            }
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
+            let (view, current) = views.list.get(idx)?;
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),

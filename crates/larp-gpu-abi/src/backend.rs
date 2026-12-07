@@ -271,6 +271,7 @@ pub trait HostBackend: Send + Sync + 'static {
         src_slot: u32,
         count: u32,
     );
+    fn advance_descriptor_frame(&self) {}
 
     fn create_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<PipelineId>;
     fn warm_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<()> {
@@ -382,6 +383,33 @@ pub trait HostBackend: Send + Sync + 'static {
         heap: DescHeapHandle,
         slot: u32,
     );
+    #[allow(clippy::too_many_arguments)]
+    fn cmd_bind_draw_state(
+        &self,
+        cmd: CmdListHandle,
+        compute: bool,
+        pipeline: Option<PipelineId>,
+        globals_bda: u64,
+        root1_bda: u64,
+        root2_bda: Option<u64>,
+        ud0: Option<&[u32]>,
+        ud1: Option<&[u32]>,
+    ) {
+        if let Some(p) = pipeline {
+            self.cmd_set_pipeline(cmd, p);
+        }
+        self.cmd_set_root_cbv(cmd, compute, 0, globals_bda);
+        self.cmd_set_root_cbv(cmd, compute, 1, root1_bda);
+        if let Some(r2) = root2_bda {
+            self.cmd_set_root_cbv(cmd, compute, 2, r2);
+        }
+        if let Some(u0) = ud0 {
+            self.cmd_set_root_constants(cmd, compute, 0, u0, 0);
+        }
+        if let Some(u1) = ud1 {
+            self.cmd_set_root_constants(cmd, compute, 1, u1, 0);
+        }
+    }
     fn cmd_set_vertex_buffers(
         &self,
         cmd: CmdListHandle,
@@ -417,6 +445,17 @@ pub trait HostBackend: Send + Sync + 'static {
         arg_offset: u64,
         count_buf: Option<(BufferId, u64)>,
     );
+    fn cmd_execute_indirect_direct(
+        &self,
+        cmd: CmdListHandle,
+        sig: CmdSigHandle,
+        max_count: u32,
+        arg_buf: BufferId,
+        arg_offset: u64,
+        count_buf: Option<(BufferId, u64)>,
+    ) {
+        self.cmd_execute_indirect(cmd, sig, max_count, arg_buf, arg_offset, count_buf);
+    }
 
     fn cmd_copy_buffer_region(
         &self,

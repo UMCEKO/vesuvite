@@ -3658,7 +3658,7 @@ pub(in crate::descriptor) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
 
     use larp_gpu_abi::{
         BufferId, BufferSrvDesc, BufferUavDesc, CbvDesc, ComponentMapping, DescHeapHandle,
@@ -4222,6 +4222,20 @@ mod linux {
         pub(crate) fn line(_frames: f64) {}
     }
 
+    const SLOT_LOCK_STRIPES: usize = 64;
+
+    #[inline]
+    fn fail_frame_stamp() -> u32 {
+        let f = (crate::frame::current() as u32).wrapping_add(1);
+        if f == 0 { 1 } else { f }
+    }
+
+    #[derive(Default)]
+    struct BufferShadows {
+        slot_shadow: crate::host::FastMap<u32, (u64, bool)>,
+        unique_shadows: crate::host::FastMap<u64, (Arc<crate::shadow::Shadow>, u32, u32)>,
+    }
+
     pub(crate) struct HostHeap {
         pub(crate) handle: DescHeapHandle,
         gpu: u64,
@@ -4232,10 +4246,17 @@ mod linux {
         sampler: bool,
         heap_view: ([AtomicU64; 2], Mutex<bool>),
         made: Vec<AtomicU64>,
+        failed_key: Box<[AtomicU64]>,
+        failed_frame: Box<[AtomicU32]>,
         written: Box<[AtomicU64]>,
+        kept_bits: Box<[AtomicU64]>,
+        buf_bits: Box<[AtomicU64]>,
+        shadow_bits: Box<[AtomicU64]>,
+        buf_count: AtomicU32,
         #[cfg(test)]
         null_writes: AtomicU32,
-        write_lock: Mutex<()>,
+        write_lock: RwLock<()>,
+        slot_locks: Box<[Mutex<()>; SLOT_LOCK_STRIPES]>,
         kept: Vec<Mutex<Kept>>,
         next: Mutex<(u32, Vec<bool>)>,
         free: AtomicU32,
@@ -4245,6 +4266,10 @@ mod linux {
         buffers: Mutex<std::collections::BTreeSet<u32>>,
         changed: Mutex<std::collections::HashSet<u32>>,
         has_changes: std::sync::atomic::AtomicBool,
+        buffer_shadows: Mutex<BufferShadows>,
+        inval_seq: AtomicU64,
+        refresh_frame_ro: AtomicU64,
+        refresh_frame_rw: AtomicU64,
     }
 
     impl HostHeap {
@@ -4313,10 +4338,17 @@ mod linux {
                 sampler,
                 heap_view: Default::default(),
                 made: (0..fitted).map(|_| AtomicU64::new(0)).collect(),
+                failed_key: (0..fitted).map(|_| AtomicU64::new(0)).collect(),
+                failed_frame: (0..fitted).map(|_| AtomicU32::new(0)).collect(),
                 written: (0..(size as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                kept_bits: (0..(slots_end as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                buf_bits: (0..(fitted as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                shadow_bits: (0..(fitted as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                buf_count: AtomicU32::new(0),
                 #[cfg(test)]
                 null_writes: AtomicU32::new(0),
-                write_lock: Mutex::new(()),
+                write_lock: RwLock::new(()),
+                slot_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
                 kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
                 next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
                 free: AtomicU32::new(dynamic.saturating_sub(fixed)),
@@ -4326,6 +4358,10 @@ mod linux {
                 buffers: Mutex::default(),
                 changed: Mutex::default(),
                 has_changes: std::sync::atomic::AtomicBool::new(false),
+                buffer_shadows: Mutex::default(),
+                inval_seq: AtomicU64::new(0),
+                refresh_frame_ro: AtomicU64::new(0),
+                refresh_frame_rw: AtomicU64::new(0),
             };
             if !sampler {
                 let shifts = h.shifts.as_ref().map(|s| s.2.clone());
@@ -4386,12 +4422,24 @@ mod linux {
                 return;
             }
             let start = first - self.dynamic_base;
+            if start >= self.dynamic {
+                return;
+            }
+            let end = start.saturating_add(n).min(self.dynamic);
+            for k in start..end {
+                let slot = self.dynamic_base + k;
+                if (slot as usize) < self.kept.len() {
+                    self.keep(slot, None);
+                }
+                self.set_shift(slot, 0);
+                self.set_buffer_shadow(slot, None);
+            }
             let mut freed = 0u32;
             {
                 let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
                 let (_, taken) = &mut *next;
-                for k in 0..n {
-                    if let Some(slot) = taken.get_mut((start + k) as usize)
+                for k in start..end {
+                    if let Some(slot) = taken.get_mut(k as usize)
                         && *slot
                     {
                         *slot = false;
@@ -4399,25 +4447,158 @@ mod linux {
                     }
                 }
             }
-            for k in 0..n {
-                self.keep(first + k, None);
+            if freed != 0 {
+                self.free.fetch_add(freed, Relaxed);
+                self.too_long.store(u32::MAX, Relaxed);
             }
-            self.free.fetch_add(freed, Relaxed);
-            self.too_long.store(u32::MAX, Relaxed);
         }
 
         pub(crate) fn apart<R>(&self, f: impl FnOnce() -> R) -> R {
-            let _held = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _held = self.write_lock.write().unwrap_or_else(|e| e.into_inner());
             f()
         }
 
+        #[inline]
         pub(crate) fn keeps(&self, index: u32) -> bool {
-            self.kept
-                .get(index as usize)
-                .is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            self.kept_bits
+                .get(index as usize / 64)
+                .is_some_and(|w| (w.load(Acquire) & (1u64 << (index % 64))) != 0)
+        }
+
+        #[inline]
+        fn is_buf(&self, index: u32) -> bool {
+            self.buf_bits
+                .get(index as usize / 64)
+                .is_some_and(|w| (w.load(Acquire) & (1u64 << (index % 64))) != 0)
+        }
+
+        #[inline]
+        fn has_buffer_shadow(&self, index: u32) -> bool {
+            self.shadow_bits
+                .get(index as usize / 64)
+                .is_some_and(|w| (w.load(Acquire) & (1u64 << (index % 64))) != 0)
+        }
+
+        fn set_buffer_shadow(&self, index: u32, next: Option<(Arc<crate::shadow::Shadow>, bool)>) {
+            if index >= self.count {
+                return;
+            }
+            if next.is_none() && !self.has_buffer_shadow(index) {
+                return;
+            }
+            let mut guard = self.buffer_shadows.lock().unwrap_or_else(|e| e.into_inner());
+            let shadows = &mut *guard;
+            let idx = index as usize;
+            let bit = 1u64 << (index % 64);
+            match next {
+                Some((shadow, is_uav)) => {
+                    let new_id = shadow.id();
+                    if shadows.slot_shadow.get(&index) == Some(&(new_id, is_uav)) {
+                        return;
+                    }
+                    if let Some((old_id, old_uav)) = shadows.slot_shadow.insert(index, (new_id, is_uav))
+                        && let Some(entry) = shadows.unique_shadows.get_mut(&old_id)
+                    {
+                        entry.1 = entry.1.saturating_sub(1);
+                        if old_uav {
+                            entry.2 = entry.2.saturating_sub(1);
+                        }
+                        if entry.1 == 0 {
+                            shadows.unique_shadows.remove(&old_id);
+                        }
+                    }
+                    match shadows.unique_shadows.get_mut(&new_id) {
+                        Some(entry) => {
+                            entry.1 = entry.1.saturating_add(1);
+                            if is_uav {
+                                entry.2 = entry.2.saturating_add(1);
+                            }
+                        }
+                        None => {
+                            shadows.unique_shadows.insert(new_id, (shadow, 1, u32::from(is_uav)));
+                        }
+                    }
+                    if let Some(w) = self.shadow_bits.get(idx / 64) {
+                        w.fetch_or(bit, Release);
+                    }
+                }
+                None => {
+                    if let Some((old_id, old_uav)) = shadows.slot_shadow.remove(&index)
+                        && let Some(entry) = shadows.unique_shadows.get_mut(&old_id)
+                    {
+                        entry.1 = entry.1.saturating_sub(1);
+                        if old_uav {
+                            entry.2 = entry.2.saturating_sub(1);
+                        }
+                        if entry.1 == 0 {
+                            shadows.unique_shadows.remove(&old_id);
+                        }
+                    }
+                    if let Some(w) = self.shadow_bits.get(idx / 64) {
+                        w.fetch_and(!bit, Release);
+                    }
+                }
+            }
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn active_buffer_shadows(&self, out: &mut Vec<Arc<crate::shadow::Shadow>>) {
+            out.clear();
+            let shadows = self.buffer_shadows.lock().unwrap_or_else(|e| e.into_inner());
+            out.reserve(shadows.unique_shadows.len());
+            for (shadow, _, _) in shadows.unique_shadows.values() {
+                out.push(Arc::clone(shadow));
+            }
+        }
+
+        pub(crate) fn active_buffer_shadows_access(&self, out: &mut Vec<(Arc<crate::shadow::Shadow>, bool)>) {
+            out.clear();
+            let shadows = self.buffer_shadows.lock().unwrap_or_else(|e| e.into_inner());
+            out.reserve(shadows.unique_shadows.len());
+            for (shadow, _, uav_refs) in shadows.unique_shadows.values() {
+                out.push((Arc::clone(shadow), *uav_refs > 0));
+            }
+        }
+
+        #[inline]
+        pub(crate) fn inval_seq(&self) -> u64 {
+            self.inval_seq.load(Acquire)
+        }
+
+        #[inline]
+        pub(crate) fn claim_frame_refresh(&self, frame: u64, stores: bool) -> bool {
+            let gate = if stores { &self.refresh_frame_rw } else { &self.refresh_frame_ro };
+            gate.swap(frame, AcqRel) != frame
+        }
+
+        #[inline]
+        fn is_failed_this_frame(&self, idx: usize, key: u64) -> bool {
+            let frame = fail_frame_stamp();
+            self.failed_frame[idx].load(Acquire) == frame
+                && self.failed_key[idx].load(Acquire) == key
+                && self.failed_frame[idx].load(Acquire) == frame
+        }
+
+        #[inline]
+        fn note_failed(&self, idx: usize, key: u64) {
+            let frame = fail_frame_stamp();
+            self.failed_frame[idx].store(0, Release);
+            self.failed_key[idx].store(key, Release);
+            self.failed_frame[idx].store(frame, Release);
+        }
+
+        #[inline]
+        fn clear_failed(&self, idx: usize) {
+            if self.failed_frame[idx].load(Relaxed) != 0 {
+                self.failed_frame[idx].store(0, Release);
+                self.failed_key[idx].store(0, Release);
+            }
         }
 
         pub(crate) fn buffer_slots(&self) -> Vec<u32> {
+            if self.buf_count.load(Acquire) == 0 {
+                return Vec::new();
+            }
             self.buffers.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
         }
 
@@ -4433,6 +4614,10 @@ mod linux {
 
         pub(crate) fn buffer_slot_freed(&self, index: u32) {
             FREED_SLOTS[0].fetch_add(1, Relaxed);
+            self.set_buffer_shadow(index, None);
+            if !self.is_buf(index) {
+                return;
+            }
             if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
                 FREED_SLOTS[1].fetch_add(1, Relaxed);
                 self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -4466,21 +4651,46 @@ mod linux {
                 _ => {}
             }
             let stride = view.and_then(view_stride);
-            if let Some((_, _, data)) = &self.strides
-                && index < larp_shader::emit::SLOT_STRIDES_COUNT
-            {
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
-            }
-            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            let was = if stride.is_some() {
-                buffers.insert(index);
-                true
-            } else {
-                buffers.remove(&index)
-            };
-            if was && mark_changed {
-                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
-                self.has_changes.store(true, Release);
+            if let Some(stride_val) = stride {
+                if let Some((_, _, data)) = &self.strides
+                    && index < larp_shader::emit::SLOT_STRIDES_COUNT
+                {
+                    unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_val) };
+                }
+                if !self.is_buf(index) {
+                    let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+                    if buffers.insert(index) {
+                        self.buf_count.fetch_add(1, Release);
+                    }
+                    if let Some(w) = self.buf_bits.get(index as usize / 64) {
+                        w.fetch_or(1u64 << (index % 64), Release);
+                    }
+                }
+                if mark_changed {
+                    self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+                    self.has_changes.store(true, Release);
+                }
+            } else if self.is_buf(index) {
+                if let Some((_, _, data)) = &self.strides
+                    && index < larp_shader::emit::SLOT_STRIDES_COUNT
+                {
+                    unsafe { (*data as *mut u32).add(index as usize).write_volatile(0) };
+                }
+                let was = {
+                    let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+                    let removed = buffers.remove(&index);
+                    if removed {
+                        self.buf_count.fetch_sub(1, Release);
+                    }
+                    if let Some(w) = self.buf_bits.get(index as usize / 64) {
+                        w.fetch_and(!(1u64 << (index % 64)), Release);
+                    }
+                    removed
+                };
+                if was && mark_changed {
+                    self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+                    self.has_changes.store(true, Release);
+                }
             }
         }
 
@@ -4513,9 +4723,28 @@ mod linux {
         }
 
         fn keep(&self, index: u32, resource: Kept) {
-            if let Some(slot) = self.kept.get(index as usize) {
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = resource;
+            let idx = index as usize;
+            let Some(slot) = self.kept.get(idx) else {
+                return;
+            };
+            let has = resource.is_some();
+            if !has && !self.keeps(index) {
+                return;
             }
+            let prev = {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = std::mem::replace(&mut *guard, resource);
+                if let Some(w) = self.kept_bits.get(idx / 64) {
+                    let bit = 1u64 << (index % 64);
+                    if has {
+                        w.fetch_or(bit, Release);
+                    } else {
+                        w.fetch_and(!bit, Release);
+                    }
+                }
+                prev
+            };
+            drop(prev);
         }
 
         pub(crate) fn make_null(&self, index: u32) {
@@ -4525,7 +4754,9 @@ mod linux {
             }
             self.set_shift(index, 0);
             if index < self.count {
+                self.clear_failed(index as usize);
                 self.keep(index, None);
+                self.set_buffer_shadow(index, None);
             }
         }
 
@@ -4705,16 +4936,25 @@ mod linux {
             if index >= self.count {
                 return None;
             }
+            let idx = index as usize;
             let [tag, i, generation] = crate::descriptor::read_record::<3>(handle);
-            let made = self.made[index as usize].load(Acquire);
+            let made = self.made[idx].load(Acquire);
             if tag == VIEW_TAG {
                 let key = (u64::from(generation) << 32) | u64::from(i);
                 if made == key && key != 0 {
+                    if self.sampler {
+                        return None;
+                    }
                     if let Some(view) = view_at(i, generation) {
                         return Some(view);
                     }
+                } else if made == 0 && key != 0 && self.is_failed_this_frame(idx, key) {
+                    return None;
                 }
             } else if made == 0 {
+                if !self.sampler && self.is_buf(index) {
+                    return self.mirror_by(index, handle, By::Draw);
+                }
                 return None;
             }
             self.mirror_by(index, handle, By::Draw)
@@ -4763,13 +5003,27 @@ mod linux {
             if index >= self.count {
                 return None;
             }
-            let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = &self.made[index as usize];
+            let idx = index as usize;
+            let _shared = self.write_lock.read().unwrap_or_else(|e| e.into_inner());
+            let _slot_lock = self.slot_locks[idx & (SLOT_LOCK_STRIPES - 1)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slot = &self.made[idx];
             let [tag, i, generation] = crate::descriptor::read_record::<3>(handle);
             let key = (u64::from(generation) << 32) | u64::from(i);
+            if !again
+                && for_draw
+                && tag == VIEW_TAG
+                && key != 0
+                && slot.load(Relaxed) == 0
+                && self.is_failed_this_frame(idx, key)
+            {
+                return None;
+            }
             let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
             let current = if view.is_some() { key } else { 0 };
-            if (again || slot.load(Relaxed) != current)
+            if !self.sampler
+                && (again || slot.load(Relaxed) != current)
                 && crate::texevents::freed_held(handle, view.as_ref(), for_draw)
             {
                 return view;
@@ -4779,25 +5033,36 @@ mod linux {
                     slot.store(0, Release);
                     self.make_null(index);
                     self.note_buffer(index, None, !for_draw);
-                    crate::texevents::not_shown(handle);
+                    if !self.sampler {
+                        crate::texevents::not_shown(handle);
+                    }
+                    self.inval_seq.fetch_add(1, Release);
                 } else if for_draw {
                     self.note_buffer(index, None, false);
-                } else {
+                    self.set_buffer_shadow(index, None);
+                } else if !self.sampler {
                     crate::texevents::not_held(handle);
+                }
+                if for_draw && tag == VIEW_TAG && key != 0 {
+                    self.note_failed(idx, key);
+                } else {
+                    self.clear_failed(idx);
                 }
                 return None;
             };
             if !again && slot.load(Relaxed) == key {
-                if !for_draw {
+                self.clear_failed(idx);
+                if !for_draw && !self.sampler {
                     crate::texevents::record_as_made(handle);
                 }
             } else {
-                let event = crate::texevents::takes(&view);
+                let event = !self.sampler && crate::texevents::takes(&view);
                 let mut making = None;
                 let mut judged = None;
                 if event {
                     match crate::texevents::hold(handle, key, &view, for_draw) {
                         crate::texevents::Hold::Keep => {
+                            self.clear_failed(idx);
                             if again && slot.load(Relaxed) == key {
                                 slot.store(REMADE_AWAY, Release);
                             }
@@ -4805,13 +5070,15 @@ mod linux {
                         }
                         crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                     }
-                } else if view.is_buffer() && slot.load(Relaxed) == 0 {
-                    crate::texevents::not_held(handle);
-                } else {
-                    crate::texevents::not_shown(handle);
+                } else if !self.sampler {
+                    if view.is_buffer() && slot.load(Relaxed) == 0 {
+                        crate::texevents::not_held(handle);
+                    } else {
+                        crate::texevents::not_shown(handle);
+                    }
                 }
                 self.note_buffer(index, Some(&view), !for_draw);
-                let waiting = if for_draw { None } else { view.waiting_texture() };
+                let waiting = if for_draw || self.sampler { None } else { view.waiting_texture() };
                 let waiting = waiting.filter(|&texture| {
                     let object = texture as crate::object::This;
                     if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {
@@ -4830,7 +5097,9 @@ mod linux {
                     }
                 }
                 let prev = slot.load(Relaxed);
+                let had_kept = self.keeps(index);
                 let later = !for_draw && (view.is_buffer() || waiting.is_some());
+                let mut tracked_shadow: Option<(Arc<crate::shadow::Shadow>, bool)> = None;
                 let kept = if later {
                     None
                 } else if let Some(title) = crate::descriptor::structure_address(&view) {
@@ -4847,23 +5116,35 @@ mod linux {
                     }
                     event.map(|(kept, _)| (kept, 0))
                 } else {
-                    make(&view, self.handle, index)
+                    make_inner(&view, self.handle, index, Some(&mut tracked_shadow))
                 };
                 if kept.is_some() {
                     self.mark_written(index);
-                } else if !self.sampler && (!self.is_written(index) || prev != 0 || self.keeps(index) || !later) {
+                } else if !self.sampler && (!self.is_written(index) || prev != 0 || had_kept || !later) {
                     null_for(&view, self.handle, index);
-                    if later {
-                        self.mark_written(index);
-                    }
+                    self.mark_written(index);
                     #[cfg(test)]
                     self.null_writes.fetch_add(1, Relaxed);
                 }
                 self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
                 self.keep(index, kept.as_ref().and_then(|k| k.0.clone()));
+                self.set_buffer_shadow(index, tracked_shadow);
                 let uncached_cbv = matches!(view, View::Constant(..))
                     && matches!(kept.as_ref().and_then(|k| k.0.as_ref()), Some(KeptResource::Owned(_)));
-                slot.store(if kept.is_none() || later || uncached_cbv { 0 } else { key }, Release);
+                let failed = kept.is_none() && !later;
+                if for_draw && failed && key != 0 {
+                    self.note_failed(idx, key);
+                } else {
+                    self.clear_failed(idx);
+                }
+                let new_key = if kept.is_none() || later || uncached_cbv { 0 } else { key };
+                slot.store(new_key, Release);
+                if (prev != 0 && prev != new_key) || (had_kept && prev != new_key) || by == By::Drain || again {
+                    self.inval_seq.fetch_add(1, Release);
+                }
+                if for_draw && failed {
+                    return None;
+                }
             }
             Some(view)
         }
@@ -4873,14 +5154,23 @@ mod linux {
         }
 
         pub(crate) fn unmake_shown(&self, index: u32, handle: u64, image: ImageId) -> bool {
-            let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let shows = self.kept.get(index as usize).is_some_and(|k| {
-                *k.lock().unwrap_or_else(|e| e.into_inner()) == Some(KeptResource::Image(image))
-            });
+            if index >= self.count {
+                return false;
+            }
+            let idx = index as usize;
+            let _shared = self.write_lock.read().unwrap_or_else(|e| e.into_inner());
+            let _slot_lock = self.slot_locks[idx & (SLOT_LOCK_STRIPES - 1)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let shows = self.keeps(index)
+                && self.kept.get(idx).is_some_and(|k| {
+                    *k.lock().unwrap_or_else(|e| e.into_inner()) == Some(KeptResource::Image(image))
+                });
             if !shows || !crate::texevents::linger_over(handle) {
                 return false;
             }
-            if let Some(slot) = self.made.get(index as usize) {
+            self.clear_failed(idx);
+            if let Some(slot) = self.made.get(idx) {
                 let key = slot.swap(0, AcqRel);
                 if key != 0 {
                     match view_at(key as u32, (key >> 32) as u32) {
@@ -4891,7 +5181,9 @@ mod linux {
                 }
             }
             self.keep(index, None);
+            self.set_buffer_shadow(index, None);
             self.set_shift(index, 0);
+            self.inval_seq.fetch_add(1, Release);
             true
         }
 
@@ -5009,6 +5301,7 @@ mod linux {
         words: &[u32; 10],
         heap: DescHeapHandle,
         slot: u32,
+        out_shadow: Option<&mut Option<(Arc<crate::shadow::Shadow>, bool)>>,
     ) -> Option<(Kept, u32)> {
         let shadow = crate::shadow::found(address, len)?;
         let offset = shadow.offset(address);
@@ -5063,6 +5356,9 @@ mod linux {
             byte_offset: 0,
         };
         crate::backend::backend()?.write_srv_buffer(heap, slot, buf, &desc);
+        if let Some(out) = out_shadow {
+            *out = Some((shadow.shared(), false));
+        }
         Some((Some(KeptResource::Buffer(KeptBuffer::new(buf))), shift))
     }
 
@@ -5072,6 +5368,7 @@ mod linux {
         words: &[u32; 10],
         heap: DescHeapHandle,
         slot: u32,
+        out_shadow: Option<&mut Option<(Arc<crate::shadow::Shadow>, bool)>>,
     ) -> Option<(Kept, u32)> {
         let shadow = crate::shadow::found(address, len)?;
         if shadow.host_shape().1 & 0x4 == 0 {
@@ -5120,8 +5417,12 @@ mod linux {
             flags,
             counter_buffer: None,
         };
-        crate::backend::backend()?.write_uav_buffer(heap, slot, shadow.buffer, &desc);
-        Some((Some(KeptResource::Buffer(KeptBuffer::new(shadow.buffer))), shift))
+        let buf = shadow.buffer;
+        crate::backend::backend()?.write_uav_buffer(heap, slot, buf, &desc);
+        if let Some(out) = out_shadow {
+            *out = Some((shadow.shared(), true));
+        }
+        Some((Some(KeptResource::Buffer(KeptBuffer::new(buf))), shift))
     }
 
     fn constant_bytes(size: u32) -> u32 {
@@ -5250,6 +5551,15 @@ mod linux {
     }
 
     pub(in crate::descriptor) fn make(view: &View, heap: DescHeapHandle, slot: u32) -> Option<(Kept, u32)> {
+        make_inner(view, heap, slot, None)
+    }
+
+    fn make_inner(
+        view: &View,
+        heap: DescHeapHandle,
+        slot: u32,
+        out_shadow: Option<&mut Option<(Arc<crate::shadow::Shadow>, bool)>>,
+    ) -> Option<(Kept, u32)> {
         let backend = crate::backend::backend()?;
         match view {
             View::Constant(addr, size) => {
@@ -5324,7 +5634,7 @@ mod linux {
                     crate::shows::wrote_image(slot as usize, Some(image), "srv");
                     Some((Some(KeptResource::Image(image)), 0))
                 } else if let (Some((data, len)), Some(words)) = (crate::resource::buffer_bytes(resource), desc_words) {
-                    buffer_srv(data as u64, len, words, heap, slot)
+                    buffer_srv(data as u64, len, words, heap, slot, out_shadow)
                 } else {
                     None
                 }
@@ -5333,7 +5643,7 @@ mod linux {
                 let resource = *r as crate::object::This;
                 let Some(texture) = crate::resource::host_resource(resource) else {
                     return match (crate::resource::buffer_bytes(resource), desc_words) {
-                        (Some((data, len)), Some(words)) => buffer_uav(data as u64, len, words, heap, slot),
+                        (Some((data, len)), Some(words)) => buffer_uav(data as u64, len, words, heap, slot, out_shadow),
                         _ => None,
                     };
                 };
@@ -5369,7 +5679,7 @@ mod linux {
                     return make_event(view, heap, slot).map(|(kept, _)| (kept, 0));
                 }
                 if let Some(resolved) = placed_texture_with(view, true) {
-                    return make(&resolved, heap, slot);
+                    return make_inner(&resolved, heap, slot, out_shadow);
                 }
                 const BUFFER: u32 = 1;
                 if resource[0] != BUFFER {
@@ -5378,16 +5688,16 @@ mod linux {
                         let words: Option<[u32; 10]> = desc[..10].try_into().ok();
                         let tex = crate::resource::target_at(address)
                             .or_else(|| crate::resource::texture_at(address, resource))?;
-                        return make(&View::Unordered(tex as usize, 0, words), heap, slot);
+                        return make_inner(&View::Unordered(tex as usize, 0, words), heap, slot, out_shadow);
                     }
                     return None;
                 }
                 let (address, len) = buffer_extent(view)?;
                 let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
                 if *unordered {
-                    buffer_uav(address, len, words, heap, slot)
+                    buffer_uav(address, len, words, heap, slot, out_shadow)
                 } else {
-                    buffer_srv(address, len, words, heap, slot)
+                    buffer_srv(address, len, words, heap, slot, out_shadow)
                 }
             }
         }
@@ -5577,9 +5887,16 @@ mod linux {
                 sampler: false,
                 heap_view: Default::default(),
                 made: (0..count).map(|_| AtomicU64::new(0)).collect(),
+                failed_key: (0..count).map(|_| AtomicU64::new(0)).collect(),
+                failed_frame: (0..count).map(|_| AtomicU32::new(0)).collect(),
                 written: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                kept_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                buf_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                shadow_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                buf_count: AtomicU32::new(0),
                 null_writes: AtomicU32::new(0),
-                write_lock: Mutex::new(()),
+                write_lock: RwLock::new(()),
+                slot_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
                 kept: (0..count).map(|_| Mutex::new(None)).collect(),
                 next: Mutex::new((0, Vec::new())),
                 free: AtomicU32::new(0),
@@ -5589,6 +5906,10 @@ mod linux {
                 buffers: Mutex::default(),
                 changed: Mutex::default(),
                 has_changes: std::sync::atomic::AtomicBool::new(false),
+                buffer_shadows: Mutex::default(),
+                inval_seq: AtomicU64::new(0),
+                refresh_frame_ro: AtomicU64::new(0),
+                refresh_frame_rw: AtomicU64::new(0),
             };
             let title_null = heap.title_null();
             heap.mark_written(0);
@@ -5603,7 +5924,7 @@ mod linux {
         fn mirror_if_needed_empty_slot_is_lock_free() {
             let heap = test_heap(4);
             let empty_record = [0u32; 8];
-            let _held = heap.write_lock.lock().unwrap();
+            let _held = heap.write_lock.write().unwrap();
             let _bufs = heap.buffers.lock().unwrap();
             assert!(heap.mirror_if_needed(0, empty_record.as_ptr() as u64).is_none());
         }
@@ -5642,6 +5963,39 @@ mod linux {
 
             let _ = heap.make_from(1, handle, By::Write, false);
             assert_eq!(heap.null_writes.load(Relaxed), 1);
+        }
+
+        #[test]
+        fn draw_failure_is_cached_lock_free_for_current_frame() {
+            let heap = test_heap(8);
+            let mut record = [0u32; 8];
+            let handle = record.as_mut_ptr() as u64;
+            assert!(crate::descriptor::write_record(handle, View::Constant(0x20000, 256)));
+
+            assert!(heap.mirror_if_needed(2, handle).is_none());
+            assert_eq!(heap.made_key(2), 0);
+            assert!(!heap.keeps(2));
+            let writes_after_first = heap.null_writes.load(Relaxed);
+
+            let _held = heap.write_lock.write().unwrap();
+            assert!(heap.mirror_if_needed(2, handle).is_none());
+            assert_eq!(heap.null_writes.load(Relaxed), writes_after_first);
+            drop(_held);
+
+            heap.remake(2, handle, By::Write);
+            assert_eq!(heap.failed_frame[2].load(Relaxed), 0);
+        }
+
+        #[test]
+        fn freed_unmade_buffer_slot_is_removed_from_buffer_slots() {
+            let heap = test_heap(8);
+            let buf_srv = View::Shader(0, Some([0, 1, 0, 0, 16, 0, 0, 0, 0, 0]));
+            heap.note_buffer(3, Some(&buf_srv), true);
+            assert_eq!(heap.buffer_slots(), vec![3]);
+
+            let empty_record = [0u32; 8];
+            assert!(heap.mirror_if_needed(3, empty_record.as_ptr() as u64).is_none());
+            assert!(heap.buffer_slots().is_empty());
         }
     }
 } // mod linux

@@ -17,6 +17,8 @@ pub mod memory;
 #[cfg(target_os = "linux")]
 pub mod pipeline;
 #[cfg(target_os = "linux")]
+pub mod prof;
+#[cfg(target_os = "linux")]
 pub mod resource;
 #[cfg(target_os = "linux")]
 pub mod rt;

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -394,6 +394,7 @@ pub struct PipelineManager {
     flush_lock: Mutex<()>,
     flush_seq: AtomicU64,
     pipelines: Arc<RwLock<HashMap<PipelineId, Arc<PipelineEntry>>>>,
+    debug_names: RwLock<HashMap<u32, String>>,
     next_pipeline_id: AtomicU32,
     cmd_sigs: RwLock<HashMap<CmdSigHandle, CmdSigInfo>>,
     next_cmd_sig_id: AtomicU32,
@@ -440,6 +441,7 @@ impl PipelineManager {
             flush_lock: Mutex::new(()),
             flush_seq: AtomicU64::new(1),
             pipelines,
+            debug_names: RwLock::new(HashMap::new()),
             next_pipeline_id: AtomicU32::new(1),
             cmd_sigs: RwLock::new(HashMap::new()),
             next_cmd_sig_id: AtomicU32::new(1),
@@ -629,10 +631,24 @@ impl PipelineManager {
     }
 
     pub fn set_pipeline_debug_name(&self, id: PipelineId, name: &str) {
+        if crate::prof::gpu_profile_enabled() {
+            self.debug_names
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.index(), name.to_string());
+        }
         if let Some(info) = self.get_pipeline(id) {
             self.device
                 .set_debug_name(vk::ObjectType::PIPELINE, info.pipeline.as_raw(), name);
         }
+    }
+
+    pub fn get_pipeline_debug_name(&self, id_index: u32) -> Option<String> {
+        self.debug_names
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id_index)
+            .cloned()
     }
 
     pub fn pipeline_cache_set_dir(&self, dir: &Path) {
@@ -641,28 +657,12 @@ impl PipelineManager {
         }
         let _ = std::fs::create_dir_all(dir);
         let path = dir.join("vk-pipeline-cache.bin");
-        let initial = std::fs::read(&path).ok().filter(|bytes| {
-            if bytes.len() < 32 {
-                return false;
-            }
-            let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-            let vendor = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-            let dev_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-            let uuid = &bytes[16..32];
-            let valid = ver == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
-                && vendor == self.device.instance.vendor_id
-                && dev_id == self.device.instance.device_id
-                && uuid == self.device.instance.pipeline_cache_uuid;
-            if !valid {
-                tracing::warn!(
-                    path = %path.display(),
-                    vendor = format_args!("{vendor:#x}"),
-                    dev_id = format_args!("{dev_id:#x}"),
-                    "discarding mismatched Vulkan pipeline cache header"
-                );
-            }
-            valid
-        });
+        let initial = read_valid_pipeline_cache(
+            &path,
+            self.device.instance.vendor_id,
+            self.device.instance.device_id,
+            &self.device.instance.pipeline_cache_uuid,
+        );
 
         let loaded_bytes = initial.as_ref().map_or(0, Vec::len);
         let create_info = match initial.as_deref() {
@@ -1891,6 +1891,69 @@ fn dxgi_format_bytes(fmt: DxgiFormat) -> u32 {
     }
 }
 
+fn vk_cache_header_valid(
+    header: &[u8; 32],
+    file_len: u64,
+    expected_vendor_id: u32,
+    expected_device_id: u32,
+    expected_uuid: &[u8; 16],
+) -> bool {
+    let header_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    let vendor = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let dev_id = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let uuid = &header[16..32];
+    header_size >= 32
+        && u64::from(header_size) <= file_len
+        && ver == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
+        && vendor == expected_vendor_id
+        && dev_id == expected_device_id
+        && uuid == expected_uuid
+}
+
+fn read_valid_pipeline_cache(
+    path: &Path,
+    expected_vendor_id: u32,
+    expected_device_id: u32,
+    expected_uuid: &[u8; 16],
+) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 32 {
+        return None;
+    }
+    let mut header = [0u8; 32];
+    if file.read_exact(&mut header).is_err() {
+        return None;
+    }
+    if !vk_cache_header_valid(
+        &header,
+        file_len,
+        expected_vendor_id,
+        expected_device_id,
+        expected_uuid,
+    ) {
+        let header_size = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let ver = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let vendor = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        let dev_id = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        tracing::warn!(
+            path = %path.display(),
+            header_size,
+            ver,
+            vendor = format_args!("{vendor:#x}"),
+            dev_id = format_args!("{dev_id:#x}"),
+            "discarding mismatched Vulkan pipeline cache header"
+        );
+        return None;
+    }
+    let cap = usize::try_from(file_len).ok()?;
+    let mut bytes = Vec::with_capacity(cap);
+    bytes.extend_from_slice(&header);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 fn should_skip_cache_shrink(loaded_bytes: u64, disk_bytes: u64, new_bytes: u64) -> bool {
     loaded_bytes > 0 && disk_bytes > 0 && new_bytes < loaded_bytes.max(disk_bytes)
 }
@@ -1904,7 +1967,42 @@ fn vk_err(op: &str, err: vk::Result) -> BackendError {
 
 #[cfg(test)]
 mod tests {
-    use super::should_skip_cache_shrink;
+    use super::{should_skip_cache_shrink, vk_cache_header_valid};
+
+    fn make_cache_header(
+        header_size: u32,
+        ver: u32,
+        vendor: u32,
+        device: u32,
+        uuid: [u8; 16],
+    ) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        h[0..4].copy_from_slice(&header_size.to_le_bytes());
+        h[4..8].copy_from_slice(&ver.to_le_bytes());
+        h[8..12].copy_from_slice(&vendor.to_le_bytes());
+        h[12..16].copy_from_slice(&device.to_le_bytes());
+        h[16..32].copy_from_slice(&uuid);
+        h
+    }
+
+    #[test]
+    fn pipeline_cache_header_validation() {
+        let uuid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let valid = make_cache_header(32, 1, 0x10DE, 0x2684, uuid);
+        assert!(vk_cache_header_valid(&valid, 64, 0x10DE, 0x2684, &uuid));
+        assert!(vk_cache_header_valid(&valid, 32, 0x10DE, 0x2684, &uuid));
+        let bad_size = make_cache_header(16, 1, 0x10DE, 0x2684, uuid);
+        assert!(!vk_cache_header_valid(&bad_size, 64, 0x10DE, 0x2684, &uuid));
+        let oversize = make_cache_header(128, 1, 0x10DE, 0x2684, uuid);
+        assert!(!vk_cache_header_valid(&oversize, 64, 0x10DE, 0x2684, &uuid));
+        let bad_ver = make_cache_header(32, 2, 0x10DE, 0x2684, uuid);
+        assert!(!vk_cache_header_valid(&bad_ver, 64, 0x10DE, 0x2684, &uuid));
+        assert!(!vk_cache_header_valid(&valid, 64, 0x1002, 0x2684, &uuid));
+        assert!(!vk_cache_header_valid(&valid, 64, 0x10DE, 0x2685, &uuid));
+        let mut other_uuid = uuid;
+        other_uuid[15] ^= 0xFF;
+        assert!(!vk_cache_header_valid(&valid, 64, 0x10DE, 0x2684, &other_uuid));
+    }
 
     #[test]
     fn pipeline_cache_shrink_guard() {

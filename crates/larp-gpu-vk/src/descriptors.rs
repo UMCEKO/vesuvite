@@ -117,7 +117,7 @@ pub struct DescriptorManager {
     null_res: NullResources,
     set0_layout: vk::DescriptorSetLayout,
     set0_pool: vk::DescriptorPool,
-    set0_set: vk::DescriptorSet,
+    set0: vk::DescriptorSet,
     set0_lock: Mutex<()>,
     empty_set_layout: vk::DescriptorSetLayout,
     view_slots: u32,
@@ -268,7 +268,7 @@ impl DescriptorManager {
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(set0_pool)
             .set_layouts(&layouts);
-        let set0_set = unsafe {
+        let set0 = unsafe {
             device
                 .raw
                 .allocate_descriptor_sets(&alloc_info)
@@ -309,7 +309,7 @@ impl DescriptorManager {
             null_res,
             set0_layout,
             set0_pool,
-            set0_set,
+            set0,
             set0_lock: Mutex::new(()),
             empty_set_layout,
             view_slots,
@@ -344,7 +344,7 @@ impl DescriptorManager {
             sampler_slots as usize
         ];
         let write = vk::WriteDescriptorSet::default()
-            .dst_set(mgr.set0_set)
+            .dst_set(mgr.set0)
             .dst_binding(BIND_SAMPLER_HEAP)
             .dst_array_element(0)
             .descriptor_type(vk::DescriptorType::SAMPLER)
@@ -364,7 +364,7 @@ impl DescriptorManager {
             let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
                 .acceleration_structures(&accels);
             let tlas_write = vk::WriteDescriptorSet::default()
-                .dst_set(mgr.set0_set)
+                .dst_set(mgr.set0)
                 .dst_binding(BIND_TLAS)
                 .dst_array_element(tlas_count - 1)
                 .descriptor_count(1)
@@ -387,6 +387,8 @@ impl DescriptorManager {
         }
     }
 
+    pub fn advance_frame(&self) {}
+
     fn warn_limited(&self, msg: impl std::fmt::Display) {
         if self
             .warn_budget
@@ -402,7 +404,7 @@ impl DescriptorManager {
     }
 
     pub fn set0_descriptor_set(&self) -> vk::DescriptorSet {
-        self.set0_set
+        self.set0
     }
 
     pub fn get_or_create_sampler(&self, desc: &SamplerDesc) -> BackendResult<vk::Sampler> {
@@ -736,7 +738,7 @@ impl DescriptorManager {
                 .offset(offset)
                 .range(if range == 0 { vk::WHOLE_SIZE } else { range })];
             let write = vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
+                .dst_set(self.set0)
                 .dst_binding(BIND_STORAGE_BUFFER)
                 .dst_array_element(slot)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -820,28 +822,26 @@ impl DescriptorManager {
                         .buffer(entry.buffer)
                         .offset(aligned_offset)
                         .range(buf_range)];
-                    let mut writes = Vec::with_capacity(2);
-                    writes.push(
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.set0_set)
-                            .dst_binding(BIND_UNIFORM_TEXEL)
-                            .dst_array_element(slot)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                            .texel_buffer_view(&views),
-                    );
+                    let mut writes = [vk::WriteDescriptorSet::default(); 2];
+                    writes[0] = vk::WriteDescriptorSet::default()
+                        .dst_set(self.set0)
+                        .dst_binding(BIND_UNIFORM_TEXEL)
+                        .dst_array_element(slot)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                        .texel_buffer_view(&views);
+                    let mut len = 1usize;
                     let mut mask = SlotMask::UNIFORM_TEXEL;
                     if buf_avail > 0 && buf_range != 0 {
-                        writes.push(
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(self.set0_set)
-                                .dst_binding(BIND_STORAGE_BUFFER)
-                                .dst_array_element(slot)
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                .buffer_info(&buf_info),
-                        );
+                        writes[len] = vk::WriteDescriptorSet::default()
+                            .dst_set(self.set0)
+                            .dst_binding(BIND_STORAGE_BUFFER)
+                            .dst_array_element(slot)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&buf_info);
+                        len += 1;
                         mask |= SlotMask::STORAGE_BUFFER;
                     }
-                    self.update_set0(&writes, &[]);
+                    self.update_set0(&writes[..len], &[]);
                     self.record_slot(heap, slot, mask);
                 }
                 Err(e) => {
@@ -888,55 +888,14 @@ impl DescriptorManager {
             .buffer(entry.buffer)
             .offset(aligned_offset)
             .range(buf_range)];
-        let texel_align = self.device.min_texel_buffer_offset_alignment.max(1);
-        let texel_view = if avail >= 4 && aligned_offset % texel_align == 0 {
-            let raw_bytes = if range == vk::WHOLE_SIZE { avail } else { range };
-            let max_texel_bytes = u64::from(self.device.max_texel_buffer_elements).saturating_mul(4);
-            let clamped_bytes = if max_texel_bytes > 0 {
-                raw_bytes.min(max_texel_bytes)
-            } else {
-                raw_bytes
-            };
-            let texel_bytes = clamped_bytes & !3u64;
-            if texel_bytes >= 4 {
-                self.resources
-                    .get_or_create_buffer_view(
-                        buffer,
-                        vk::Format::R32_UINT,
-                        aligned_offset,
-                        texel_bytes,
-                    )
-                    .ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let texel_views = texel_view.map(|v| [v]);
-        let mut writes = Vec::with_capacity(2);
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
-                .dst_binding(BIND_STORAGE_BUFFER)
-                .dst_array_element(slot)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&info),
-        );
-        let mut mask = SlotMask::STORAGE_BUFFER;
-        if let Some(ref views) = texel_views {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set0_set)
-                    .dst_binding(BIND_UNIFORM_TEXEL)
-                    .dst_array_element(slot)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                    .texel_buffer_view(views),
-            );
-            mask |= SlotMask::UNIFORM_TEXEL;
-        }
-        self.update_set0(&writes, &[]);
-        self.record_slot(heap, slot, mask);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.set0)
+            .dst_binding(BIND_STORAGE_BUFFER)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info);
+        self.update_set0(std::slice::from_ref(&write), &[]);
+        self.record_slot(heap, slot, SlotMask::STORAGE_BUFFER);
     }
 
     pub fn write_srv_image(
@@ -1023,7 +982,7 @@ impl DescriptorManager {
                     .image_view(view)
                     .image_layout(srv_layout)];
                 let write = vk::WriteDescriptorSet::default()
-                    .dst_set(self.set0_set)
+                    .dst_set(self.set0)
                     .dst_binding(BIND_SAMPLED_IMAGE)
                     .dst_array_element(slot)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
@@ -1065,7 +1024,7 @@ impl DescriptorManager {
         let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
             .acceleration_structures(&accels);
         let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set0_set)
+            .dst_set(self.set0)
             .dst_binding(BIND_TLAS)
             .dst_array_element(slot)
             .descriptor_count(1)
@@ -1143,36 +1102,32 @@ impl DescriptorManager {
                         .buffer(entry.buffer)
                         .offset(aligned_offset)
                         .range(buf_range)];
-                    let mut writes = Vec::with_capacity(3);
-                    writes.push(
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.set0_set)
-                            .dst_binding(BIND_STORAGE_TEXEL)
-                            .dst_array_element(slot)
-                            .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
-                            .texel_buffer_view(&views),
-                    );
-                    writes.push(
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.set0_set)
-                            .dst_binding(BIND_UNIFORM_TEXEL)
-                            .dst_array_element(slot)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                            .texel_buffer_view(&views),
-                    );
+                    let mut writes = [vk::WriteDescriptorSet::default(); 3];
+                    writes[0] = vk::WriteDescriptorSet::default()
+                        .dst_set(self.set0)
+                        .dst_binding(BIND_STORAGE_TEXEL)
+                        .dst_array_element(slot)
+                        .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                        .texel_buffer_view(&views);
+                    writes[1] = vk::WriteDescriptorSet::default()
+                        .dst_set(self.set0)
+                        .dst_binding(BIND_UNIFORM_TEXEL)
+                        .dst_array_element(slot)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                        .texel_buffer_view(&views);
+                    let mut len = 2usize;
                     let mut mask = SlotMask::STORAGE_TEXEL | SlotMask::UNIFORM_TEXEL;
                     if buf_avail > 0 && buf_range != 0 {
-                        writes.push(
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(self.set0_set)
-                                .dst_binding(BIND_STORAGE_BUFFER)
-                                .dst_array_element(slot)
-                                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                                .buffer_info(&buf_info),
-                        );
+                        writes[len] = vk::WriteDescriptorSet::default()
+                            .dst_set(self.set0)
+                            .dst_binding(BIND_STORAGE_BUFFER)
+                            .dst_array_element(slot)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(&buf_info);
+                        len += 1;
                         mask |= SlotMask::STORAGE_BUFFER;
                     }
-                    self.update_set0(&writes, &[]);
+                    self.update_set0(&writes[..len], &[]);
                     self.record_slot(heap, slot, mask);
                 }
                 Err(e) => {
@@ -1217,63 +1172,14 @@ impl DescriptorManager {
             .buffer(entry.buffer)
             .offset(aligned_offset)
             .range(buf_range)];
-        let texel_align = self.device.min_texel_buffer_offset_alignment.max(1);
-        let texel_view = if avail >= 4 && aligned_offset % texel_align == 0 {
-            let raw_bytes = if range == vk::WHOLE_SIZE { avail } else { range };
-            let max_texel_bytes = u64::from(self.device.max_texel_buffer_elements).saturating_mul(4);
-            let clamped_bytes = if max_texel_bytes > 0 {
-                raw_bytes.min(max_texel_bytes)
-            } else {
-                raw_bytes
-            };
-            let texel_bytes = clamped_bytes & !3u64;
-            if texel_bytes >= 4 {
-                self.resources
-                    .get_or_create_buffer_view(
-                        buffer,
-                        vk::Format::R32_UINT,
-                        aligned_offset,
-                        texel_bytes,
-                    )
-                    .ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let texel_views = texel_view.map(|v| [v]);
-        let mut writes = Vec::with_capacity(3);
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
-                .dst_binding(BIND_STORAGE_BUFFER)
-                .dst_array_element(slot)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&info),
-        );
-        let mut mask = SlotMask::STORAGE_BUFFER;
-        if let Some(ref views) = texel_views {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set0_set)
-                    .dst_binding(BIND_STORAGE_TEXEL)
-                    .dst_array_element(slot)
-                    .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
-                    .texel_buffer_view(views),
-            );
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set0_set)
-                    .dst_binding(BIND_UNIFORM_TEXEL)
-                    .dst_array_element(slot)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                    .texel_buffer_view(views),
-            );
-            mask |= SlotMask::STORAGE_TEXEL | SlotMask::UNIFORM_TEXEL;
-        }
-        self.update_set0(&writes, &[]);
-        self.record_slot(heap, slot, mask);
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(self.set0)
+            .dst_binding(BIND_STORAGE_BUFFER)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&info);
+        self.update_set0(std::slice::from_ref(&write), &[]);
+        self.record_slot(heap, slot, SlotMask::STORAGE_BUFFER);
     }
 
     pub fn write_uav_image(
@@ -1349,28 +1255,26 @@ impl DescriptorManager {
                 } else {
                     None
                 };
-                let mut writes = Vec::with_capacity(2);
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.set0_set)
-                        .dst_binding(BIND_STORAGE_IMAGE)
-                        .dst_array_element(slot)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&storage_info),
-                );
+                let mut writes = [vk::WriteDescriptorSet::default(); 2];
+                writes[0] = vk::WriteDescriptorSet::default()
+                    .dst_set(self.set0)
+                    .dst_binding(BIND_STORAGE_IMAGE)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&storage_info);
+                let mut len = 1usize;
                 let mut mask = SlotMask::STORAGE_IMAGE;
                 if let Some(ref s_info) = sampled_info {
-                    writes.push(
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.set0_set)
-                            .dst_binding(BIND_SAMPLED_IMAGE)
-                            .dst_array_element(slot)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(s_info),
-                    );
+                    writes[len] = vk::WriteDescriptorSet::default()
+                        .dst_set(self.set0)
+                        .dst_binding(BIND_SAMPLED_IMAGE)
+                        .dst_array_element(slot)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(s_info);
+                    len += 1;
                     mask |= SlotMask::SAMPLED_IMAGE;
                 }
-                self.update_set0(&writes, &[]);
+                self.update_set0(&writes[..len], &[]);
                 self.record_slot(heap, slot, mask);
             }
             Err(e) => {
@@ -1451,7 +1355,7 @@ impl DescriptorManager {
         };
         let info = [vk::DescriptorImageInfo::default().sampler(sampler)];
         let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set0_set)
+            .dst_set(self.set0)
             .dst_binding(BIND_SAMPLER_HEAP)
             .dst_array_element(slot)
             .descriptor_type(vk::DescriptorType::SAMPLER)
@@ -1491,11 +1395,6 @@ impl DescriptorManager {
             return;
         }
 
-        let src_masks: Vec<SlotMask> = {
-            let slots = src_entry.slots.read().unwrap();
-            slots[src_slot as usize..(src_slot + max_count) as usize].to_vec()
-        };
-
         const BINDING_BITS: [(SlotMask, u32); 7] = [
             (SlotMask::SAMPLED_IMAGE, BIND_SAMPLED_IMAGE),
             (SlotMask::STORAGE_IMAGE, BIND_STORAGE_IMAGE),
@@ -1505,6 +1404,47 @@ impl DescriptorManager {
             (SlotMask::TLAS, BIND_TLAS),
             (SlotMask::SAMPLER, BIND_SAMPLER_HEAP),
         ];
+
+        if max_count == 1 {
+            let mask = {
+                let slots = src_entry.slots.read().unwrap();
+                slots[src_slot as usize]
+            };
+            if !mask.is_empty() && src_slot != dst_slot {
+                let mut copies = [vk::CopyDescriptorSet::default(); 7];
+                let mut len = 0usize;
+                for (bit, binding) in BINDING_BITS {
+                    if !mask.contains(bit) {
+                        continue;
+                    }
+                    if bit == SlotMask::TLAS
+                        && (src_slot >= self.tlas_slots || dst_slot >= self.tlas_slots)
+                    {
+                        continue;
+                    }
+                    copies[len] = vk::CopyDescriptorSet::default()
+                        .src_set(self.set0)
+                        .src_binding(binding)
+                        .src_array_element(src_slot)
+                        .dst_set(self.set0)
+                        .dst_binding(binding)
+                        .dst_array_element(dst_slot)
+                        .descriptor_count(1);
+                    len += 1;
+                }
+                if len > 0 {
+                    self.update_set0(&[], &copies[..len]);
+                }
+            }
+            let mut dst_slots = dst_entry.slots.write().unwrap();
+            dst_slots[dst_slot as usize] = mask;
+            return;
+        }
+
+        let src_masks: Vec<SlotMask> = {
+            let slots = src_entry.slots.read().unwrap();
+            slots[src_slot as usize..(src_slot + max_count) as usize].to_vec()
+        };
 
         let mut copies = Vec::with_capacity(max_count as usize);
         let reverse = dst_slot > src_slot;
@@ -1534,10 +1474,10 @@ impl DescriptorManager {
                 }
                 copies.push(
                     vk::CopyDescriptorSet::default()
-                        .src_set(self.set0_set)
+                        .src_set(self.set0)
                         .src_binding(binding)
                         .src_array_element(s_idx)
-                        .dst_set(self.set0_set)
+                        .dst_set(self.set0)
                         .dst_binding(binding)
                         .dst_array_element(d_idx)
                         .descriptor_count(1),
@@ -1567,68 +1507,57 @@ impl DescriptorManager {
         let accels = [vk::AccelerationStructureKHR::null()];
         let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
             .acceleration_structures(&accels);
-        let mut writes = Vec::with_capacity(6);
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
-                .dst_binding(BIND_SAMPLED_IMAGE)
-                .dst_array_element(slot)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&img_info),
-        );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
-                .dst_binding(BIND_STORAGE_IMAGE)
-                .dst_array_element(slot)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&img_info),
-        );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
-                .dst_binding(BIND_STORAGE_BUFFER)
-                .dst_array_element(slot)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&buf_info),
-        );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
-                .dst_binding(BIND_UNIFORM_TEXEL)
-                .dst_array_element(slot)
-                .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                .texel_buffer_view(&texel_views),
-        );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.set0_set)
-                .dst_binding(BIND_STORAGE_TEXEL)
-                .dst_array_element(slot)
-                .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
-                .texel_buffer_view(&texel_views),
-        );
+        let mut writes = [vk::WriteDescriptorSet::default(); 6];
+        writes[0] = vk::WriteDescriptorSet::default()
+            .dst_set(self.set0)
+            .dst_binding(BIND_SAMPLED_IMAGE)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&img_info);
+        writes[1] = vk::WriteDescriptorSet::default()
+            .dst_set(self.set0)
+            .dst_binding(BIND_STORAGE_IMAGE)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&img_info);
+        writes[2] = vk::WriteDescriptorSet::default()
+            .dst_set(self.set0)
+            .dst_binding(BIND_STORAGE_BUFFER)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buf_info);
+        writes[3] = vk::WriteDescriptorSet::default()
+            .dst_set(self.set0)
+            .dst_binding(BIND_UNIFORM_TEXEL)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+            .texel_buffer_view(&texel_views);
+        writes[4] = vk::WriteDescriptorSet::default()
+            .dst_set(self.set0)
+            .dst_binding(BIND_STORAGE_TEXEL)
+            .dst_array_element(slot)
+            .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+            .texel_buffer_view(&texel_views);
+        let mut len = 5usize;
         if self.device.has_ray_query && self.device.has_robustness2 && slot < self.tlas_slots {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set0_set)
-                    .dst_binding(BIND_TLAS)
-                    .dst_array_element(slot)
-                    .descriptor_count(1)
-                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                    .push_next(&mut as_write),
-            );
+            writes[len] = vk::WriteDescriptorSet::default()
+                .dst_set(self.set0)
+                .dst_binding(BIND_TLAS)
+                .dst_array_element(slot)
+                .descriptor_count(1)
+                .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .push_next(&mut as_write);
+            len += 1;
         } else if !self.device.has_ray_query && slot == 0 {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.set0_set)
-                    .dst_binding(BIND_TLAS)
-                    .dst_array_element(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buf_info),
-            );
+            writes[len] = vk::WriteDescriptorSet::default()
+                .dst_set(self.set0)
+                .dst_binding(BIND_TLAS)
+                .dst_array_element(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&buf_info);
+            len += 1;
         }
-        self.update_set0(&writes, &[]);
+        self.update_set0(&writes[..len], &[]);
     }
 
     fn write_null_buffer(&self, heap: DescHeapHandle, slot: u32) {

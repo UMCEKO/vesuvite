@@ -22,6 +22,7 @@ use larp_gpu_vk::device::VkDevice;
 use larp_gpu_vk::instance::{VkInstance, WindowSurfaceDesc};
 use larp_gpu_vk::memory::MemoryManager;
 use larp_gpu_vk::pipeline::PipelineManager;
+use larp_gpu_vk::prof::GpuProfiler;
 use larp_gpu_vk::resource::ResourceStore;
 use larp_gpu_vk::rt::RtManager;
 use larp_gpu_vk::shaders::InternalShaders;
@@ -1285,6 +1286,7 @@ fn vk_gpl_dynamic_state_and_independent_stage_layouts() {
         Arc::clone(&descriptors),
     ));
     let timing = Arc::new(TimingManager::new(Arc::clone(&device)));
+    let prof = Arc::new(GpuProfiler::new(Arc::clone(&device)));
     let cmd_mgr = CmdManager::new(
         Arc::clone(&device),
         Arc::clone(&resources),
@@ -1293,6 +1295,7 @@ fn vk_gpl_dynamic_state_and_independent_stage_layouts() {
         rt,
         shaders,
         timing,
+        prof,
     )
     .expect("CmdManager::new failed");
 
@@ -1524,6 +1527,7 @@ fn vk_warm_graphics_pipeline_precompiles_gpl_stages_only() {
         Arc::clone(&descriptors),
     ));
     let timing = Arc::new(TimingManager::new(Arc::clone(&device)));
+    let prof = Arc::new(GpuProfiler::new(Arc::clone(&device)));
     let cmd_mgr = CmdManager::new(
         Arc::clone(&device),
         Arc::clone(&resources),
@@ -1532,6 +1536,7 @@ fn vk_warm_graphics_pipeline_precompiles_gpl_stages_only() {
         rt,
         shaders,
         timing,
+        prof,
     )
     .expect("CmdManager::new failed");
 

@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::sync::Weak;
 
 #[cfg(target_os = "linux")]
-use larp_gpu_abi::{BufferId, CmdListHandle, LegacyBarrier, MemoryKind, MemoryPool};
+use larp_gpu_abi::{CmdListHandle, LegacyBarrier, MemoryKind, MemoryPool};
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -44,7 +44,7 @@ use crate::shadow::Shadow;
 #[cfg(windows)]
 type HostBuffer = ID3D12Resource;
 #[cfg(target_os = "linux")]
-type HostBuffer = BufferId;
+type HostBuffer = crate::host::OwnedBuffer;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -138,7 +138,7 @@ impl Readback {
             let backend = crate::backend::backend()?;
             let buffer = backend.create_buffer(MemoryKind::ReadBack, MemoryPool::ReadBack, self.len as u64, false, false).ok()?;
             backend.set_buffer_debug_name(buffer, &format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
-            buffer
+            crate::host::OwnedBuffer::new(buffer)
         };
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
@@ -146,17 +146,6 @@ impl Readback {
             buffers.push((buffer.clone(), number));
         }
         Some(buffer)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Readback {
-    fn drop(&mut self) {
-        if let Some(backend) = crate::backend::backend() {
-            for (buf, _) in self.buffers.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
-                backend.destroy_buffer(buf);
-            }
-        }
     }
 }
 
@@ -451,7 +440,7 @@ pub(super) fn record(list: CmdListHandle, copies: &[Span]) {
     let Some(backend) = crate::backend::backend() else { return };
     backend.cmd_legacy_barriers(list, &[LegacyBarrier::Uav { buffer: None }]);
     for c in copies {
-        backend.cmd_copy_buffer_region(list, c.buffer, c.from as u64, c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
+        backend.cmd_copy_buffer_region(list, c.buffer.id(), c.from as u64, c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
     }
 }
 
@@ -543,7 +532,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         };
         #[cfg(target_os = "linux")]
         let data = {
-            let Some(ptr) = crate::backend::backend().and_then(|b| b.buffer_mapped_ptr(back.buffer)) else {
+            let Some(ptr) = crate::backend::backend().and_then(|b| b.buffer_mapped_ptr(back.buffer.id())) else {
                 add(NOT_MAPPED, 1);
                 once!("a readback object's read-back buffer could not be mapped: not written");
                 continue;
@@ -725,7 +714,7 @@ fn verify(back: &Back, (hash, seq, sent): ([u8; 32], u64, u64)) {
     };
     #[cfg(target_os = "linux")]
     let card = {
-        let Some(data) = crate::backend::backend().and_then(|b| b.buffer_mapped_ptr(back.buffer)) else {
+        let Some(data) = crate::backend::backend().and_then(|b| b.buffer_mapped_ptr(back.buffer.id())) else {
             add(VERIFY_SKIPPED, 1);
             return;
         };

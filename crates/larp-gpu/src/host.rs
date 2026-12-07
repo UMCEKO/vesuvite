@@ -13392,8 +13392,8 @@ fn pump() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::Instant;
 
     use larp_gpu_abi::{
@@ -13403,6 +13403,47 @@ mod linux {
     };
 
     static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+    static PROF_EXEC_PREP_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_EXEC_SUBMIT_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_WAIT_SYNC_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_SYNC_BACKS: AtomicU64 = AtomicU64::new(0);
+    static PROF_SYNC_MAPPED: AtomicU64 = AtomicU64::new(0);
+    static PROF_SYNC_CAP: AtomicU64 = AtomicU64::new(0);
+    static PROF_SYNC_OTHER: AtomicU64 = AtomicU64::new(0);
+    static PROF_WAIT_LATE_MET_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_WAIT_RESET_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_WAIT_IDLE_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_WAIT_IDLE_CNT: AtomicU64 = AtomicU64::new(0);
+    static PROF_PRESENT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_WAIT_REAP_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_EXEC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static PROF_WAIT_HAZARD_NS: AtomicU64 = AtomicU64::new(0);
+    static PROF_HAZARD_CNT: AtomicU64 = AtomicU64::new(0);
+    static PROF_LATE_SIGNALS: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_COPY_SEND_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_COPY_SEND_CNT: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_SMALL_SEND_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_SMALL_SEND_CNT: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_CARD_SYNC_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_CARD_SYNC_CNT: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_CARD_FETCH_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_CARD_FETCH_CNT: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_READBACK_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_READBACK_CNT: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_DEDUPED: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_COALESCED: AtomicU64 = AtomicU64::new(0);
+    static COPY_STAT_WAW_BARRIERS: AtomicU64 = AtomicU64::new(0);
+
+    #[inline]
+    fn vk_stats_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("LARP_VK_STATS").ok().is_some_and(|v| {
+                let t = v.trim();
+                t == "1" || t.eq_ignore_ascii_case("true")
+            })
+        })
+    }
 
     pub(crate) fn breadcrumbs_on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -13519,6 +13560,15 @@ mod linux {
     pub(crate) const STAMPS: u32 = 4096;
     pub(crate) const KEEP_BYTES: usize = 256 << 10;
     pub(crate) const TEXTURE_READ: u32 = 0x20 | 0x40 | 0x80;
+    const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000 | 0x2_0000 | 0x8_0000 | 0x40_0000 | 0x80_0000;
+
+    fn read_rss_mb() -> f64 {
+        let Ok(s) = std::fs::read_to_string("/proc/self/statm") else {
+            return 0.0;
+        };
+        let pages = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        (pages as f64) * 4096.0 / (1024.0 * 1024.0)
+    }
     pub(crate) const INFLIGHT_SLOT: u64 = (64 << 10) + 16;
     pub(crate) const INFLIGHT_NONE: u32 = 0xffff_ffff;
 
@@ -13555,6 +13605,41 @@ mod linux {
         pub(crate) offset: u64,
         pub(crate) at: u64,
         pub(crate) len: u64,
+    }
+
+    #[derive(Default)]
+    struct CopySpans(std::collections::BTreeMap<u64, u64>);
+
+    impl CopySpans {
+        fn covers(&self, from: u64, to: u64) -> bool {
+            self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
+        }
+
+        fn meets(&self, from: u64, to: u64) -> bool {
+            self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
+        }
+
+        fn add(&mut self, mut from: u64, mut to: u64) {
+            if let Some((&a, &b)) = self.0.range(..=from).next_back()
+                && b >= from
+            {
+                from = a;
+                to = to.max(b);
+            }
+            loop {
+                let Some(a) = self.0.range(from..=to).next().map(|(&a, _)| a) else {
+                    break;
+                };
+                if let Some(b) = self.0.remove(&a) {
+                    to = to.max(b);
+                }
+            }
+            self.0.insert(from, to);
+        }
+
+        fn clear(&mut self) {
+            self.0.clear();
+        }
     }
 
     #[derive(Clone, Copy, Default)]
@@ -13762,24 +13847,118 @@ mod linux {
         false
     }
 
+    const MAX_IN_FLIGHT: usize = 64;
+    const PRESENT_SLOTS: usize = 3;
+    static PRESENT_RING_FENCES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static PRESENT_RING_IDX: AtomicUsize = AtomicUsize::new(0);
+
+    fn sync_submit_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_SYNC_SUBMIT").is_ok_and(|v| v == "1"))
+    }
+
+    fn sync_mode() -> &'static str {
+        static MODE: OnceLock<String> = OnceLock::new();
+        MODE.get_or_init(|| std::env::var("LARP_SYNC_MODE").unwrap_or_default())
+    }
+
     pub(crate) fn late() -> bool {
-        false
+        !sync_submit_on()
     }
 
     pub(crate) fn settle_for_fence() {
         if let Some(h) = host() {
-            let v = h.fence_value.load(Ordering::Acquire);
-            if v > 0 {
-                h.wait_fence(v);
-            }
+            h.wait_idle();
         }
     }
 
-    pub(crate) fn late_signal(_fence: usize, _value: u64) -> bool {
+    pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+        if !late() || sync_mode() == "nolatesig" {
+            return false;
+        }
+        let Some(h) = host() else {
+            return false;
+        };
+        let mut q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = q.entries.back_mut() {
+            last.signals.push((fence, value));
+            PROF_LATE_SIGNALS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if q.reaping {
+            q.reaping_signals.push((fence, value));
+            PROF_LATE_SIGNALS.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         false
     }
 
-    pub(crate) fn late_met(_wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+    pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+        let h = host()?;
+        let (address, bytes) = wait.place();
+        let end = address.saturating_add(bytes);
+        let (settle_fence, wait_reaping) = {
+            let q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let mut unsure_fence = 0u64;
+            let mut unsure_reaping = false;
+            for &(at, what, n) in &q.reaping_writes {
+                if at >= end || address >= at.saturating_add(n) {
+                    continue;
+                }
+                match what {
+                    crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                        if wait.holds_for(v) {
+                            return Some([0; 2]);
+                        }
+                    }
+                    _ => unsure_reaping = true,
+                }
+            }
+            for &(_, a, e) in &q.reaping_ranges {
+                if a < end && e > address {
+                    unsure_reaping = true;
+                }
+            }
+            for entry in q.entries.iter() {
+                for &(at, what, n) in &entry.writes {
+                    if at >= end || address >= at.saturating_add(n) {
+                        continue;
+                    }
+                    match what {
+                        crate::queue::Written::Value(v) if at == address && n >= bytes => {
+                            if wait.holds_for(v) {
+                                return Some([0; 2]);
+                            }
+                        }
+                        _ => unsure_fence = unsure_fence.max(entry.fence_val),
+                    }
+                }
+                for &(_, a, len) in &entry.gpu_writes {
+                    if a < end && a.saturating_add(len) > address {
+                        unsure_fence = unsure_fence.max(entry.fence_val);
+                    }
+                }
+                for &(_, dst, [_, rows, pitch]) in &entry.backs {
+                    let len = rows.saturating_mul(pitch);
+                    if dst < end && dst.saturating_add(len) > address {
+                        unsure_fence = unsure_fence.max(entry.fence_val);
+                    }
+                }
+            }
+            (unsure_fence, unsure_reaping || q.reaping)
+        };
+        if settle_fence > 0 {
+            let wt = Instant::now();
+            h.wait_reaped(settle_fence);
+            PROF_WAIT_LATE_MET_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return wait.met().then_some([0; 2]);
+        }
+        if wait_reaping {
+            let wt = Instant::now();
+            drop(h.reap_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            PROF_WAIT_LATE_MET_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return wait.met().then_some([0; 2]);
+        }
         None
     }
 
@@ -13855,22 +14034,129 @@ mod linux {
         })
     }
 
+    struct PresentSlot {
+        cmd: CmdListHandle,
+        fence_val: u64,
+        held_planes: Vec<Arc<crate::resource::HostTexture>>,
+    }
+
+    #[derive(Default)]
+    struct PresentPool {
+        slots: Vec<PresentSlot>,
+        next: usize,
+    }
+
+    #[derive(Default)]
+    struct InFlightSubmit {
+        fence_val: u64,
+        submission: u64,
+        behind_cmd: Option<CmdListHandle>,
+        detached: Option<(Vec<crate::list::Detached>, Vec<usize>)>,
+        _held: Vec<Box<dyn std::any::Any + Send>>,
+        _dyn_slots: Vec<HeldDynSlots>,
+        _copies_held: Vec<FastMap<usize, Arc<crate::shadow::Shadow>>>,
+        _step_shadows: Vec<Arc<crate::shadow::Shadow>>,
+        _textures_held: Vec<FastMap<usize, Arc<crate::resource::HostTexture>>>,
+        _open_objects: Vec<FastMap<usize, Arc<crate::bufobj::Object>>>,
+        _wrote: Vec<FastMap<usize, Arc<crate::resource::HostTexture>>>,
+        _readbacks: Vec<Vec<(Arc<crate::shadow::Shadow>, usize, usize)>>,
+        _entries: Vec<Vec<(Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+        backs: Vec<(OwnedBuffer, usize, [usize; 3])>,
+        writes: Vec<(usize, crate::queue::Written, usize)>,
+        texture_backs: Vec<crate::copyback::Back>,
+        readback_backs: Vec<crate::copyback::readbacks::Back>,
+        gpu_writes: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+        signals: Vec<(usize, u64)>,
+    }
+
+    #[derive(Default)]
+    struct InFlightQueue {
+        entries: VecDeque<InFlightSubmit>,
+        reaping: bool,
+        reaping_signals: Vec<(usize, u64)>,
+        reaping_writes: Vec<(usize, crate::queue::Written, usize)>,
+        reaping_ranges: Vec<(usize, usize, usize)>,
+    }
+
+    static LATE_POKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+    fn poke_late_helper() {
+        start_reaper();
+        let mut poked = LATE_POKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        *poked = true;
+        drop(poked);
+        LATE_POKE.1.notify_one();
+    }
+
+    enum ExecBatch<'a> {
+        Borrowed(&'a [&'a HostList]),
+        Detached(Vec<crate::list::Detached>, Vec<usize>),
+    }
+
+    fn start_reaper() {
+        static STARTED_REAPER: std::sync::Once = std::sync::Once::new();
+        STARTED_REAPER.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("larp-late-wait".to_owned())
+                .spawn(|| {
+                    frame_thread();
+                    loop {
+                        {
+                            let mut poked = LATE_POKE.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while !*poked {
+                                poked = LATE_POKE.1.wait(poked).unwrap_or_else(|e| e.into_inner());
+                            }
+                            *poked = false;
+                        }
+                        crate::queue::release_held(false, crate::queue::Releaser::Helper);
+                    }
+                });
+            let _ = std::thread::Builder::new()
+                .name("larp-gpu-reaper".to_owned())
+                .spawn(|| {
+                    frame_thread();
+                    let Some(h) = host() else { return };
+                    loop {
+                        let target = {
+                            let mut q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.entries.is_empty() {
+                                q = h.in_flight_notify.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.entries.front().map(|e| e.fence_val).unwrap_or(0)
+                        };
+                        if target > 0 {
+                            let _ = h.backend.fence_wait_cpu(h.fence, target, 100_000_000);
+                            h.reap_in_flight();
+                        }
+                    }
+                });
+        });
+    }
+
     pub(crate) struct Host {
         backend: &'static dyn HostBackend,
         caps: DeviceCapabilities,
         fence: FenceHandle,
         fence_value: AtomicU64,
+        present_seq: AtomicU64,
         swapchain: Mutex<Option<SwapchainState>>,
-        retired_buffers: Mutex<VecDeque<(u64, BufferId)>>,
-        retired_images: Mutex<VecDeque<(u64, ImageId)>>,
-        retired_heaps: Mutex<VecDeque<(u64, HeapId)>>,
-        retired_pipelines: Mutex<VecDeque<(u64, PipelineId)>>,
-        retired_accel_structs: Mutex<VecDeque<(u64, AccelStructHandle)>>,
+        retired_buffers: Mutex<VecDeque<(u64, u64, BufferId)>>,
+        retired_images: Mutex<VecDeque<(u64, u64, ImageId)>>,
+        retired_heaps: Mutex<VecDeque<(u64, u64, HeapId)>>,
+        retired_pipelines: Mutex<VecDeque<(u64, u64, PipelineId)>>,
+        retired_accel_structs: Mutex<VecDeque<(u64, u64, AccelStructHandle)>>,
         retired_cmd_lists: Mutex<VecDeque<(u64, CmdListHandle)>>,
         retired_objects: Mutex<VecDeque<(u64, Retired)>>,
         last_queue: Mutex<Option<QueueKind>>,
         submit_lock: Mutex<()>,
         execute_lock: Mutex<()>,
+        in_flight: Mutex<InFlightQueue>,
+        in_flight_notify: Condvar,
+        reap_lock: Mutex<()>,
+        reaped_fence: AtomicU64,
+        card_send_seq: AtomicU64,
+        card_send_submitted: AtomicU64,
+        present_pool: Mutex<PresentPool>,
     }
 
     impl Host {
@@ -13891,6 +14177,7 @@ mod linux {
                 caps,
                 fence,
                 fence_value: AtomicU64::new(0),
+                present_seq: AtomicU64::new(0),
                 swapchain: Mutex::new(None),
                 retired_buffers: Mutex::new(VecDeque::new()),
                 retired_images: Mutex::new(VecDeque::new()),
@@ -13902,6 +14189,13 @@ mod linux {
                 last_queue: Mutex::new(None),
                 submit_lock: Mutex::new(()),
                 execute_lock: Mutex::new(()),
+                in_flight: Mutex::new(InFlightQueue::default()),
+                in_flight_notify: Condvar::new(),
+                reap_lock: Mutex::new(()),
+                reaped_fence: AtomicU64::new(0),
+                card_send_seq: AtomicU64::new(0),
+                card_send_submitted: AtomicU64::new(0),
+                present_pool: Mutex::new(PresentPool::default()),
             })
         }
 
@@ -13934,35 +14228,41 @@ mod linux {
         pub(crate) fn retire_buffer(&self, id: BufferId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
         pub(crate) fn retire_image(&self, id: ImageId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            self.retired_images.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            self.retired_images.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
         pub(crate) fn retire_accel_struct(&self, handle: AccelStructHandle) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            self.retired_accel_structs.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, handle));
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            self.retired_accel_structs.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, handle));
         }
 
         pub(crate) fn retire_heap(&self, id: HeapId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
         pub(crate) fn retire_pipeline(&self, id: PipelineId) {
             let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let v = self.fence_value.load(Ordering::Acquire).saturating_add(1);
-            self.retired_pipelines.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, id));
+            let pf = self.present_seq.load(Ordering::Acquire).saturating_add(2);
+            self.retired_pipelines.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, pf, id));
         }
 
         pub(crate) fn sweep_retired(&self) {
             let done = self.completed_fence_value();
+            let cur_pf = self.present_seq.load(Ordering::Acquire);
             {
                 let mut cmds = self.retired_cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
                 while cmds.front().is_some_and(|&(v, _)| v <= done) {
@@ -13973,40 +14273,40 @@ mod linux {
             }
             {
                 let mut pipes = self.retired_pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                while pipes.front().is_some_and(|&(v, _)| v <= done) {
-                    if let Some((_, id)) = pipes.pop_front() {
+                while pipes.front().is_some_and(|&(v, pf, _)| v <= done && pf <= cur_pf) {
+                    if let Some((_, _, id)) = pipes.pop_front() {
                         self.backend.destroy_pipeline(id);
                     }
                 }
             }
             {
                 let mut accels = self.retired_accel_structs.lock().unwrap_or_else(|e| e.into_inner());
-                while accels.front().is_some_and(|&(v, _)| v <= done) {
-                    if let Some((_, handle)) = accels.pop_front() {
+                while accels.front().is_some_and(|&(v, pf, _)| v <= done && pf <= cur_pf) {
+                    if let Some((_, _, handle)) = accels.pop_front() {
                         self.backend.destroy_accel_struct(handle);
                     }
                 }
             }
             {
                 let mut bufs = self.retired_buffers.lock().unwrap_or_else(|e| e.into_inner());
-                while bufs.front().is_some_and(|&(v, _)| v <= done) {
-                    if let Some((_, id)) = bufs.pop_front() {
+                while bufs.front().is_some_and(|&(v, pf, _)| v <= done && pf <= cur_pf) {
+                    if let Some((_, _, id)) = bufs.pop_front() {
                         self.backend.destroy_buffer(id);
                     }
                 }
             }
             {
                 let mut imgs = self.retired_images.lock().unwrap_or_else(|e| e.into_inner());
-                while imgs.front().is_some_and(|&(v, _)| v <= done) {
-                    if let Some((_, id)) = imgs.pop_front() {
+                while imgs.front().is_some_and(|&(v, pf, _)| v <= done && pf <= cur_pf) {
+                    if let Some((_, _, id)) = imgs.pop_front() {
                         self.backend.destroy_image(id);
                     }
                 }
             }
             {
                 let mut heaps = self.retired_heaps.lock().unwrap_or_else(|e| e.into_inner());
-                while heaps.front().is_some_and(|&(v, _)| v <= done) {
-                    if let Some((_, id)) = heaps.pop_front() {
+                while heaps.front().is_some_and(|&(v, pf, _)| v <= done && pf <= cur_pf) {
+                    if let Some((_, _, id)) = heaps.pop_front() {
                         self.backend.destroy_heap(id);
                     }
                 }
@@ -14030,6 +14330,293 @@ mod linux {
 
         pub(crate) fn wait_fence(&self, value: u64) -> bool {
             self.wait_fence_lists(value, &[])
+        }
+
+        fn wait_fence_raw(&self, value: u64) -> bool {
+            self.wait_fence_lists(value, &[])
+        }
+
+        pub(crate) fn wait_idle(&self) {
+            PROF_WAIT_IDLE_CNT.fetch_add(1, Ordering::Relaxed);
+            let wt = Instant::now();
+            let v = self.fence_value.load(Ordering::Acquire);
+            if v > 0 {
+                self.wait_fence_raw(v);
+            }
+            self.reap_in_flight();
+            PROF_WAIT_IDLE_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+
+        fn wait_reaped(&self, value: u64) -> bool {
+            if value == 0 || self.reaped_fence.load(Ordering::Acquire) >= value {
+                return true;
+            }
+            let ok = self.wait_fence_raw(value);
+            self.reap_in_flight();
+            ok
+        }
+
+        pub(crate) fn reap_in_flight(&self) {
+            let (recycles, should_poke) = {
+                let guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.reap_locked(&guard)
+            };
+            for (d, o) in recycles {
+                crate::list::recycle(d, &o);
+            }
+            if should_poke {
+                poke_late_helper();
+            }
+        }
+
+        fn try_reap_in_flight(&self) {
+            let result = if let Ok(guard) = self.reap_lock.try_lock() {
+                Some(self.reap_locked(&guard))
+            } else {
+                None
+            };
+            if let Some((recycles, should_poke)) = result {
+                for (d, o) in recycles {
+                    crate::list::recycle(d, &o);
+                }
+                if should_poke {
+                    poke_late_helper();
+                }
+            }
+        }
+
+        fn oldest_in_flight_above(&self, limit: usize) -> Option<u64> {
+            let q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if q.entries.len() >= limit {
+                q.entries.front().map(|e| e.fence_val)
+            } else {
+                None
+            }
+        }
+
+        fn reap_locked(
+            &self,
+            _reap_guard: &std::sync::MutexGuard<'_, ()>,
+        ) -> (Vec<(Vec<crate::list::Detached>, Vec<usize>)>, bool) {
+            let done = self.completed_fence_value();
+            let (ready, stray_signals) = {
+                let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::new();
+                while q.entries.front().is_some_and(|e| e.fence_val <= done) {
+                    if let Some(entry) = q.entries.pop_front() {
+                        out.push(entry);
+                    }
+                }
+                if !out.is_empty() {
+                    q.reaping = true;
+                    q.reaping_writes.clear();
+                    q.reaping_ranges.clear();
+                    for e in &out {
+                        q.reaping_writes.extend_from_slice(&e.writes);
+                        for (sh, a, len) in &e.gpu_writes {
+                            q.reaping_ranges.push((Arc::as_ptr(sh) as usize, *a, a.saturating_add(*len)));
+                        }
+                        for &(_, dst, [_, rows, pitch]) in &e.backs {
+                            let len = rows.saturating_mul(pitch);
+                            q.reaping_ranges.push((0, dst, dst.saturating_add(len)));
+                        }
+                    }
+                    (out, Vec::new())
+                } else {
+                    let stray = if !q.reaping && !q.reaping_signals.is_empty() {
+                        std::mem::take(&mut q.reaping_signals)
+                    } else {
+                        Vec::new()
+                    };
+                    (out, stray)
+                }
+            };
+            let mut recycles = Vec::new();
+            let mut should_poke = false;
+            if !ready.is_empty() {
+                for mut entry in ready {
+                    let had_writes = !entry.writes.is_empty();
+                    self.finish_entry_work(&mut entry);
+                    let signals = std::mem::take(&mut entry.signals);
+                    if !signals.is_empty() || had_writes {
+                        should_poke = true;
+                    }
+                    for (fence, value) in signals {
+                        crate::fence::set(fence as crate::object::This, value);
+                    }
+                    self.reaped_fence.fetch_max(entry.fence_val, Ordering::Release);
+                    FINISHED.fetch_max(entry.submission, Ordering::Release);
+                    if let Some(detached) = entry.detached.take() {
+                        recycles.push(detached);
+                    }
+                    drop(entry);
+                }
+                loop {
+                    let trailing = {
+                        let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.reaping_signals.is_empty() {
+                            q.reaping = false;
+                            q.reaping_writes.clear();
+                            q.reaping_ranges.clear();
+                            break;
+                        }
+                        std::mem::take(&mut q.reaping_signals)
+                    };
+                    should_poke = true;
+                    for (fence, value) in trailing {
+                        crate::fence::set(fence as crate::object::This, value);
+                    }
+                }
+            } else if !stray_signals.is_empty() {
+                should_poke = true;
+                for (fence, value) in stray_signals {
+                    crate::fence::set(fence as crate::object::This, value);
+                }
+            }
+            self.sweep_retired();
+            (recycles, should_poke)
+        }
+
+        fn finish_entry_work(&self, entry: &mut InFlightSubmit) {
+            if let Some(b) = entry.behind_cmd.take() {
+                self.backend.destroy_cmd_list(b);
+            }
+            let gpu_writes = std::mem::take(&mut entry.gpu_writes);
+            let backs = std::mem::take(&mut entry.backs);
+            let writes = std::mem::take(&mut entry.writes);
+            let texture_backs = std::mem::take(&mut entry.texture_backs);
+            let readback_backs = std::mem::take(&mut entry.readback_backs);
+            let (carded, non_carded): (Vec<_>, Vec<_>) =
+                gpu_writes.into_iter().partition(|(sh, _, _)| sh.carded());
+            if !non_carded.is_empty() {
+                let work: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> =
+                    non_carded.iter().map(|(sh, a, l)| (sh.clone(), *a, a.saturating_add(*l))).collect();
+                for (sh, from, to) in &work {
+                    sh.relay_compared(*from, to - from);
+                }
+                let found = crate::shadow::find_all(&work);
+                let (mut now, mut title) = (Vec::new(), Vec::new());
+                for ((sh, from, to), f) in work.iter().zip(found) {
+                    for (at, n) in f {
+                        sh.relay_merge(at, n, &mut now, &mut title);
+                    }
+                    sh.copy_back_done(&[(*from, *to)]);
+                }
+            }
+            if !carded.is_empty() {
+                let mut total = 0u64;
+                let mut spans = Vec::with_capacity(carded.len());
+                for (sh, addr, len) in &carded {
+                    if let Some(span) = sh.card_span(*addr, addr.saturating_add(*len))
+                        && span.to > span.from
+                    {
+                        let n = (span.to - span.from) as u64;
+                        spans.push((sh.clone(), *addr, *len, span.from as usize, n as usize, total));
+                        total += n;
+                    } else {
+                        sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                    }
+                }
+                if total > 0
+                    && let Some(rb) = self.read_back_buffer(MemoryPool::Upload, total)
+                {
+                    if let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) {
+                        for (sh, _, _, from, n, off) in &spans {
+                            self.backend.cmd_copy_buffer_region(cmd, rb, *off, sh.buffer, *from as u64, *n as u64);
+                        }
+                        if vk_stats_on() {
+                            COPY_STAT_CARD_FETCH_CNT.fetch_add(spans.len() as u64, Ordering::Relaxed);
+                            COPY_STAT_CARD_FETCH_BYTES.fetch_add(total, Ordering::Relaxed);
+                        }
+                        let fetched_after = self.card_send_submitted.load(Ordering::Acquire);
+                        self.submit_and_wait_cmd(cmd);
+                        if let Some(ptr) = self.backend.buffer_mapped_ptr(rb) {
+                            let mut title = Vec::new();
+                            for (sh, addr, len, from, n, off) in &spans {
+                                // SAFETY: readback buffer is mapped for `total` bytes and GPU copy finished.
+                                let gpu = unsafe { std::slice::from_raw_parts(ptr.add(*off as usize), *n) };
+                                sh.card_merge_relay(*from, gpu, fetched_after, &mut title);
+                                sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                            }
+                        } else {
+                            for (sh, addr, len, _, _, _) in &spans {
+                                sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                            }
+                        }
+                        crate::shadow::relay_fetched(fetched_after);
+                    } else {
+                        for (sh, addr, len, _, _, _) in &spans {
+                            sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                        }
+                    }
+                    self.retire_buffer(rb);
+                } else {
+                    for (sh, addr, len, _, _, _) in &spans {
+                        sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+                    }
+                }
+            }
+            if vk_stats_on() {
+                let mut rb_cnt = 0u64;
+                let mut rb_bytes = 0u64;
+                for (_, _, [row, rows, _]) in &backs {
+                    rb_cnt += 1;
+                    rb_bytes = rb_bytes.saturating_add(row.saturating_mul(*rows) as u64);
+                }
+                if !readback_backs.is_empty() {
+                    let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
+                    for list_rbs in &entry._readbacks {
+                        for (sh, a, b) in list_rbs {
+                            let Some(rb) = sh.readback() else { continue };
+                            let rb_end = rb.start.saturating_add(rb.len);
+                            let from = (*a).max(rb.start) - rb.start;
+                            let to = (*b).min(rb_end).saturating_sub(rb.start);
+                            if from >= to {
+                                continue;
+                            }
+                            let key = Arc::as_ptr(rb) as usize;
+                            spans
+                                .entry(key)
+                                .and_modify(|s| {
+                                    s.0 = s.0.min(from);
+                                    s.1 = s.1.max(to);
+                                })
+                                .or_insert((from, to));
+                        }
+                    }
+                    for &(from, to) in spans.values() {
+                        rb_cnt += 1;
+                        rb_bytes = rb_bytes.saturating_add((to - from) as u64);
+                    }
+                }
+                if rb_cnt > 0 {
+                    COPY_STAT_READBACK_CNT.fetch_add(rb_cnt, Ordering::Relaxed);
+                    COPY_STAT_READBACK_BYTES.fetch_add(rb_bytes, Ordering::Relaxed);
+                }
+            }
+            for (buf, dst, [row, rows, pitch]) in backs {
+                if let Some(src) = self.backend.buffer_mapped_ptr(buf.id()) {
+                    let src_pitch = (row + 255) & !255;
+                    for r in 0..rows {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                src.add(r * src_pitch),
+                                (dst as *mut u8).add(r * pitch),
+                                row,
+                            );
+                        }
+                    }
+                }
+            }
+            for (dst, what, bytes) in writes {
+                what.write(dst as *mut u8, bytes);
+            }
+            if !texture_backs.is_empty() {
+                crate::copyback::ran(texture_backs);
+            }
+            if !readback_backs.is_empty() {
+                crate::copyback::readbacks::land(readback_backs);
+            }
         }
 
         fn wait_fence_lists(&self, value: u64, lists: &[&HostList]) -> bool {
@@ -14073,7 +14660,10 @@ mod linux {
                 Some(prev) if prev != queue && cur > 0 => &wait_pair,
                 _ => &[],
             };
-            self.backend.queue_submit(queue, lists, waits, &[(self.fence, next)])?;
+            let st = Instant::now();
+            let submit_res = self.backend.queue_submit(queue, lists, waits, &[(self.fence, next)]);
+            PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            submit_res?;
             self.fence_value.store(next, Ordering::Release);
             *last_q = Some(queue);
             Ok(next)
@@ -14118,13 +14708,111 @@ mod linux {
         fn submit_and_wait_cmd(&self, cmd: CmdListHandle) {
             let _ = self.backend.close_cmd_list(cmd);
             if let Ok(v) = self.submit(QueueKind::Graphics, &[cmd]) {
-                self.wait_fence(v);
+                self.wait_fence_raw(v);
             }
             self.backend.destroy_cmd_list(cmd);
         }
 
+        fn record_copy_ups(&self, cmd: CmdListHandle, copies: &[CopyUp]) -> (u64, u64) {
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, BufferBarrier};
+            if copies.is_empty() {
+                return (0, 0);
+            }
+            if copies.len() == 1 {
+                let c = &copies[0];
+                if c.len == 0 {
+                    if vk_stats_on() {
+                        COPY_STAT_DEDUPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return (0, 0);
+                }
+                self.backend.cmd_copy_buffer_region(cmd, c.to, c.at, c.from.id(), c.offset, c.len);
+                COPY_BYTES.fetch_add(c.len, Ordering::Relaxed);
+                return (1, c.len);
+            }
+            let mut later: FastMap<BufferId, CopySpans> = FastMap::default();
+            let mut keep = vec![false; copies.len()];
+            let mut deduped = 0u64;
+            for (i, c) in copies.iter().enumerate().rev() {
+                if c.len == 0 {
+                    deduped += 1;
+                    continue;
+                }
+                let end = c.at.saturating_add(c.len);
+                let spans = later.entry(c.to).or_default();
+                if spans.covers(c.at, end) {
+                    deduped += 1;
+                } else {
+                    keep[i] = true;
+                    spans.add(c.at, end);
+                }
+            }
+            struct CopyRun {
+                to: BufferId,
+                at: u64,
+                from: BufferId,
+                offset: u64,
+                len: u64,
+            }
+            let mut runs: Vec<CopyRun> = Vec::with_capacity(copies.len() - deduped as usize);
+            let mut coalesced = 0u64;
+            for (i, c) in copies.iter().enumerate() {
+                if !keep[i] {
+                    continue;
+                }
+                let from = c.from.id();
+                if let Some(prev) = runs.last_mut()
+                    && prev.to == c.to
+                    && prev.from == from
+                    && prev.at.checked_add(prev.len) == Some(c.at)
+                    && prev.offset.checked_add(prev.len) == Some(c.offset)
+                    && prev.len.checked_add(c.len).is_some()
+                {
+                    prev.len += c.len;
+                    coalesced += 1;
+                } else {
+                    runs.push(CopyRun { to: c.to, at: c.at, from, offset: c.offset, len: c.len });
+                }
+            }
+            let mut written: FastMap<BufferId, CopySpans> = FastMap::default();
+            let mut waw_barriers = 0u64;
+            let mut total_bytes = 0u64;
+            for run in &runs {
+                let end = run.at.saturating_add(run.len);
+                let spans = written.entry(run.to).or_default();
+                if spans.meets(run.at, end) {
+                    let waw = BufferBarrier {
+                        sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
+                        access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_DEST.0],
+                        buffer: run.to,
+                        offset: 0,
+                        size: u64::MAX,
+                    };
+                    self.backend.cmd_barrier(cmd, &[], &[], &[waw]);
+                    waw_barriers += 1;
+                    spans.clear();
+                }
+                spans.add(run.at, end);
+                self.backend.cmd_copy_buffer_region(cmd, run.to, run.at, run.from, run.offset, run.len);
+                COPY_BYTES.fetch_add(run.len, Ordering::Relaxed);
+                total_bytes = total_bytes.saturating_add(run.len);
+            }
+            if vk_stats_on() {
+                if deduped > 0 {
+                    COPY_STAT_DEDUPED.fetch_add(deduped, Ordering::Relaxed);
+                }
+                if coalesced > 0 {
+                    COPY_STAT_COALESCED.fetch_add(coalesced, Ordering::Relaxed);
+                }
+                if waw_barriers > 0 {
+                    COPY_STAT_WAW_BARRIERS.fetch_add(waw_barriers, Ordering::Relaxed);
+                }
+            }
+            (runs.len() as u64, total_bytes)
+        }
+
         pub(crate) fn copy_send(&self, _number: u64, copies: &[CopyUp]) {
-            use larp_gpu_abi::{BarrierAccess, BarrierSync, BufferBarrier, GlobalBarrier};
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
             if copies.is_empty() {
                 return;
             }
@@ -14132,27 +14820,22 @@ mod linux {
                 tracing::warn!("host: copy_send failed to create command list");
                 return;
             };
-            let mut written = std::collections::BTreeSet::new();
-            for c in copies {
-                if !written.insert(c.to) {
-                    let waw = BufferBarrier {
-                        sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
-                        access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_DEST.0],
-                        buffer: c.to,
-                        offset: 0,
-                        size: u64::MAX,
-                    };
-                    self.backend.cmd_barrier(cmd, &[], &[], &[waw]);
-                }
-                self.backend.cmd_copy_buffer_region(cmd, c.to, c.at, c.from.id(), c.offset, c.len);
-                COPY_BYTES.fetch_add(c.len, Ordering::Relaxed);
-            }
+            let before = GlobalBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+            };
+            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+            let (cnt, bytes) = self.record_copy_ups(cmd, copies);
             let barrier = GlobalBarrier {
                 sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
                 access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
             };
             self.backend.cmd_barrier(cmd, &[barrier], &[], &[]);
             self.submit_cmd_async(cmd);
+            if vk_stats_on() && cnt > 0 {
+                COPY_STAT_COPY_SEND_CNT.fetch_add(cnt, Ordering::Relaxed);
+                COPY_STAT_COPY_SEND_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
         }
 
         fn object_send(&self, _number: u64) {
@@ -14492,8 +15175,8 @@ mod linux {
         }
 
         fn small_send(&self, number: u64) {
-            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier, LegacyBarrier};
-            let owned = if crate::shadow::owned_sends_waiting() {
+            use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
+            let mut owned = if crate::shadow::owned_sends_waiting() {
                 crate::shadow::owned_sends(number)
             } else {
                 Vec::new()
@@ -14501,77 +15184,312 @@ mod linux {
             if owned.is_empty() {
                 return;
             }
-            let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
-            if !up.is_empty() {
-                let copies: Vec<CopyUp> = up
-                    .iter()
-                    .map(|send| CopyUp {
-                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                        to: send.copy.buffer,
-                        from: send.upload.clone(),
-                        offset: send.offset,
-                        at: 0,
-                        len: send.len,
-                    })
-                    .collect();
-                self.copy_send(number, &copies);
+            if owned.len() > 1 {
+                let mut keep = vec![false; owned.len()];
+                let mut max_len: FastMap<BufferId, u64> = FastMap::default();
+                let mut dropped = 0u64;
+                for (i, send) in owned.iter().enumerate().rev() {
+                    let entry = max_len.entry(send.copy.buffer).or_insert(0);
+                    if send.len > *entry {
+                        *entry = send.len;
+                        keep[i] = true;
+                    } else {
+                        dropped += 1;
+                    }
+                }
+                if dropped > 0 {
+                    let mut idx = 0usize;
+                    owned.retain(|_| {
+                        let k = keep[idx];
+                        idx += 1;
+                        k
+                    });
+                    if vk_stats_on() {
+                        COPY_STAT_DEDUPED.fetch_add(dropped, Ordering::Relaxed);
+                    }
+                }
             }
-            if owned.is_empty() {
+            if owned.is_empty() || (owned.len() == 1 && owned[0].len == 0) {
                 return;
             }
-            if let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) {
-                self.backend.cmd_legacy_barriers(cmd, &[LegacyBarrier::Uav { buffer: None }]);
-                for send in &owned {
-                    self.backend.cmd_copy_buffer_region(cmd, send.copy.buffer, 0, send.upload.id(), send.offset, send.len);
-                    COPY_BYTES.fetch_add(send.len, Ordering::Relaxed);
-                }
-                let barrier = GlobalBarrier {
-                    sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
-                    access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
-                };
-                self.backend.cmd_barrier(cmd, &[barrier], &[], &[]);
-                self.submit_cmd_async(cmd);
-            } else {
+            let copies: Vec<CopyUp> = owned
+                .iter()
+                .map(|send| CopyUp {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    to: send.copy.buffer,
+                    from: send.upload.clone(),
+                    offset: send.offset,
+                    at: 0,
+                    len: send.len,
+                })
+                .collect();
+            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
                 tracing::warn!("host: small_send failed to create command list");
+                return;
+            };
+            let before = GlobalBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+            };
+            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+            let (cnt, bytes) = self.record_copy_ups(cmd, &copies);
+            let after = GlobalBarrier {
+                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+            };
+            self.backend.cmd_barrier(cmd, &[after], &[], &[]);
+            self.submit_cmd_async(cmd);
+            drop(copies);
+            drop(owned);
+            if vk_stats_on() && cnt > 0 {
+                COPY_STAT_SMALL_SEND_CNT.fetch_add(cnt, Ordering::Relaxed);
+                COPY_STAT_SMALL_SEND_BYTES.fetch_add(bytes, Ordering::Relaxed);
             }
         }
 
         fn card_sync_before(&self) {
             use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
-            let dirty = crate::shadow::card_dirty(0);
+            let seq = self.card_send_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let dirty = crate::shadow::card_dirty(seq);
             if dirty.is_empty() {
+                self.card_send_submitted.fetch_max(seq, Ordering::Release);
+                return;
+            }
+            let mut total = 0u64;
+            let mut entries = Vec::with_capacity(dirty.len());
+            let mut all_mapped = true;
+            for (shadow, ranges) in &dirty {
+                let Some((&staging, _, _)) = shadow.card_sides() else {
+                    continue;
+                };
+                let mut shadow_bytes = 0u64;
+                for &(a, b) in ranges {
+                    if b > a {
+                        shadow_bytes = shadow_bytes.saturating_add((b - a) as u64);
+                    }
+                }
+                if shadow_bytes > 0 {
+                    total = total.saturating_add(shadow_bytes);
+                    let src_ptr = self.backend.buffer_mapped_ptr(staging);
+                    if src_ptr.is_none() {
+                        all_mapped = false;
+                    }
+                    entries.push((shadow, staging, src_ptr, ranges.as_slice()));
+                }
+            }
+            if total == 0 {
+                self.card_send_submitted.fetch_max(seq, Ordering::Release);
                 return;
             }
             let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
                 tracing::warn!("host: card_sync_before failed to create command list");
                 return;
             };
-            let mut copied = false;
-            for (shadow, ranges) in &dirty {
-                let Some((&staging, _, _)) = shadow.card_sides() else {
-                    continue;
-                };
-                for &(a, b) in ranges {
-                    if b > a {
-                        let len = (b - a) as u64;
-                        self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, staging, a as u64, len);
-                        COPY_BYTES.fetch_add(len, Ordering::Relaxed);
-                        crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
-                        copied = true;
+            let before = GlobalBarrier {
+                sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+            };
+            self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+            let trailing = GlobalBarrier {
+                sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
+                access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
+            };
+            if all_mapped
+                && let Some((up_id, up_ptr)) = self.upload_buffer(MemoryPool::Upload, total)
+            {
+                let upload = OwnedBuffer::new(up_id);
+                let mut off = 0u64;
+                let mut sync_cnt = 0u64;
+                for &(shadow, _, src_ptr, ranges) in &entries {
+                    let Some(src_ptr) = src_ptr else {
+                        continue;
+                    };
+                    for &(a, b) in ranges {
+                        if b > a {
+                            let bytes = b - a;
+                            let len = bytes as u64;
+                            // SAFETY: staging covers [a, b) and upload is mapped for `total` bytes.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(src_ptr.add(a), up_ptr.add(off as usize), bytes);
+                            }
+                            self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, upload.id(), off, len);
+                            COPY_BYTES.fetch_add(len, Ordering::Relaxed);
+                            crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
+                            off += len;
+                            sync_cnt += 1;
+                        }
+                    }
+                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                }
+                self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
+                let submitted = self.submit_cmd_async(cmd);
+                drop(upload);
+                if submitted {
+                    self.card_send_submitted.fetch_max(seq, Ordering::Release);
+                    if vk_stats_on() && sync_cnt > 0 {
+                        COPY_STAT_CARD_SYNC_CNT.fetch_add(sync_cnt, Ordering::Relaxed);
+                        COPY_STAT_CARD_SYNC_BYTES.fetch_add(off, Ordering::Relaxed);
                     }
                 }
-                crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-            }
-            if copied {
-                let barrier = GlobalBarrier {
-                    sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
-                    access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
-                };
-                self.backend.cmd_barrier(cmd, &[barrier], &[], &[]);
-                self.submit_cmd_async(cmd);
             } else {
-                let _ = self.backend.close_cmd_list(cmd);
-                self.backend.destroy_cmd_list(cmd);
+                let mut sync_cnt = 0u64;
+                let mut sync_bytes = 0u64;
+                for &(shadow, staging, _, ranges) in &entries {
+                    for &(a, b) in ranges {
+                        if b > a {
+                            let len = (b - a) as u64;
+                            self.backend.cmd_copy_buffer_region(cmd, shadow.buffer, a as u64, staging, a as u64, len);
+                            COPY_BYTES.fetch_add(len, Ordering::Relaxed);
+                            crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
+                            sync_cnt += 1;
+                            sync_bytes = sync_bytes.saturating_add(len);
+                        }
+                    }
+                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                }
+                self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
+                self.submit_and_wait_cmd(cmd);
+                self.card_send_submitted.fetch_max(seq, Ordering::Release);
+                if vk_stats_on() && sync_cnt > 0 {
+                    COPY_STAT_CARD_SYNC_CNT.fetch_add(sync_cnt, Ordering::Relaxed);
+                    COPY_STAT_CARD_SYNC_BYTES.fetch_add(sync_bytes, Ordering::Relaxed);
+                }
+            }
+        }
+
+        fn settle_hazards_before_prepare(&self, lists: &[&HostList]) {
+            let (mut wait_fence, mut wait_reaping, active) = {
+                let q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                if q.entries.is_empty() && !q.reaping {
+                    return;
+                }
+                let latest_fence = q.entries.back().map(|e| e.fence_val).unwrap_or(0);
+                let mut need_fence = 0u64;
+                let mut need_reaping = false;
+                let overlaps = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
+                let mut check_range = |owner: Option<usize>, from: usize, to: usize| {
+                    if from >= to {
+                        return;
+                    }
+                    if q.reaping && !need_reaping {
+                        for &(ro, ra, re) in &q.reaping_ranges {
+                            if owner != Some(ro) && overlaps(from, to, ra, re) {
+                                need_reaping = true;
+                                break;
+                            }
+                        }
+                        if !need_reaping {
+                            for &(at, _, n) in &q.reaping_writes {
+                                if overlaps(from, to, at, at.saturating_add(n)) {
+                                    need_reaping = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for entry in q.entries.iter() {
+                        if entry.fence_val <= need_fence {
+                            continue;
+                        }
+                        let mut hit = false;
+                        for (sh, a, len) in &entry.gpu_writes {
+                            let ro = Arc::as_ptr(sh) as usize;
+                            if owner != Some(ro) && overlaps(from, to, *a, a.saturating_add(*len)) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if !hit {
+                            for &(_, dst, [_, rows, pitch]) in &entry.backs {
+                                let len = rows.saturating_mul(pitch);
+                                if overlaps(from, to, dst, dst.saturating_add(len)) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !hit {
+                            for &(at, _, n) in &entry.writes {
+                                if overlaps(from, to, at, at.saturating_add(n)) {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if hit {
+                            need_fence = need_fence.max(entry.fence_val);
+                        }
+                    }
+                };
+                for l in lists {
+                    let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
+                    if !d.work.is_empty() {
+                        need_fence = need_fence.max(latest_fence);
+                        need_reaping |= q.reaping;
+                        break;
+                    }
+                    for step in &d.steps {
+                        match step {
+                            LinuxStep::Copy(dst, src, len) => {
+                                check_range(None, *src, src.saturating_add(*len));
+                                check_range(None, *dst, dst.saturating_add(*len));
+                            }
+                            LinuxStep::Fill(_, src, len) => {
+                                check_range(None, *src, src.saturating_add(*len));
+                            }
+                            LinuxStep::Refresh(sh, addr, len, _) | LinuxStep::Exact(sh, addr, len, _) => {
+                                let owner = Arc::as_ptr(sh) as usize;
+                                check_range(Some(owner), *addr, addr.saturating_add(*len));
+                            }
+                            LinuxStep::GpuWrite(..) => {}
+                        }
+                    }
+                }
+                (need_fence, need_reaping, true)
+            };
+            if active && wait_fence == 0 {
+                let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+                for l in lists {
+                    let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
+                    for step in &d.steps {
+                        let pair = match step {
+                            LinuxStep::Refresh(sh, a, len, _) | LinuxStep::Exact(sh, a, len, _) => Some((sh, *a, *len)),
+                            _ => None,
+                        };
+                        if let Some((sh, a, len)) = pair
+                            && sh.writes_pending()
+                        {
+                            let end = a.saturating_add(len);
+                            match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, sh)) {
+                                Some(s) => {
+                                    s.1 = s.1.min(a);
+                                    s.2 = s.2.max(end);
+                                }
+                                None => spans.push((sh.clone(), a, end)),
+                            }
+                        }
+                    }
+                }
+                if !spans.is_empty() {
+                    let mut runs_left = 512usize;
+                    let stale = spans.iter().any(|(sh, from, to)| sh.merge_under_writes(*from, to - from, &mut runs_left));
+                    if stale {
+                        let q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                        wait_fence = q.entries.back().map(|e| e.fence_val).unwrap_or(0);
+                        wait_reaping |= q.reaping;
+                    }
+                }
+            }
+            if wait_fence > 0 {
+                PROF_HAZARD_CNT.fetch_add(1, Ordering::Relaxed);
+                let wt = Instant::now();
+                self.wait_reaped(wait_fence);
+                PROF_WAIT_HAZARD_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            } else if wait_reaping {
+                PROF_HAZARD_CNT.fetch_add(1, Ordering::Relaxed);
+                let wt = Instant::now();
+                drop(self.reap_lock.lock().unwrap_or_else(|e| e.into_inner()));
+                PROF_WAIT_HAZARD_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
 
@@ -14579,71 +15497,164 @@ mod linux {
             if lists.is_empty() {
                 return;
             }
-            let _exec_guard = self.execute_lock.lock().unwrap_or_else(|e| e.into_inner());
-            crate::shadow::let_go_idle();
-            crate::descriptor::make_waiting();
-            crate::slotfree::send();
-            let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-            self.object_send(this_submission);
-            crate::shadow::preparing(this_submission);
-            for l in lists {
-                l.run_before_submit();
+            self.execute_inner(ExecBatch::Borrowed(lists));
+        }
+
+        pub(crate) fn execute_late(
+            &self,
+            lists: Vec<crate::list::Detached>,
+            order: Vec<usize>,
+            _queue: usize,
+            _after: [u64; 2],
+        ) {
+            if order.is_empty() {
+                crate::list::recycle(lists, &order);
+                return;
             }
-            crate::shadow::take_snapshots();
-            self.pieces_send(this_submission);
-            self.texture_send(this_submission);
-            for l in lists {
-                let used = l.take_open_uses();
-                for object in used.iter().filter(|o| o.in_class()) {
-                    crate::bufobj::lock_event(object);
-                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                        crate::bufobj::sent_at_submission(object.len as u64);
+            self.execute_inner(ExecBatch::Detached(lists, order));
+        }
+
+        fn execute_inner(&self, batch: ExecBatch<'_>) {
+            PROF_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
+            let exec_guard = self.execute_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.try_reap_in_flight();
+            while let Some(oldest) = self.oldest_in_flight_above(MAX_IN_FLIGHT) {
+                PROF_SYNC_OTHER.fetch_add(1, Ordering::Relaxed);
+                let wt = Instant::now();
+                self.wait_fence_raw(oldest);
+                self.reap_in_flight();
+                PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let prep_t0 = Instant::now();
+            let pending_async: Option<InFlightSubmit> = {
+                let detached_runs: Vec<&HostList>;
+                let lists: &[&HostList] = match &batch {
+                    ExecBatch::Borrowed(s) => s,
+                    ExecBatch::Detached(d, order) => {
+                        detached_runs = order.iter().map(|&i| d[i].host()).collect();
+                        &detached_runs
+                    }
+                };
+                self.settle_hazards_before_prepare(lists);
+                crate::shadow::let_go_idle();
+                crate::descriptor::make_waiting();
+                crate::slotfree::send();
+                let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+                self.object_send(this_submission);
+                crate::shadow::preparing(this_submission);
+                for l in lists {
+                    l.run_before_submit();
+                }
+                crate::shadow::take_snapshots();
+                self.pieces_send(this_submission);
+                self.texture_send(this_submission);
+                let mut seen_open: FastSet<usize> = FastSet::default();
+                for l in lists {
+                    let used = l.take_open_uses();
+                    for object in used.iter().filter(|o| o.in_class()) {
+                        if !seen_open.insert(Arc::as_ptr(object) as usize) {
+                            continue;
+                        }
+                        crate::bufobj::lock_event(object);
+                        if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                            crate::bufobj::sent_at_submission(object.len as u64);
+                        }
                     }
                 }
-            }
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
-            }
-            if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
-            }
-            crate::sparse::send(self);
-            self.card_sync_before();
-            for l in lists {
-                l.layouts_submitted();
-            }
-            let mut moved = Vec::new();
-            let behind = crate::copyback::behind(self, lists, this_submission, &mut moved);
-            static SYNC_EACH_LIST: OnceLock<usize> = OnceLock::new();
-            let sync_min = *SYNC_EACH_LIST.get_or_init(|| {
-                std::env::var("LARP_SYNC_EACH_LIST")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(0)
-            });
-            let submitted_ok = if sync_min > 0 && lists.len() >= sync_min {
-                let mut ok = true;
-                for (orig_idx, l) in lists.iter().enumerate() {
-                    match self.submit(QueueKind::Graphics, &[l.list]) {
-                        Ok(v) => {
-                            if !self.wait_fence_lists(v, &[*l]) {
-                                tracing::error!(fence = v, orig_idx, "host: per-list wait_fence failed");
+                if crate::shadow::owned_sends_waiting() {
+                    self.small_send(this_submission);
+                }
+                if crate::heapfeed::queued() {
+                    crate::heapfeed::send(self, this_submission);
+                }
+                crate::sparse::send(self);
+                self.card_sync_before();
+                for l in lists {
+                    l.layouts_submitted();
+                }
+                let mut moved = Vec::new();
+                let behind = crate::copyback::behind(self, lists, this_submission, &mut moved);
+                let mut flight = InFlightSubmit {
+                    submission: this_submission,
+                    behind_cmd: behind,
+                    ..InFlightSubmit::default()
+                };
+                for l in lists {
+                    l.take_for_flight(&mut flight);
+                }
+                static SYNC_EACH_LIST: OnceLock<usize> = OnceLock::new();
+                let sync_min = *SYNC_EACH_LIST.get_or_init(|| {
+                    std::env::var("LARP_SYNC_EACH_LIST")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(0)
+                });
+                let sync_each = sync_min > 0 && lists.len() >= sync_min;
+                let has_backs = !flight.backs.is_empty();
+                let has_mapped = flight
+                    .writes
+                    .iter()
+                    .any(|(_, w, _)| matches!(w, crate::queue::Written::Mapped(_)));
+                let has_dump = crate::capture::dump_frame_active()
+                    || crate::capture::is_dumping_now()
+                    || (crate::capture::dump_frame().is_some() && lists.iter().any(|l| l.has_dump_or_probe()));
+                let sm = sync_mode();
+                let sync_readback = match sm {
+                    "backs" => has_backs,
+                    "mapped" => has_mapped,
+                    "both" | "nolatesig" => has_backs || has_mapped,
+                    _ => false,
+                };
+                let force_sync = sync_submit_on() || sync_each || has_dump || sync_readback;
+                PROF_EXEC_PREP_NS.fetch_add(prep_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if force_sync {
+                    if has_backs {
+                        PROF_SYNC_BACKS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if has_mapped {
+                        PROF_SYNC_MAPPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if has_dump {
+                        PROF_SYNC_CAP.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !has_backs && !has_mapped && !has_dump {
+                        PROF_SYNC_OTHER.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if sync_each {
+                    let mut ok = true;
+                    let mut last_fence = 0u64;
+                    for (orig_idx, l) in lists.iter().enumerate() {
+                        match self.submit(QueueKind::Graphics, &[l.list]) {
+                            Ok(v) => {
+                                l.note_submitted(v);
+                                last_fence = last_fence.max(v);
+                                let wt = Instant::now();
+                                let waited_ok = self.wait_fence_lists(v, &[*l]);
+                                PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                if !waited_ok {
+                                    tracing::error!(fence = v, orig_idx, "host: per-list wait_fence failed");
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::error!(error = %e, orig_idx, "host: per-list submit failed");
                                 ok = false;
                                 break;
                             }
                         }
-                        Err(e) => {
-                            tracing::error!(error = %e, orig_idx, "host: per-list submit failed");
-                            ok = false;
-                            break;
-                        }
                     }
-                }
-                if ok {
-                    if let Some(b) = behind {
+                    if ok
+                        && let Some(b) = behind
+                    {
                         match self.submit(QueueKind::Graphics, &[b]) {
                             Ok(v) => {
-                                if !self.wait_fence_lists(v, &[]) {
+                                last_fence = last_fence.max(v);
+                                let wt = Instant::now();
+                                let waited_ok = self.wait_fence_lists(v, &[]);
+                                PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                if !waited_ok {
                                     tracing::error!(fence = v, "host: behind wait_fence failed");
                                     ok = false;
                                 }
@@ -14654,92 +15665,187 @@ mod linux {
                             }
                         }
                     }
-                }
-                ok
-            } else {
-                let mut handles: Vec<CmdListHandle> = lists.iter().map(|l| l.list).collect();
-                if let Some(b) = behind {
-                    handles.push(b);
-                }
-                match self.submit(QueueKind::Graphics, &handles) {
-                    Ok(v) => {
-                        let ok = self.wait_fence_lists(v, lists);
-                        if !ok {
-                            tracing::error!(fence = v, "host: wait_fence failed");
+                    if ok {
+                        flight.fence_val = last_fence;
+                        self.reap_in_flight();
+                        self.run_dump_targets(lists);
+                        let had_trailing = {
+                            let _guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            {
+                                let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                q.reaping = true;
+                            }
+                            self.finish_entry_work(&mut flight);
+                            self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
+                            FINISHED.fetch_max(this_submission, Ordering::Release);
+                            let mut had_trailing = false;
+                            loop {
+                                let trailing = {
+                                    let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                    if q.reaping_signals.is_empty() {
+                                        q.reaping = false;
+                                        q.reaping_writes.clear();
+                                        q.reaping_ranges.clear();
+                                        break;
+                                    }
+                                    std::mem::take(&mut q.reaping_signals)
+                                };
+                                had_trailing = true;
+                                for (fence, value) in trailing {
+                                    crate::fence::set(fence as crate::object::This, value);
+                                }
+                            }
+                            drop(flight);
+                            self.sweep_retired();
+                            had_trailing
+                        };
+                        if had_trailing {
+                            poke_late_helper();
                         }
-                        ok
+                    } else if let Some(b) = flight.behind_cmd.take() {
+                        self.backend.destroy_cmd_list(b);
                     }
-                    Err(e) => {
-                        tracing::error!(error = %e, "host: submit failed");
-                        false
+                    None
+                } else {
+                    let mut handles: Vec<CmdListHandle> = lists.iter().map(|l| l.list).collect();
+                    if let Some(b) = behind {
+                        handles.push(b);
+                    }
+                    match self.submit(QueueKind::Graphics, &handles) {
+                        Ok(v) => {
+                            for l in lists {
+                                l.note_submitted(v);
+                            }
+                            flight.fence_val = v;
+                            if force_sync {
+                                let wt = Instant::now();
+                                let ok = self.wait_fence_lists(v, lists);
+                                PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                if !ok {
+                                    tracing::error!(fence = v, "host: wait_fence failed");
+                                }
+                                if ok {
+                                    self.reap_in_flight();
+                                    self.run_dump_targets(lists);
+                                    let had_trailing = {
+                                        let _guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        {
+                                            let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                            q.reaping = true;
+                                        }
+                                        self.finish_entry_work(&mut flight);
+                                        self.reaped_fence.fetch_max(v, Ordering::Release);
+                                        FINISHED.fetch_max(this_submission, Ordering::Release);
+                                        let mut had_trailing = false;
+                                        loop {
+                                            let trailing = {
+                                                let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                                if q.reaping_signals.is_empty() {
+                                                    q.reaping = false;
+                                                    q.reaping_writes.clear();
+                                                    q.reaping_ranges.clear();
+                                                    break;
+                                                }
+                                                std::mem::take(&mut q.reaping_signals)
+                                            };
+                                            had_trailing = true;
+                                            for (fence, value) in trailing {
+                                                crate::fence::set(fence as crate::object::This, value);
+                                            }
+                                        }
+                                        drop(flight);
+                                        self.sweep_retired();
+                                        had_trailing
+                                    };
+                                    if had_trailing {
+                                        poke_late_helper();
+                                    }
+                                } else if let Some(b) = flight.behind_cmd.take() {
+                                    self.backend.destroy_cmd_list(b);
+                                }
+                                None
+                            } else {
+                                Some(flight)
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "host: submit failed");
+                            if let Some(b) = flight.behind_cmd.take() {
+                                self.backend.destroy_cmd_list(b);
+                            }
+                            None
+                        }
                     }
                 }
             };
-            if let Some(b) = behind {
-                self.backend.destroy_cmd_list(b);
-            }
-            if submitted_ok {
-                if let Some(target_frame) = crate::capture::dump_frame() {
-                    let mut seen = std::collections::BTreeSet::new();
-                    let mut targets = Vec::new();
-                    for l in lists {
-                        for t in l.take_dump_targets() {
-                            if targets.len() < 256 && seen.insert(t.0) {
-                                targets.push(t);
-                            }
-                        }
+            match pending_async {
+                Some(mut flight) => {
+                    if let ExecBatch::Detached(d, o) = batch {
+                        flight.detached = Some((d, o));
                     }
-                    if !targets.is_empty() {
-                        static DUMP_SEQ: AtomicU64 = AtomicU64::new(0);
-                        let dir = crate::capture::dump_dir(target_frame);
-                        let _ = std::fs::create_dir_all(&dir);
-                        for (img, w, h, fmt, label) in targets {
-                            if crate::capture::format_bpp(fmt).is_none() {
-                                continue;
-                            }
-                            let idx = DUMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                            if idx >= 256 {
-                                break;
-                            }
-                            let path = dir.join(format!("rt-{idx:02}-img{}-{w}x{h}.png", img.index()));
-                            crate::capture::capture_image_to_path(self, img, w, h, fmt, &label, &path);
-                        }
+                    {
+                        let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                        q.entries.push_back(flight);
+                        self.in_flight_notify.notify_one();
                     }
-                    let mut probe_targets = Vec::new();
-                    let mut probe_buffers = Vec::new();
-                    for l in lists {
-                        probe_targets.extend(l.take_probe_targets());
-                        probe_buffers.extend(l.take_probe_buffers());
-                    }
-                    if !probe_targets.is_empty() {
-                        let dir = crate::capture::dump_dir(target_frame);
-                        let _ = std::fs::create_dir_all(&dir);
-                        for (img, w, h, fmt, label) in probe_targets {
-                            let path = dir.join(format!("{label}.png"));
-                            crate::capture::capture_image_to_path(self, img, w, h, fmt, &label, &path);
-                        }
-                    }
-                    for (label, addr, size, gpu_src, cpu_bytes) in probe_buffers {
-                        crate::capture::capture_buffer_probe(self, &label, addr, size, gpu_src, &cpu_bytes);
+                    start_reaper();
+                    drop(exec_guard);
+                }
+                None => {
+                    drop(exec_guard);
+                    if let ExecBatch::Detached(d, o) = batch {
+                        crate::list::recycle(d, &o);
                     }
                 }
-                for l in lists {
-                    l.run_after_submit(self.backend);
-                }
-                FINISHED.fetch_max(this_submission, Ordering::Release);
             }
         }
 
-        pub(crate) fn execute_late(
-            &self,
-            lists: Vec<crate::list::Detached>,
-            order: Vec<usize>,
-            _queue: usize,
-            _after: [u64; 2],
-        ) {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.execute(&runs);
-            crate::list::recycle(lists, &order);
+        fn run_dump_targets(&self, lists: &[&HostList]) {
+            let Some(target_frame) = crate::capture::dump_frame() else {
+                return;
+            };
+            let mut seen = std::collections::BTreeSet::new();
+            let mut targets = Vec::new();
+            for l in lists {
+                for t in l.take_dump_targets() {
+                    if targets.len() < 256 && seen.insert(t.0) {
+                        targets.push(t);
+                    }
+                }
+            }
+            if !targets.is_empty() {
+                static DUMP_SEQ: AtomicU64 = AtomicU64::new(0);
+                let dir = crate::capture::dump_dir(target_frame);
+                let _ = std::fs::create_dir_all(&dir);
+                for (img, w, h, fmt, label) in targets {
+                    if crate::capture::format_bpp(fmt).is_none() {
+                        continue;
+                    }
+                    let idx = DUMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    if idx >= 256 {
+                        break;
+                    }
+                    let path = dir.join(format!("rt-{idx:02}-img{}-{w}x{h}.png", img.index()));
+                    crate::capture::capture_image_to_path(self, img, w, h, fmt, &label, &path);
+                }
+            }
+            let mut probe_targets = Vec::new();
+            let mut probe_buffers = Vec::new();
+            for l in lists {
+                probe_targets.extend(l.take_probe_targets());
+                probe_buffers.extend(l.take_probe_buffers());
+            }
+            if !probe_targets.is_empty() {
+                let dir = crate::capture::dump_dir(target_frame);
+                let _ = std::fs::create_dir_all(&dir);
+                for (img, w, h, fmt, label) in probe_targets {
+                    let path = dir.join(format!("{label}.png"));
+                    crate::capture::capture_image_to_path(self, img, w, h, fmt, &label, &path);
+                }
+            }
+            for (label, addr, size, gpu_src, cpu_bytes) in probe_buffers {
+                crate::capture::capture_buffer_probe(self, &label, addr, size, gpu_src, &cpu_bytes);
+            }
         }
 
         pub(crate) fn present_image(&self, image: ImageId, width: u32, height: u32, format: DxgiFormat, frame: u64) -> bool {
@@ -14747,9 +15853,10 @@ mod linux {
                 tracing::warn!(format = format.0, "present: unsupported format");
                 return false;
             };
-            self.present_planes(image, width.max(1), height.max(1), fmt, &[], frame)
+            self.present_planes(image, width.max(1), height.max(1), fmt, &[], &[], frame)
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn present_planes(
             &self,
             image: ImageId,
@@ -14757,19 +15864,20 @@ mod linux {
             height: u32,
             format: DxgiFormat,
             over: &[(ImageId, DxgiFormat)],
+            held_planes: &[Arc<crate::resource::HostTexture>],
             frame: u64,
         ) -> bool {
             use larp_gpu_abi::{BarrierAccess, BarrierLayout, BarrierSync, TextureBarrier};
+            let rt = Instant::now();
+            self.try_reap_in_flight();
+            PROF_WAIT_REAP_NS.fetch_add(rt.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let sc = {
                 let mut guard = self.swapchain.lock().unwrap_or_else(|e| e.into_inner());
                 let hdr = crate::hdr::hdr_enabled() && self.caps.supports_hdr10;
                 match guard.as_mut() {
                     Some(state) => {
                         if (state.width, state.height, state.format, state.hdr) != (width, height, format, hdr) {
-                            let v = self.fence_value.load(Ordering::Acquire);
-                            if v > 0 {
-                                self.wait_fence(v);
-                            }
+                            self.wait_idle();
                             if let Err(e) = self.backend.resize_swapchain(state.handle, width, height, format, hdr) {
                                 tracing::warn!(error = %e, width, height, format = format.0, "host: resize_swapchain failed");
                                 return false;
@@ -14799,10 +15907,7 @@ mod linux {
             let (idx, back) = match self.backend.swapchain_acquire_next(sc) {
                 Ok(pair) => pair,
                 Err(_) => {
-                    let v = self.fence_value.load(Ordering::Acquire);
-                    if v > 0 {
-                        self.wait_fence(v);
-                    }
+                    self.wait_idle();
                     let hdr = crate::hdr::hdr_enabled() && self.caps.supports_hdr10;
                     if self.backend.resize_swapchain(sc, width, height, format, hdr).is_err() {
                         return false;
@@ -14819,9 +15924,40 @@ mod linux {
             let back_w = (back_desc.width as u32).max(1);
             let back_h = back_desc.height.max(1);
             let back_fmt = swap_format(back_desc.format).unwrap_or(format);
-            let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
-                return false;
+            let (slot_idx, cmd, prev_fence, is_fresh) = {
+                let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
+                let slot_i = pool.next % PRESENT_SLOTS;
+                pool.next = (slot_i + 1) % PRESENT_SLOTS;
+                if slot_i < pool.slots.len() {
+                    let slot = &pool.slots[slot_i];
+                    (slot_i, slot.cmd, slot.fence_val, false)
+                } else {
+                    drop(pool);
+                    let Ok(new_cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
+                        return false;
+                    };
+                    let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    let real_idx = pool.slots.len();
+                    pool.slots.push(PresentSlot { cmd: new_cmd, fence_val: 0, held_planes: Vec::new() });
+                    (real_idx, new_cmd, 0, true)
+                }
             };
+            if !is_fresh {
+                if prev_fence > 0 {
+                    let wt = Instant::now();
+                    self.wait_fence_raw(prev_fence);
+                    PROF_PRESENT_WAIT_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                {
+                    let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = pool.slots.get_mut(slot_idx) {
+                        slot.held_planes.clear();
+                    }
+                }
+                if self.backend.open_cmd_list(cmd).is_err() {
+                    return false;
+                }
+            }
             let to_rt = TextureBarrier {
                 sync: [BarrierSync::ALL.0, BarrierSync::RENDER_TARGET.0],
                 access: [BarrierAccess::COMMON.0, BarrierAccess::RENDER_TARGET.0],
@@ -14908,10 +16044,50 @@ mod linux {
             };
             self.backend.cmd_barrier(cmd, &[], &[to_final], &[]);
             let _ = self.backend.close_cmd_list(cmd);
-            if let Ok(v) = self.submit(QueueKind::Graphics, &[cmd]) {
-                self.wait_fence(v);
+            let capture_this_frame = want_capture || sync_submit_on() || crate::capture::is_dumping_now();
+            let submitted_val = match self.submit(QueueKind::Graphics, &[cmd]) {
+                Ok(v) => {
+                    let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = pool.slots.get_mut(slot_idx) {
+                        slot.fence_val = v;
+                        slot.held_planes.clear();
+                        slot.held_planes.extend_from_slice(held_planes);
+                    }
+                    Some(v)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, frame, "host: present submit failed");
+                    None
+                }
+            };
+            let cur_ring = PRESENT_RING_IDX.load(Ordering::Relaxed) % 3;
+            let next_ring = (cur_ring + 1) % 3;
+            if let Some(v) = submitted_val {
+                PRESENT_RING_FENCES[cur_ring].store(v, Ordering::Release);
             }
-            self.backend.destroy_cmd_list(cmd);
+            let sm = sync_mode();
+            let drain_target = if capture_this_frame || sm.is_empty() || sm == "present0" {
+                submitted_val
+            } else if sm == "present1" {
+                let prev = PRESENT_RING_FENCES[(cur_ring + 2) % 3].load(Ordering::Acquire);
+                (prev > 0).then_some(prev)
+            } else if sm == "ring" {
+                let prev2 = PRESENT_RING_FENCES[next_ring].load(Ordering::Acquire);
+                (prev2 > 0).then_some(prev2)
+            } else {
+                None
+            };
+            if let Some(v) = drain_target {
+                let wt = Instant::now();
+                self.wait_fence_raw(v);
+                PROF_PRESENT_WAIT_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let rt = Instant::now();
+                self.reap_in_flight();
+                PROF_WAIT_REAP_NS.fetch_add(rt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            PRESENT_RING_IDX.store(next_ring, Ordering::Release);
+            self.present_seq.fetch_add(1, Ordering::Release);
+            self.backend.advance_descriptor_frame();
             let mut is_black = false;
             if want_capture {
                 if let Some(black) = crate::capture::capture_image(self, back, back_w, back_h, back_fmt, frame) {
@@ -14929,7 +16105,9 @@ mod linux {
                     self.backend.cmd_barrier(pcmd, &[], &[to_present], &[]);
                     let _ = self.backend.close_cmd_list(pcmd);
                     if let Ok(v) = self.submit(QueueKind::Graphics, &[pcmd]) {
-                        self.wait_fence(v);
+                        let wt = Instant::now();
+                        self.wait_fence_raw(v);
+                        PROF_PRESENT_WAIT_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     self.backend.destroy_cmd_list(pcmd);
                 }
@@ -14937,6 +16115,7 @@ mod linux {
             if let Ok(larp_gpu_abi::PresentStatus::OutOfDate) =
                 self.backend.swapchain_present(sc, idx, false, frame)
             {
+                self.wait_idle();
                 let hdr = crate::hdr::hdr_enabled() && self.caps.supports_hdr10;
                 if self.backend.resize_swapchain(sc, width, height, format, hdr).is_ok() {
                     let _ = crate::hdr::apply_swap_chain(format);
@@ -14971,6 +16150,77 @@ mod linux {
                 let copy_mb = COPY_BYTES.swap(0, Ordering::Relaxed) as f64 / (1024.0 * 1024.0) / frames;
                 crate::overlay::perf::second(gpu_pct, copy_mb);
             }
+            static FPS_WIN: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+            let mut win = FPS_WIN.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(start) = win.0 {
+                win.1 += 1;
+                let elapsed = tick_now.duration_since(start).as_secs_f64();
+                if (win.1 >= 60 || elapsed >= 2.0) && win.1 > 0 && elapsed > 0.0 {
+                    let n = win.1 as f64;
+                    *win = (Some(tick_now), 0);
+                    drop(win);
+                    let fps = n / elapsed;
+                    let frame_ms = (elapsed * 1000.0) / n;
+                    let rss_mb = read_rss_mb();
+                    let in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).entries.len();
+                    let ns_to_ms = |ns: u64| (ns as f64) / 1_000_000.0 / n;
+                    let exec_calls = PROF_EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / n;
+                    let prep_ms = ns_to_ms(PROF_EXEC_PREP_NS.swap(0, Ordering::Relaxed));
+                    let submit_ms = ns_to_ms(PROF_EXEC_SUBMIT_NS.swap(0, Ordering::Relaxed));
+                    let sync_ms = ns_to_ms(PROF_WAIT_SYNC_NS.swap(0, Ordering::Relaxed));
+                    let hazard_ms = ns_to_ms(PROF_WAIT_HAZARD_NS.swap(0, Ordering::Relaxed));
+                    let late_met_ms = ns_to_ms(PROF_WAIT_LATE_MET_NS.swap(0, Ordering::Relaxed));
+                    let reset_ms = ns_to_ms(PROF_WAIT_RESET_NS.swap(0, Ordering::Relaxed));
+                    let idle_ms = ns_to_ms(PROF_WAIT_IDLE_NS.swap(0, Ordering::Relaxed));
+                    let present_wait_ms = ns_to_ms(PROF_PRESENT_WAIT_NS.swap(0, Ordering::Relaxed));
+                    let reap_ms = ns_to_ms(PROF_WAIT_REAP_NS.swap(0, Ordering::Relaxed));
+                    let b = PROF_SYNC_BACKS.swap(0, Ordering::Relaxed);
+                    let m = PROF_SYNC_MAPPED.swap(0, Ordering::Relaxed);
+                    let c = PROF_SYNC_CAP.swap(0, Ordering::Relaxed);
+                    let o = PROF_SYNC_OTHER.swap(0, Ordering::Relaxed);
+                    let idle_c = PROF_WAIT_IDLE_CNT.swap(0, Ordering::Relaxed);
+                    let haz_c = PROF_HAZARD_CNT.swap(0, Ordering::Relaxed);
+                    let lsig_c = PROF_LATE_SIGNALS.swap(0, Ordering::Relaxed);
+                    tracing::info!(
+                        "fps_telemetry: frame={frame} fps={fps:.1} frame_ms={frame_ms:.2} rss_mb={rss_mb:.0} in_flight={in_flight} exec_calls={exec_calls:.1} prep_ms={prep_ms:.2} submit_ms={submit_ms:.2} sync_ms={sync_ms:.2} hazard_ms={hazard_ms:.2} late_met_ms={late_met_ms:.2} reset_ms={reset_ms:.2} idle_ms={idle_ms:.2} present_wait_ms={present_wait_ms:.2} reap_ms={reap_ms:.2} sync_cnts=[b={b},m={m},c={c},o={o},idle={idle_c},haz={haz_c},lsig={lsig_c}]"
+                    );
+                    if vk_stats_on() {
+                        let mb_per_frame = |bytes: u64| (bytes as f64) / (1024.0 * 1024.0) / n;
+                        let cnt_per_frame = |cnt: u64| (cnt as f64) / n;
+                        let cs_b = COPY_STAT_COPY_SEND_BYTES.swap(0, Ordering::Relaxed);
+                        let cs_c = COPY_STAT_COPY_SEND_CNT.swap(0, Ordering::Relaxed);
+                        let ss_b = COPY_STAT_SMALL_SEND_BYTES.swap(0, Ordering::Relaxed);
+                        let ss_c = COPY_STAT_SMALL_SEND_CNT.swap(0, Ordering::Relaxed);
+                        let sy_b = COPY_STAT_CARD_SYNC_BYTES.swap(0, Ordering::Relaxed);
+                        let sy_c = COPY_STAT_CARD_SYNC_CNT.swap(0, Ordering::Relaxed);
+                        let cf_b = COPY_STAT_CARD_FETCH_BYTES.swap(0, Ordering::Relaxed);
+                        let cf_c = COPY_STAT_CARD_FETCH_CNT.swap(0, Ordering::Relaxed);
+                        let rb_b = COPY_STAT_READBACK_BYTES.swap(0, Ordering::Relaxed);
+                        let rb_c = COPY_STAT_READBACK_CNT.swap(0, Ordering::Relaxed);
+                        let dedup = COPY_STAT_DEDUPED.swap(0, Ordering::Relaxed);
+                        let coal = COPY_STAT_COALESCED.swap(0, Ordering::Relaxed);
+                        let waw = COPY_STAT_WAW_BARRIERS.swap(0, Ordering::Relaxed);
+                        tracing::info!(
+                            "copy_stats: frame={frame} copy_send={:.1}/{:.2}MB small_send={:.1}/{:.2}MB card_sync={:.1}/{:.2}MB card_fetch={:.1}/{:.2}MB readback={:.1}/{:.2}MB deduped={:.1} coalesced={:.1} waw_barriers={:.1}",
+                            cnt_per_frame(cs_c),
+                            mb_per_frame(cs_b),
+                            cnt_per_frame(ss_c),
+                            mb_per_frame(ss_b),
+                            cnt_per_frame(sy_c),
+                            mb_per_frame(sy_b),
+                            cnt_per_frame(cf_c),
+                            mb_per_frame(cf_b),
+                            cnt_per_frame(rb_c),
+                            mb_per_frame(rb_b),
+                            cnt_per_frame(dedup),
+                            cnt_per_frame(coal),
+                            cnt_per_frame(waw),
+                        );
+                    }
+                }
+            } else {
+                *win = (Some(tick_now), 0);
+            }
             crate::pipeline::save_lists_soon();
             is_black
         }
@@ -14989,6 +16239,8 @@ mod linux {
             let mut width = (desc.width as u32).max(1);
             let mut height = desc.height.max(1);
             let mut over_planes = Vec::with_capacity(over.len());
+            let mut held_planes = Vec::with_capacity(1 + over.len());
+            held_planes.push(texture.clone());
             for plane in over {
                 let pdesc = self.backend.image_desc(plane.image);
                 let Some(pfmt) = swap_format(pdesc.format) else {
@@ -14997,8 +16249,9 @@ mod linux {
                 width = width.max((pdesc.width as u32).max(1));
                 height = height.max(pdesc.height.max(1));
                 over_planes.push((plane.image, pfmt));
+                held_planes.push(plane.clone());
             }
-            self.present_planes(texture.image, width, height, format, &over_planes, frame)
+            self.present_planes(texture.image, width, height, format, &over_planes, &held_planes, frame)
         }
 
         pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
@@ -15055,7 +16308,8 @@ mod linux {
         }
 
         pub(crate) fn new_closed_list(&self) -> BackendResult<HostList> {
-            let cmd = self.backend.create_cmd_list(QueueKind::Graphics, false)?;
+            let cmd = self.backend.create_cmd_list(QueueKind::Graphics, true)?;
+            let _ = self.backend.close_cmd_list(cmd);
             Ok(HostList::new(cmd))
         }
 
@@ -15099,6 +16353,7 @@ mod linux {
         refreshed: FastSet<(usize, usize, usize)>,
         textures_held: FastMap<usize, Arc<crate::resource::HostTexture>>,
         wrote: FastMap<usize, Arc<crate::resource::HostTexture>>,
+        use_class: FastMap<usize, bool>,
         readbacks: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
         texture_backs: Vec<crate::copyback::Back>,
         readback_backs: Vec<crate::copyback::readbacks::Back>,
@@ -15125,6 +16380,7 @@ mod linux {
             self.refreshed.reuse();
             self.textures_held.reuse();
             self.wrote.reuse();
+            self.use_class.reuse();
             self.readbacks.reuse();
             self.texture_backs.reuse();
             self.readback_backs.reuse();
@@ -15164,6 +16420,7 @@ mod linux {
         pub(crate) zones: crate::cardzones::OnList,
         queries: crate::query::OnList,
         id: AtomicU64,
+        last_submit: AtomicU64,
         untouched: AtomicBool,
         ends_at_write: AtomicBool,
         pass_state: AtomicBool,
@@ -15182,6 +16439,7 @@ mod linux {
                 zones: crate::cardzones::OnList::default(),
                 queries: crate::query::OnList::default(),
                 id: AtomicU64::new(fresh_id()),
+                last_submit: AtomicU64::new(0),
                 untouched: AtomicBool::new(true),
                 ends_at_write: AtomicBool::new(false),
                 pass_state: AtomicBool::new(false),
@@ -15192,6 +16450,27 @@ mod linux {
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::new(crate::barriers::Marks::default()),
             }
+        }
+
+        fn note_submitted(&self, fence_val: u64) {
+            self.last_submit.fetch_max(fence_val, Ordering::Release);
+        }
+
+        fn wait_submitted(&self) {
+            let v = self.last_submit.load(Ordering::Acquire);
+            if v > 0
+                && let Some(h) = host()
+                && h.reaped_fence.load(Ordering::Acquire) < v
+            {
+                let wt = Instant::now();
+                h.wait_reaped(v);
+                PROF_WAIT_RESET_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+
+        fn has_dump_or_probe(&self) -> bool {
+            let d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            !d.dump_targets.is_empty() || !d.probe_targets.is_empty() || !d.probe_buffers.is_empty()
         }
 
         pub(crate) fn cmd(&self) -> CmdListHandle {
@@ -15257,6 +16536,7 @@ mod linux {
         }
 
         pub(crate) fn open(&self) {
+            self.wait_submitted();
             if let Some(b) = crate::backend::backend() {
                 let _ = b.open_cmd_list(self.list);
             }
@@ -15269,6 +16549,8 @@ mod linux {
         }
 
         pub(crate) fn reset(&self) {
+            self.wait_submitted();
+            self.last_submit.store(0, Ordering::Relaxed);
             self.deferred.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.zones.reset();
             self.id.store(fresh_id(), Ordering::Relaxed);
@@ -15357,13 +16639,15 @@ mod linux {
             wanted: u32,
         ) -> bool {
             self.untouched.store(false, Ordering::Relaxed);
-            let write = (wanted & !TEXTURE_READ) != 0;
+            let write = (wanted & WRITE_STATES) != 0;
             let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
-            d.textures_held.entry(Arc::as_ptr(copy) as usize).or_insert_with(|| copy.clone());
+            let key = Arc::as_ptr(copy) as usize;
+            d.textures_held.entry(key).or_insert_with(|| copy.clone());
             if write {
                 d.wrote.insert(resource as usize, copy.clone());
             }
-            true
+            let prev = d.use_class.insert(key, write);
+            prev.is_some_and(|was_write| was_write != write)
         }
 
         pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
@@ -15597,107 +16881,44 @@ mod linux {
             }
         }
 
-        fn run_after_submit(&self, backend: &'static dyn HostBackend) {
-            let (writes, backs, texture_backs, readback_backs, gpu_writes, _dyn_slots) = {
-                let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
-                let gpu_writes: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = d
-                    .steps
-                    .iter()
-                    .filter_map(|s| match s {
-                        LinuxStep::GpuWrite(sh, a, l) => Some((sh.clone(), *a, *l)),
-                        _ => None,
-                    })
-                    .collect();
-                (
-                    std::mem::take(&mut d.writes),
-                    d.backs.clone(),
-                    std::mem::take(&mut d.texture_backs),
-                    std::mem::take(&mut d.readback_backs),
-                    gpu_writes,
-                    std::mem::take(&mut d.dyn_slots),
-                )
-            };
-            let (carded, non_carded): (Vec<_>, Vec<_>) =
-                gpu_writes.into_iter().partition(|(sh, _, _)| sh.carded());
-            if !non_carded.is_empty() {
-                let work: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> =
-                    non_carded.iter().map(|(sh, a, l)| (sh.clone(), *a, a.saturating_add(*l))).collect();
-                let found = crate::shadow::find_all(&work);
-                for ((sh, from, to), f) in work.iter().zip(found) {
-                    sh.copy_back_with(*from, to - from, f);
-                    sh.copy_back_done(&[(*from, *to)]);
-                }
+        fn take_for_flight(&self, dst: &mut InFlightSubmit) {
+            let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            dst._held.append(&mut d.held);
+            let dyn_slots = std::mem::take(&mut d.dyn_slots);
+            if !dyn_slots.0.is_empty() {
+                dst._dyn_slots.push(dyn_slots);
             }
-            if !carded.is_empty() {
-                let mut total = 0u64;
-                let mut spans = Vec::with_capacity(carded.len());
-                for (sh, addr, len) in &carded {
-                    if let Some(span) = sh.card_span(*addr, addr.saturating_add(*len))
-                        && span.to > span.from
-                    {
-                        let n = (span.to - span.from) as u64;
-                        spans.push((sh.clone(), *addr, *len, span.from as usize, n as usize, total));
-                        total += n;
-                    } else {
-                        sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+            if !d.copies_held.is_empty() {
+                dst._copies_held.push(std::mem::take(&mut d.copies_held));
+            }
+            if !d.textures_held.is_empty() {
+                dst._textures_held.push(std::mem::take(&mut d.textures_held));
+            }
+            if !d.open_objects.is_empty() {
+                dst._open_objects.push(std::mem::take(&mut d.open_objects));
+            }
+            if !d.wrote.is_empty() {
+                dst._wrote.push(std::mem::take(&mut d.wrote));
+            }
+            d.use_class.reuse();
+            if !d.readbacks.is_empty() {
+                dst._readbacks.push(std::mem::take(&mut d.readbacks));
+            }
+            if !d.entries.is_empty() {
+                dst._entries.push(std::mem::take(&mut d.entries));
+            }
+            dst.backs.append(&mut d.backs);
+            dst.writes.append(&mut d.writes);
+            dst.texture_backs.append(&mut d.texture_backs);
+            dst.readback_backs.append(&mut d.readback_backs);
+            for step in d.steps.drain(..) {
+                match step {
+                    LinuxStep::GpuWrite(sh, a, l) => dst.gpu_writes.push((sh, a, l)),
+                    LinuxStep::Refresh(sh, _, _, _) | LinuxStep::Exact(sh, _, _, _) => {
+                        dst._step_shadows.push(sh);
                     }
+                    LinuxStep::Copy(_, _, _) | LinuxStep::Fill(_, _, _) => {}
                 }
-                if total > 0
-                    && let Some(h) = host()
-                    && let Some(rb) = h.read_back_buffer(MemoryPool::Upload, total)
-                {
-                    if let Ok(cmd) = backend.create_cmd_list(QueueKind::Graphics, true) {
-                        for (sh, _, _, from, n, off) in &spans {
-                            backend.cmd_copy_buffer_region(cmd, rb, *off, sh.buffer, *from as u64, *n as u64);
-                        }
-                        h.submit_and_wait_cmd(cmd);
-                        if let Some(ptr) = backend.buffer_mapped_ptr(rb) {
-                            let mut title = Vec::new();
-                            for (sh, addr, len, from, n, off) in &spans {
-                                // SAFETY: readback buffer is mapped for `total` bytes and GPU copy finished.
-                                let gpu = unsafe { std::slice::from_raw_parts(ptr.add(*off as usize), *n) };
-                                sh.card_merge(*from, gpu, &mut title);
-                                sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                            }
-                        } else {
-                            for (sh, addr, len, _, _, _) in &spans {
-                                sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                            }
-                        }
-                    } else {
-                        for (sh, addr, len, _, _, _) in &spans {
-                            sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                        }
-                    }
-                    h.retire_buffer(rb);
-                } else {
-                    for (sh, addr, len, _, _, _) in &spans {
-                        sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                    }
-                }
-            }
-            for (buf, dst, [row, rows, pitch]) in backs {
-                if let Some(src) = backend.buffer_mapped_ptr(buf.id()) {
-                    let src_pitch = (row + 255) & !255;
-                    for r in 0..rows {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src.add(r * src_pitch),
-                                (dst as *mut u8).add(r * pitch),
-                                row,
-                            );
-                        }
-                    }
-                }
-            }
-            for (dst, what, bytes) in writes {
-                what.write(dst as *mut u8, bytes);
-            }
-            if !texture_backs.is_empty() {
-                crate::copyback::ran(texture_backs);
-            }
-            if !readback_backs.is_empty() {
-                crate::copyback::readbacks::land(readback_backs);
             }
         }
 
@@ -15948,6 +17169,7 @@ mod linux {
 
     impl Drop for HostList {
         fn drop(&mut self) {
+            self.wait_submitted();
             if let Some(b) = crate::backend::backend() {
                 b.destroy_cmd_list(self.list);
             }

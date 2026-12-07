@@ -122,10 +122,10 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    crate::framewaits::reached(this as usize, value);
+    let reached_val = fence.value.fetch_max(value, Ordering::Release).max(value);
+    crate::framewaits::reached(this as usize, reached_val);
     waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
+        let reached = wanted <= reached_val;
         if reached {
             set_event(event);
             #[cfg(feature = "diagnostics")]

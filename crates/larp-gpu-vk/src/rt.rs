@@ -14,6 +14,52 @@ use super::handles::HandleTable;
 use super::resource::{ResourceStore, dxgi_to_vk_format};
 
 const POSTBUILD_RING_SLOTS: u32 = 32768;
+const INLINE_RT_GEOMS: usize = 8;
+
+enum BuiltInputs {
+    Inline {
+        ty: vk::AccelerationStructureTypeKHR,
+        len: usize,
+        geoms: [vk::AccelerationStructureGeometryKHR<'static>; INLINE_RT_GEOMS],
+        ranges: [vk::AccelerationStructureBuildRangeInfoKHR; INLINE_RT_GEOMS],
+        counts: [u32; INLINE_RT_GEOMS],
+    },
+    Heap {
+        ty: vk::AccelerationStructureTypeKHR,
+        geoms: Vec<vk::AccelerationStructureGeometryKHR<'static>>,
+        ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+        counts: Vec<u32>,
+    },
+}
+
+impl BuiltInputs {
+    fn ty(&self) -> vk::AccelerationStructureTypeKHR {
+        match self {
+            Self::Inline { ty, .. } | Self::Heap { ty, .. } => *ty,
+        }
+    }
+
+    fn geoms(&self) -> &[vk::AccelerationStructureGeometryKHR<'static>] {
+        match self {
+            Self::Inline { geoms, len, .. } => &geoms[..*len],
+            Self::Heap { geoms, .. } => geoms.as_slice(),
+        }
+    }
+
+    fn ranges(&self) -> &[vk::AccelerationStructureBuildRangeInfoKHR] {
+        match self {
+            Self::Inline { ranges, len, .. } => &ranges[..*len],
+            Self::Heap { ranges, .. } => ranges.as_slice(),
+        }
+    }
+
+    fn counts(&self) -> &[u32] {
+        match self {
+            Self::Inline { counts, len, .. } => &counts[..*len],
+            Self::Heap { counts, .. } => counts.as_slice(),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct AccelStructEntry {
@@ -146,14 +192,7 @@ fn build_triangle_geometry(
     (geom, range)
 }
 
-fn build_inputs(
-    inputs: &AccelStructInputs,
-) -> (
-    vk::AccelerationStructureTypeKHR,
-    Vec<vk::AccelerationStructureGeometryKHR<'static>>,
-    Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
-    Vec<u32>,
-) {
+fn build_inputs(inputs: &AccelStructInputs) -> BuiltInputs {
     match inputs {
         AccelStructInputs::TopLevel {
             num_instances,
@@ -169,29 +208,56 @@ fn build_inputs(
                 .geometry(vk::AccelerationStructureGeometryDataKHR { instances });
             let range = vk::AccelerationStructureBuildRangeInfoKHR::default()
                 .primitive_count(*num_instances);
-            (
-                vk::AccelerationStructureTypeKHR::TOP_LEVEL,
-                vec![geom],
-                vec![range],
-                vec![*num_instances],
-            )
-        }
-        AccelStructInputs::BottomLevel { geometries } => {
-            let mut geoms = Vec::with_capacity(geometries.len());
-            let mut ranges = Vec::with_capacity(geometries.len());
-            let mut counts = Vec::with_capacity(geometries.len());
-            for g in geometries {
-                let (geom, range) = build_triangle_geometry(g);
-                counts.push(range.primitive_count);
-                geoms.push(geom);
-                ranges.push(range);
-            }
-            (
-                vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+            let mut geoms = [vk::AccelerationStructureGeometryKHR::default(); INLINE_RT_GEOMS];
+            let mut ranges = [vk::AccelerationStructureBuildRangeInfoKHR::default(); INLINE_RT_GEOMS];
+            let mut counts = [0u32; INLINE_RT_GEOMS];
+            geoms[0] = geom;
+            ranges[0] = range;
+            counts[0] = *num_instances;
+            BuiltInputs::Inline {
+                ty: vk::AccelerationStructureTypeKHR::TOP_LEVEL,
+                len: 1,
                 geoms,
                 ranges,
                 counts,
-            )
+            }
+        }
+        AccelStructInputs::BottomLevel { geometries } => {
+            if geometries.len() <= INLINE_RT_GEOMS {
+                let mut geoms = [vk::AccelerationStructureGeometryKHR::default(); INLINE_RT_GEOMS];
+                let mut ranges =
+                    [vk::AccelerationStructureBuildRangeInfoKHR::default(); INLINE_RT_GEOMS];
+                let mut counts = [0u32; INLINE_RT_GEOMS];
+                for (i, g) in geometries.iter().enumerate() {
+                    let (geom, range) = build_triangle_geometry(g);
+                    counts[i] = range.primitive_count;
+                    geoms[i] = geom;
+                    ranges[i] = range;
+                }
+                BuiltInputs::Inline {
+                    ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+                    len: geometries.len(),
+                    geoms,
+                    ranges,
+                    counts,
+                }
+            } else {
+                let mut geoms = Vec::with_capacity(geometries.len());
+                let mut ranges = Vec::with_capacity(geometries.len());
+                let mut counts = Vec::with_capacity(geometries.len());
+                for g in geometries {
+                    let (geom, range) = build_triangle_geometry(g);
+                    counts.push(range.primitive_count);
+                    geoms.push(geom);
+                    ranges.push(range);
+                }
+                BuiltInputs::Heap {
+                    ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+                    geoms,
+                    ranges,
+                    counts,
+                }
+            }
         }
     }
 }
@@ -219,18 +285,18 @@ impl RtManager {
         let ext = self.device.ext_accel_struct.as_ref().ok_or_else(|| {
             BackendError::Unsupported("VK_KHR_acceleration_structure absent".into())
         })?;
-        let (ty, geoms, _, max_prims) = build_inputs(inputs);
+        let built = build_inputs(inputs);
         let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(ty)
+            .ty(built.ty())
             .flags(translate_build_flags(flags))
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(&geoms);
+            .geometries(built.geoms());
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe {
             ext.get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
                 &build_info,
-                &max_prims,
+                built.counts(),
                 &mut sizes,
             );
         }
@@ -329,7 +395,11 @@ impl RtManager {
         let Some(dst_entry) = self.table.get(dst, as_parts) else {
             return;
         };
-        let (ty, geoms, ranges, prim_counts) = build_inputs(inputs);
+        let built = build_inputs(inputs);
+        let ty = built.ty();
+        let geoms = built.geoms();
+        let ranges = built.ranges();
+        let prim_counts = built.counts();
         let requested_flags = translate_build_flags(flags);
         let want_update = (flags & AccelStructBuildFlags::PERFORM_UPDATE.0) != 0;
         let src_entry = src.and_then(|s| self.table.get(s, as_parts));
@@ -341,7 +411,7 @@ impl RtManager {
                         .build_flags
                         .contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE)
                     && se.geom_count == geoms.len() as u32
-                    && se.prim_counts == prim_counts
+                    && se.prim_counts.as_slice() == prim_counts
             });
         let mode = if is_update {
             vk::BuildAccelerationStructureModeKHR::UPDATE
@@ -368,11 +438,11 @@ impl RtManager {
             .mode(mode)
             .src_acceleration_structure(src_handle)
             .dst_acceleration_structure(dst_entry.handle)
-            .geometries(&geoms)
+            .geometries(geoms)
             .scratch_data(vk::DeviceOrHostAddressKHR {
                 device_address: scratch_va,
             });
-        let range_slice: &[vk::AccelerationStructureBuildRangeInfoKHR] = &ranges;
+        let range_slice: &[vk::AccelerationStructureBuildRangeInfoKHR] = ranges;
         unsafe {
             ext.cmd_build_acceleration_structures(
                 cmd,
@@ -385,7 +455,10 @@ impl RtManager {
             e.built = true;
             e.build_flags = vk_flags;
             e.geom_count = geom_count;
-            e.prim_counts = prim_counts;
+            if e.prim_counts.as_slice() != prim_counts {
+                e.prim_counts.clear();
+                e.prim_counts.extend_from_slice(prim_counts);
+            }
         });
         if let Some((post_buf, post_offset)) = postbuild {
             self.emit_postbuild_entry(

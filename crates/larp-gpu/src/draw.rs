@@ -7133,6 +7133,7 @@ mod linux {
     use crate::pipeline::host::{HostPipeline, Stage};
 
     const BDA_CHUNK_BYTES: usize = 4 << 20;
+    const BDA_LOCAL_BYTES: usize = 64 << 10;
     const ZERO_BUF_BYTES: u32 = 65536;
     const EMPTY_ROOT_DESCS: usize = 64;
     const DISPATCH_PART: u32 = 65535;
@@ -7301,30 +7302,82 @@ mod linux {
             }
             Some((ptr, gpu))
         }
+    }
 
-        fn write_val<T: Copy>(&self, list: &HostList, val: &T) -> Option<u64> {
+    struct BdaLocal {
+        list_id: u64,
+        ptr: *mut u8,
+        gpu: u64,
+        used: usize,
+        cap: usize,
+    }
+
+    unsafe impl Send for BdaLocal {}
+
+    impl Default for BdaLocal {
+        fn default() -> Self {
+            Self { list_id: 0, ptr: std::ptr::null_mut(), gpu: 0, used: 0, cap: 0 }
+        }
+    }
+
+    impl BdaLocal {
+        fn clear(&mut self) {
+            self.list_id = 0;
+            self.ptr = std::ptr::null_mut();
+            self.gpu = 0;
+            self.used = 0;
+            self.cap = 0;
+        }
+
+        fn alloc_bytes(&mut self, arena: &BdaArena, list: &HostList, len: usize) -> Option<(*mut u8, u64)> {
+            let aligned = len.max(16).next_multiple_of(16);
+            let list_id = list.id();
+            if self.list_id == list_id && self.used.checked_add(aligned).is_some_and(|end| end <= self.cap) {
+                let off = self.used;
+                self.used += aligned;
+                return Some((unsafe { self.ptr.add(off) }, self.gpu + off as u64));
+            }
+            if aligned > BDA_LOCAL_BYTES / 2 {
+                return arena.alloc_bytes(list, aligned);
+            }
+            let (ptr, gpu) = arena.alloc_bytes(list, BDA_LOCAL_BYTES)?;
+            self.list_id = list_id;
+            self.ptr = ptr;
+            self.gpu = gpu;
+            self.used = aligned;
+            self.cap = BDA_LOCAL_BYTES;
+            Some((ptr, gpu))
+        }
+
+        fn write_val<T: Copy>(&mut self, arena: &BdaArena, list: &HostList, val: &T) -> Option<u64> {
             let _t = DumpTimer::start(&DUMP_BDA_WRITE_NS);
-            let (ptr, gpu) = self.alloc_bytes(list, size_of::<T>())?;
+            let (ptr, gpu) = self.alloc_bytes(arena, list, size_of::<T>())?;
             unsafe { std::ptr::copy_nonoverlapping(std::ptr::from_ref(val).cast::<u8>(), ptr, size_of::<T>()) };
             Some(gpu)
         }
 
-        fn write_u32_slice(&self, list: &HostList, words: &[u32]) -> Option<BdaBuffer> {
+        fn write_u32_slice(&mut self, arena: &BdaArena, list: &HostList, words: &[u32]) -> Option<BdaBuffer> {
             let bytes = words.len() * 4;
             if bytes == 0 {
-                return Some(self.zero_buf);
+                return Some(arena.zero_buf);
             }
             let _t = DumpTimer::start(&DUMP_BDA_WRITE_NS);
-            let (ptr, gpu) = self.alloc_bytes(list, bytes)?;
+            let (ptr, gpu) = self.alloc_bytes(arena, list, bytes)?;
             unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, bytes) };
             Some(BdaBuffer { addr: gpu, size_bytes: bytes as u32, _pad: 0 })
         }
 
-        fn write_root_table(&self, list: &HostList, header: &StageRootTableHeader, descs: &[BdaBuffer]) -> Option<u64> {
+        fn write_root_table(
+            &mut self,
+            arena: &BdaArena,
+            list: &HostList,
+            header: &StageRootTableHeader,
+            descs: &[BdaBuffer],
+        ) -> Option<u64> {
             let _t = DumpTimer::start(&DUMP_BDA_WRITE_NS);
             let hdr_bytes = size_of::<StageRootTableHeader>();
             let desc_bytes = descs.len() * size_of::<BdaBuffer>();
-            let (ptr, gpu) = self.alloc_bytes(list, hdr_bytes + desc_bytes)?;
+            let (ptr, gpu) = self.alloc_bytes(arena, list, hdr_bytes + desc_bytes)?;
             unsafe {
                 std::ptr::copy_nonoverlapping(std::ptr::from_ref(header).cast::<u8>(), ptr, hdr_bytes);
                 if desc_bytes > 0 {
@@ -7351,6 +7404,12 @@ mod linux {
     static DUMP_REFRESH_CALLS: AtomicU64 = AtomicU64::new(0);
     static DUMP_BDA_WRITE_NS: AtomicU64 = AtomicU64::new(0);
     static DUMP_HEAP_STRUCTURES_NS: AtomicU64 = AtomicU64::new(0);
+    static DUMP_REFRESH_HEAP_NS: AtomicU64 = AtomicU64::new(0);
+    static DUMP_MEMORY_READY_NS: AtomicU64 = AtomicU64::new(0);
+    static DUMP_ROOT_DESCS_NS: AtomicU64 = AtomicU64::new(0);
+    static DUMP_BACKEND_SETTERS_NS: AtomicU64 = AtomicU64::new(0);
+    static DUMP_TABLE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+    static DUMP_TABLE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
     struct DumpTimer(Option<(std::time::Instant, &'static AtomicU64)>);
 
@@ -7392,6 +7451,12 @@ mod linux {
         DUMP_REFRESH_CALLS.store(0, Ordering::Relaxed);
         DUMP_BDA_WRITE_NS.store(0, Ordering::Relaxed);
         DUMP_HEAP_STRUCTURES_NS.store(0, Ordering::Relaxed);
+        DUMP_REFRESH_HEAP_NS.store(0, Ordering::Relaxed);
+        DUMP_MEMORY_READY_NS.store(0, Ordering::Relaxed);
+        DUMP_ROOT_DESCS_NS.store(0, Ordering::Relaxed);
+        DUMP_BACKEND_SETTERS_NS.store(0, Ordering::Relaxed);
+        DUMP_TABLE_CACHE_HITS.store(0, Ordering::Relaxed);
+        DUMP_TABLE_CACHE_MISSES.store(0, Ordering::Relaxed);
     }
 
     pub(crate) fn log_dump_cpu_stats(frame: u64) {
@@ -7407,6 +7472,12 @@ mod linux {
         let refresh_calls = DUMP_REFRESH_CALLS.load(Ordering::Relaxed);
         let bda_ns = DUMP_BDA_WRITE_NS.load(Ordering::Relaxed);
         let heap_struct_ns = DUMP_HEAP_STRUCTURES_NS.load(Ordering::Relaxed);
+        let refresh_heap_ns = DUMP_REFRESH_HEAP_NS.load(Ordering::Relaxed);
+        let memory_ready_ns = DUMP_MEMORY_READY_NS.load(Ordering::Relaxed);
+        let root_descs_ns = DUMP_ROOT_DESCS_NS.load(Ordering::Relaxed);
+        let backend_setters_ns = DUMP_BACKEND_SETTERS_NS.load(Ordering::Relaxed);
+        let table_cache_hits = DUMP_TABLE_CACHE_HITS.load(Ordering::Relaxed);
+        let table_cache_misses = DUMP_TABLE_CACHE_MISSES.load(Ordering::Relaxed);
         tracing::info!(
             frame,
             bind_total_ms = format_args!("{:.3}", bind_ns as f64 / 1e6),
@@ -7421,6 +7492,12 @@ mod linux {
             refresh_calls,
             bda_write_ms = format_args!("{:.3}", bda_ns as f64 / 1e6),
             heap_structures_ms = format_args!("{:.3}", heap_struct_ns as f64 / 1e6),
+            refresh_heap_ms = format_args!("{:.3}", refresh_heap_ns as f64 / 1e6),
+            memory_ready_ms = format_args!("{:.3}", memory_ready_ns as f64 / 1e6),
+            root_descs_ms = format_args!("{:.3}", root_descs_ns as f64 / 1e6),
+            backend_setters_ms = format_args!("{:.3}", backend_setters_ns as f64 / 1e6),
+            table_cache_hits,
+            table_cache_misses,
             "draw: dumped frame CPU breakdown"
         );
     }
@@ -7542,6 +7619,16 @@ mod linux {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct TableCacheKey {
+        heap_key: usize,
+        first: u32,
+        stores: bool,
+        allow_heap_inline: bool,
+        described_key: u64,
+        write_seq: u64,
+    }
+
     #[derive(Default)]
     pub(crate) struct State {
         pipeline: usize,
@@ -7570,14 +7657,32 @@ mod linux {
         overflow_slots: crate::host::FastMap<(usize, u32, u64), u32>,
         half_twin_slots: crate::host::FastMap<(usize, u32, u64), u32>,
         cbv_slots: crate::host::FastMap<(usize, u64, u32), u32>,
+        tlas_slots: crate::host::FastMap<(usize, u64), u32>,
+        seen_refresh_ro: crate::host::FastSet<u64>,
+        seen_refresh_rw: crate::host::FastSet<u64>,
+        seen_refresh_list_id: u64,
+        seen_refresh_seq: u64,
+        built_tables: crate::host::FastMap<TableCacheKey, (u32, u32)>,
+        built_table_words: Vec<u32>,
+        built_table_ended: u64,
+        built_table_opened: u64,
+        built_table_host_inval: u64,
+        fill_gen: u64,
+        table_fill_gens: crate::host::FastMap<u64, u64>,
+        failed_mirrors: crate::host::FastSet<(usize, u32, u64)>,
+        bda_local: BdaLocal,
         table_described: [Vec<(u64, crate::tablefill::Described)>; 2],
         memo: LinuxMemo,
         scratch_table_words: Vec<u32>,
         scratch_tf_entries: Vec<u32>,
+        scratch_seen_k: Vec<u32>,
+        scratch_addresses: Vec<u64>,
+        scratch_constants: Vec<u32>,
         scratch_ud: Vec<u32>,
         scratch_descs: Vec<BdaBuffer>,
         scratch_vb_views: Vec<VertexBufferView>,
         scratch_stage_made: Vec<Vec<(u8, u32)>>,
+        scratch_heap_shadows: Vec<(std::sync::Arc<crate::shadow::Shadow>, bool)>,
         upload_blocks: Vec<UploadBlock>,
         group_base: u32,
     }
@@ -7593,11 +7698,28 @@ mod linux {
             self.pipeline
         }
 
+        fn clear_built_tables(&mut self) {
+            self.built_tables.clear();
+            self.built_table_words.clear();
+        }
+
         pub(crate) fn tables_done(&mut self) {
             self.overflow_slots.clear();
             self.half_twin_slots.clear();
             self.cbv_slots.clear();
+            self.tlas_slots.clear();
+            self.seen_refresh_ro.clear();
+            self.seen_refresh_rw.clear();
+            self.seen_refresh_list_id = 0;
+            self.seen_refresh_seq = 0;
+            self.clear_built_tables();
+            self.built_table_ended = 0;
+            self.built_table_opened = 0;
+            self.built_table_host_inval = 0;
+            self.failed_mirrors.clear();
+            self.bda_local.clear();
             self.memo.clear();
+            self.scratch_heap_shadows.clear();
         }
 
         pub(crate) fn reset(&mut self, pipeline: This) {
@@ -7613,6 +7735,7 @@ mod linux {
             self.compute_roots.clear();
             self.table_described[0].clear();
             self.table_described[1].clear();
+            self.table_fill_gens.clear();
             self.vertex_buffers.clear();
             self.index_buffer = None;
             self.targets.clear();
@@ -7659,6 +7782,7 @@ mod linux {
         pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
             if len > 0 {
                 self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+                self.clear_built_tables();
             }
         }
 
@@ -7705,9 +7829,14 @@ mod linux {
         }
 
         pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-            self.heaps = [0; 2];
+            let mut next = [0usize; 2];
             for (i, &h) in heaps.iter().take(2).enumerate() {
-                self.heaps[i] = h as usize;
+                next[i] = h as usize;
+            }
+            if self.heaps != next {
+                self.clear_built_tables();
+                self.built_table_host_inval = 0;
+                self.heaps = next;
             }
             self.bound_heaps = false;
         }
@@ -7724,6 +7853,11 @@ mod linux {
             }
             let at = &mut desc_slots[idx];
             if let Some(layout) = crate::tablefill::noted(handle) {
+                self.fill_gen = self.fill_gen.wrapping_add(1);
+                if self.fill_gen == 0 {
+                    self.fill_gen = 1;
+                }
+                self.table_fill_gens.insert(handle, self.fill_gen);
                 *at = (handle, crate::tablefill::Described::Transient(layout));
             } else if at.0 != handle || at.1 == crate::tablefill::Described::None {
                 *at = (handle, crate::tablefill::unfilled(handle));
@@ -7800,7 +7934,7 @@ mod linux {
             self.depth_state = DEPTH_WRITE;
             let Some(backend) = crate::backend::backend() else { return };
             const NULL_IMG: larp_gpu_abi::ImageId = larp_gpu_abi::ImageId::from_parts(u32::MAX, u32::MAX);
-            let mut colors = Vec::with_capacity(self.targets.len());
+            self.target_views.clear();
             let mut active = 0usize;
             for (i, &h) in self.targets.iter().enumerate() {
                 if let Some((img, desc)) = crate::descriptor::host_rtv(h) {
@@ -7809,13 +7943,13 @@ mod linux {
                     {
                         self.target_resources.push(record.resource as usize);
                     }
-                    colors.push((img, desc));
+                    self.target_views.push((img, desc));
                     active = i + 1;
                 } else {
-                    colors.push((NULL_IMG, larp_gpu_abi::RtvDesc::default()));
+                    self.target_views.push((NULL_IMG, larp_gpu_abi::RtvDesc::default()));
                 }
             }
-            colors.truncate(active);
+            self.target_views.truncate(active);
             let depth = if self.depth != 0 {
                 if let Some(record) = crate::descriptor::dsv_record(self.depth)
                     && let Some(image) = crate::resource::host_resource(record.resource)
@@ -7830,7 +7964,6 @@ mod linux {
             } else {
                 None
             };
-            self.target_views = colors;
             self.depth_view = depth;
             backend.cmd_set_render_targets(list.list, &self.target_views, self.depth_view);
             if crate::capture::dump_frame_active() {
@@ -7877,6 +8010,10 @@ mod linux {
         pub(crate) fn host_compute_lost(&mut self) {
             self.bound_pipeline = None;
             self.bound_heaps = false;
+            self.seen_refresh_ro.clear();
+            self.seen_refresh_rw.clear();
+            self.clear_built_tables();
+            self.failed_mirrors.clear();
         }
 
         pub(crate) fn replay(&mut self, list: &HostList) {
@@ -7889,6 +8026,17 @@ mod linux {
         }
 
         pub(crate) fn after_foreign(&mut self, list: &HostList) {
+            self.tlas_slots.clear();
+            self.seen_refresh_ro.clear();
+            self.seen_refresh_rw.clear();
+            self.seen_refresh_list_id = 0;
+            self.seen_refresh_seq = 0;
+            self.clear_built_tables();
+            self.built_table_ended = 0;
+            self.built_table_opened = 0;
+            self.built_table_host_inval = 0;
+            self.failed_mirrors.clear();
+            self.bda_local.clear();
             self.set_again(list);
         }
 
@@ -8019,10 +8167,12 @@ mod linux {
             if kind == USER_VIEW_ADDRESS { address as u32 } else { (address >> 32) as u32 }
         }
 
-        fn memory_ready(&self, list: &HostList, compute: bool, writes: bool) -> Option<crate::memory::Ready> {
+        fn memory_ready(&mut self, list: &HostList, compute: bool, writes: bool) -> Option<crate::memory::Ready> {
             let heap = self.view_heap()?.host()?;
-            let mut addresses = Vec::new();
-            let mut constants = Vec::new();
+            let mut addresses = std::mem::take(&mut self.scratch_addresses);
+            let mut constants = std::mem::take(&mut self.scratch_constants);
+            addresses.clear();
+            constants.clear();
             for root in self.roots_ref(compute) {
                 match root {
                     Root::View(addr, _) if *addr != 0 => addresses.push(*addr),
@@ -8030,26 +8180,46 @@ mod linux {
                     _ => {}
                 }
             }
-            crate::memory::ready(list, heap, &addresses, &constants, writes)
+            let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
+            self.scratch_addresses = addresses;
+            self.scratch_constants = constants;
+            ready
         }
 
-        fn refresh_view(&mut self, list: &HostList, view: &crate::descriptor::View, stores: bool) {
+        fn refresh_view(&mut self, list: &HostList, key: u64, view: &crate::descriptor::View, stores: bool) -> bool {
+            use crate::descriptor::View;
+            match view {
+                View::Sampler(_)
+                | View::ConsoleSampler(_)
+                | View::Constant(0, _)
+                | View::Constant(_, 0)
+                | View::Shader(0, _)
+                | View::Unordered(0, _, _) => return true,
+                _ => {}
+            }
+            if key != 0 {
+                if self.seen_refresh_rw.contains(&key) {
+                    return true;
+                }
+                if !stores && self.seen_refresh_ro.contains(&key) {
+                    return true;
+                }
+            }
             let _t = DumpTimer::start(&DUMP_REFRESH_VIEW_NS);
             if _t.0.is_some() {
                 DUMP_REFRESH_CALLS.fetch_add(1, Ordering::Relaxed);
             }
-            use crate::descriptor::View;
-            match view {
-                View::Constant(addr, size) if *addr != 0 && *size != 0 => {
-                    if let Some(s) = self.memo.find(*addr, u64::from(*size)) {
-                        let len = u64::from(*size).min(s.left(*addr));
-                        if len > 0 {
-                            s.refresh(list, *addr, len, Ask::sized(Who::TableCbv, len));
-                        }
+            if let View::Constant(addr, size) = view {
+                if let Some(s) = self.memo.find(*addr, u64::from(*size)) {
+                    let len = u64::from(*size).min(s.left(*addr));
+                    if len > 0 {
+                        s.refresh(list, *addr, len, Ask::sized(Who::TableCbv, len));
                     }
-                    return;
                 }
-                _ => {}
+                if key != 0 {
+                    self.seen_refresh_rw.insert(key);
+                }
+                return key != 0;
             }
             if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {
                 let uav = matches!(view, View::Unordered(..) | View::Placed(true, ..));
@@ -8062,10 +8232,18 @@ mod linux {
                 if uav && stores {
                     shadow.gpu_writes(list, addr, len);
                 }
-                return;
+                if key != 0 {
+                    if !uav || stores {
+                        self.seen_refresh_rw.insert(key);
+                    } else {
+                        self.seen_refresh_ro.insert(key);
+                    }
+                }
+                return key != 0;
             }
             let placed = crate::descriptor::host::placed_texture(view);
             let shown = placed.as_ref().unwrap_or(view);
+            let mut cacheable = false;
             match shown {
                 View::Shader(r, _) if *r != 0 => {
                     let this = *r as This;
@@ -8075,6 +8253,7 @@ mod linux {
                     }
                     if let Some(copy) = &side.copy {
                         list.uses(this, copy, 0x40 | 0x80);
+                        cacheable = side.alias.is_none();
                     }
                 }
                 View::Unordered(r, _, desc_words) if *r != 0 => {
@@ -8085,11 +8264,31 @@ mod linux {
                         if let Some(twin) = &side.twin {
                             list.holds_twin(twin);
                             crate::descriptor::host::mark_twin_uav_written(twin, desc_words.as_ref());
+                        } else {
+                            cacheable = true;
                         }
                     }
                 }
+                View::Placed(unordered, resource, _) => {
+                    if resource[0] == 1 {
+                        if key != 0 {
+                            if !*unordered || stores {
+                                self.seen_refresh_rw.insert(key);
+                            } else {
+                                self.seen_refresh_ro.insert(key);
+                            }
+                        }
+                        return key != 0;
+                    }
+                    cacheable = crate::texevents::takes(view);
+                }
                 _ => {}
             }
+            if key != 0 && cacheable {
+                self.seen_refresh_rw.insert(key);
+                return true;
+            }
+            false
         }
 
         fn mirror_pending_heap_buffers(&mut self, list: &HostList, stores: bool) {
@@ -8102,7 +8301,8 @@ mod linux {
                 if let Some(h) = vh.handle(slot)
                     && let Some(view) = mirror_timed(host, slot, h)
                 {
-                    self.refresh_view(list, &view, stores);
+                    let key = host.made_key(slot);
+                    let _ = self.refresh_view(list, key, &view, stores);
                 }
             }
         }
@@ -8110,40 +8310,41 @@ mod linux {
         fn refresh_heap_buffers(&mut self, list: &HostList, stores: bool) {
             let Some(vh) = self.view_heap() else { return };
             let Some(host) = vh.host() else { return };
-            static FRAME_RO: AtomicU64 = AtomicU64::new(0);
-            static FRAME_RW: AtomicU64 = AtomicU64::new(0);
+            self.mirror_pending_heap_buffers(list, stores);
             let frame = crate::frame::current().saturating_add(1);
-            let gate = if stores { &FRAME_RW } else { &FRAME_RO };
-            if gate.swap(frame, Ordering::AcqRel) == frame {
-                self.mirror_pending_heap_buffers(list, stores);
+            if !host.claim_frame_refresh(frame, stores) {
                 return;
             }
-            if host.has_buffer_changes() {
-                for slot in host.buffer_changes() {
-                    if let Some(h) = vh.handle(slot) {
-                        let _ = mirror_timed(host, slot, h);
+            let mut scratch = std::mem::take(&mut self.scratch_heap_shadows);
+            host.active_buffer_shadows_access(&mut scratch);
+            static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<u64, u64>>> = std::sync::Mutex::new(None);
+            for (shadow, has_uav) in &scratch {
+                let (start, len) = shadow.span();
+                if len == 0 {
+                    continue;
+                }
+                let skip_refresh = if shadow.unwatched() {
+                    let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+                    let whole = whole_guard.get_or_insert_with(Default::default);
+                    let id = shadow.id();
+                    if whole.get(&id).is_some_and(|&last| frame <= last) {
+                        true
+                    } else {
+                        whole.insert(id, frame);
+                        false
                     }
+                } else {
+                    false
+                };
+                if !skip_refresh {
+                    shadow.refresh(list, start, len, Ask::sizeless(Who::HeapViews));
+                }
+                if stores && *has_uav {
+                    shadow.gpu_writes(list, start, len);
                 }
             }
-            static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-            let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-            let whole = whole_guard.get_or_insert_with(Default::default);
-            for slot in host.buffer_slots() {
-                if let Some(h) = vh.handle(slot)
-                    && let Some(view) = mirror_timed(host, slot, h)
-                {
-                    if let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(&view)
-                        && shadow.unwatched()
-                    {
-                        let key = shadow.id() as usize;
-                        if whole.get(&key).is_some_and(|&last| frame <= last) {
-                            continue;
-                        }
-                        whole.insert(key, frame);
-                    }
-                    self.refresh_view(list, &view, stores);
-                }
-            }
+            scratch.clear();
+            self.scratch_heap_shadows = scratch;
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -8159,11 +8360,11 @@ mod linux {
             addr: u64,
             size: u32,
             allow_heap_inline: bool,
-        ) -> u32 {
+        ) -> (u32, bool) {
             let _t = DumpTimer::start(&DUMP_RESOLVE_CBV_NS);
             let dumping = _t.0.is_some();
             if addr < 0x10000 || size == 0 {
-                return host.title_null();
+                return (host.title_null(), true);
             }
             if !self.in_upload_block(addr) {
                 if allow_heap_inline
@@ -8174,7 +8375,7 @@ mod linux {
                         DUMP_CBV_PATH_A.fetch_add(1, Ordering::Relaxed);
                     }
                     fed.refresh(list, addr, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-                    return larp_shader::emit::CONSTANTS_IN_HEAP | units;
+                    return (larp_shader::emit::CONSTANTS_IN_HEAP | units, true);
                 }
                 if let Some(shadow) = self.memo.find(addr, u64::from(size)) {
                     if allow_heap_inline
@@ -8185,7 +8386,7 @@ mod linux {
                             DUMP_CBV_PATH_A.fetch_add(1, Ordering::Relaxed);
                         }
                         shadow.refresh(list, addr, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-                        return larp_shader::emit::CONSTANTS_IN_HEAP | units;
+                        return (larp_shader::emit::CONSTANTS_IN_HEAP | units, true);
                     }
                     if shadow.gpu(addr).is_multiple_of(16) {
                         if dumping {
@@ -8197,14 +8398,21 @@ mod linux {
                         }
                         if dst_slot < host.count() {
                             if host.made_key(dst_slot) != key || key == 0 {
-                                let _ = mirror_timed(host, dst_slot, h);
+                                if key == 0 || !self.failed_mirrors.contains(&(heap_key, dst_slot, key)) {
+                                    let mirrored = mirror_timed(host, dst_slot, h);
+                                    if key != 0
+                                        && (mirrored.is_none() || (host.made_key(dst_slot) == 0 && !host.keeps(dst_slot)))
+                                    {
+                                        self.failed_mirrors.insert((heap_key, dst_slot, key));
+                                    }
+                                }
                             }
-                            return dst_slot;
+                            return (dst_slot, true);
                         }
                         if key != 0
                             && let Some(&cached) = self.overflow_slots.get(&(heap_key, dst_slot, key))
                         {
-                            return cached;
+                            return (cached, true);
                         }
                         if let Some(dyn_slot) = host.dynamic(1) {
                             let view = crate::descriptor::View::Constant(addr, size);
@@ -8213,9 +8421,9 @@ mod linux {
                             if key != 0 && reusable {
                                 self.overflow_slots.insert((heap_key, dst_slot, key), dyn_slot);
                             }
-                            return dyn_slot;
+                            return (dyn_slot, reusable);
                         }
-                        return host.title_null();
+                        return (host.title_null(), false);
                     }
                 }
             }
@@ -8223,11 +8431,11 @@ mod linux {
                 DUMP_CBV_PATH_C.fetch_add(1, Ordering::Relaxed);
             }
             if let Some(&cached) = self.cbv_slots.get(&(heap_key, addr, size)) {
-                return cached;
+                return (cached, true);
             }
             let bytes = size.min(64 << 10).next_multiple_of(256).max(256);
-            let Some((ptr, gpu)) = arena.alloc_bytes(list, bytes as usize) else {
-                return host.title_null();
+            let Some((ptr, gpu)) = self.bda_local.alloc_bytes(arena, list, bytes as usize) else {
+                return (host.title_null(), false);
             };
             let copy_len = usize::min(size as usize, bytes as usize);
             let ok = unsafe {
@@ -8236,16 +8444,16 @@ mod linux {
                 crate::host::read_into(addr as *const u8, dst)
             };
             if !ok {
-                return host.title_null();
+                return (host.title_null(), false);
             }
             list.defer_fill(ptr, addr as *const u8, copy_len, crate::host::StepFrom::FillTable);
             let Some(dyn_slot) = host.dynamic(1) else {
-                return host.title_null();
+                return (host.title_null(), false);
             };
             host.write_cbv_at(dyn_slot, gpu, bytes);
             list.hold_dyn_slot(heap_key, dyn_slot);
             self.cbv_slots.insert((heap_key, addr, size), dyn_slot);
-            dyn_slot
+            (dyn_slot, true)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -8260,13 +8468,13 @@ mod linux {
             dst_slot: u32,
             h: u64,
             stores: bool,
-        ) -> u32 {
+        ) -> (u32, bool) {
             let (key, view) = crate::descriptor::view_with_key(h);
             let Some(view) = view else {
                 if dst_slot < host.count() && host.made_key(dst_slot) != 0 {
                     let _ = mirror_timed(host, dst_slot, h);
                 }
-                return host.title_null();
+                return (host.title_null(), true);
             };
             if let crate::descriptor::View::Constant(addr, size) = view {
                 if addr >= 0x10000 && size > 0 {
@@ -8288,25 +8496,31 @@ mod linux {
                         allow_heap_inline,
                     );
                 }
-                return host.title_null();
+                return (host.title_null(), true);
             }
             let is_structure = crate::descriptor::structure_address(&view).is_some();
             if dst_slot < host.count() {
                 if host.made_key(dst_slot) != key || key == 0 {
-                    let _ = mirror_timed(host, dst_slot, h);
+                    if key == 0 || !self.failed_mirrors.contains(&(heap_key, dst_slot, key)) {
+                        let mirrored = mirror_timed(host, dst_slot, h);
+                        if key != 0 && (mirrored.is_none() || host.made_key(dst_slot) != key) {
+                            self.failed_mirrors.insert((heap_key, dst_slot, key));
+                        }
+                    }
                 }
-                self.refresh_view(list, &view, stores);
+                let ok_refresh = self.refresh_view(list, key, &view, stores);
+                let cacheable = !is_structure && ok_refresh && key != 0;
                 if host.made_key(dst_slot) == 0 && !host.keeps(dst_slot) {
-                    return host.title_null();
+                    return (host.title_null(), cacheable);
                 }
-                return dst_slot;
+                return (dst_slot, cacheable);
             }
-            self.refresh_view(list, &view, stores);
+            let ok_refresh = self.refresh_view(list, key, &view, stores);
             if key != 0
                 && !is_structure
                 && let Some(&cached) = self.overflow_slots.get(&(heap_key, dst_slot, key))
             {
-                return cached;
+                return (cached, ok_refresh);
             }
             if let Some(dyn_slot) = host.dynamic(1) {
                 let reusable = host.make_dynamic_on(list, dyn_slot, h, key, &view);
@@ -8314,9 +8528,9 @@ mod linux {
                 if key != 0 && reusable {
                     self.overflow_slots.insert((heap_key, dst_slot, key), dyn_slot);
                 }
-                dyn_slot
+                (dyn_slot, !is_structure && ok_refresh && key != 0 && reusable)
             } else {
-                host.title_null()
+                (host.title_null(), false)
             }
         }
 
@@ -8332,6 +8546,7 @@ mod linux {
             made: &mut Vec<(u8, u32)>,
         ) {
             let _t = DumpTimer::start(&DUMP_BUILD_STAGE_TABLES_NS);
+            let dumping = _t.0.is_some();
             const LIST_MOST: u32 = 1 << 14;
             let view_heap = self.view_heap();
             let view_host = view_heap.and_then(|h| h.host());
@@ -8353,10 +8568,7 @@ mod linux {
                             .copied()
                             .filter(|&(t, _)| t == table)
                             .map_or(crate::tablefill::Described::None, |(_, d)| d);
-                        let mut tf_entries = std::mem::take(&mut self.scratch_tf_entries);
-                        tf_entries.clear();
-                        let tf_count = crate::tablefill::entries(described, &mut tf_entries);
-                        let mut count = table_plan.named.len() as u32;
+                        let mut min_count = table_plan.named.len() as u32;
                         for idx in &table_plan.indexed {
                             let c = self.user_value(
                                 compute,
@@ -8365,20 +8577,71 @@ mod linux {
                                 idx.constant_dword,
                             );
                             let k = idx.byte_offset.wrapping_add(c << idx.shift) / 32;
-                            count = count.max(k.saturating_add(1));
+                            min_count = min_count.max(k.saturating_add(1));
                         }
                         for &h in &table_plan.halves {
-                            count = count.max(h.saturating_add(1));
+                            min_count = min_count.max(h.saturating_add(1));
                         }
+                        let max_avail = vh.count().saturating_sub(first);
+                        let min_clamped = min_count.min(LIST_MOST).min(max_avail);
+
+                        let cache_key = if table_plan.slot_bits.is_empty() && table_plan.half_dwords.is_empty() {
+                            match described {
+                                crate::tablefill::Described::Transient(layout) if layout != 0 => {
+                                    self.table_fill_gens.get(&table).copied().map(|write_seq| TableCacheKey {
+                                        heap_key,
+                                        first,
+                                        stores,
+                                        allow_heap_inline: !table_plan.every_slot,
+                                        described_key: (1u64 << 63) | layout,
+                                        write_seq,
+                                    })
+                                }
+                                crate::tablefill::Described::Persistent(i) => Some(TableCacheKey {
+                                    heap_key,
+                                    first,
+                                    stores,
+                                    allow_heap_inline: !table_plan.every_slot,
+                                    described_key: u64::from(i),
+                                    write_seq: crate::tablefill::writes(i),
+                                }),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some(key) = cache_key
+                            && let Some(&(c_start, c_len)) = self.built_tables.get(&key)
+                            && min_clamped <= c_len
+                        {
+                            let start_word = table_words.len() as u32;
+                            let s = c_start as usize;
+                            let e = s + c_len as usize;
+                            table_words.extend_from_slice(&self.built_table_words[s..e]);
+                            made.push((slot, start_word << 5));
+                            if dumping {
+                                DUMP_TABLE_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        if dumping {
+                            DUMP_TABLE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+                        }
+
+                        let mut tf_entries = std::mem::take(&mut self.scratch_tf_entries);
+                        tf_entries.clear();
+                        let tf_count = crate::tablefill::entries(described, &mut tf_entries);
+                        let mut count = min_count;
                         if let Some(n) = tf_count {
                             count = count.max(n);
                         } else if table_plan.every_slot || count == 0 {
                             count = count.max(256);
                         }
-                        let max_avail = vh.count().saturating_sub(first);
                         count = count.min(LIST_MOST).min(max_avail);
 
                         let start_word = table_words.len() as u32;
+                        let mut table_cacheable = cache_key.is_some() && tf_count.is_some();
                         if tf_count.is_some() {
                             table_words.resize(start_word as usize + count as usize, host.title_null());
                             for &e in &tf_entries {
@@ -8390,9 +8653,10 @@ mod linux {
                                 let Some(h) = vh.handle(dst_slot) else {
                                     continue;
                                 };
-                                let slot_out = self.resolve_table_slot(
+                                let (slot_out, entry_ok) = self.resolve_table_slot(
                                     list, host, heap_key, arena, table_plan, k, dst_slot, h, stores,
                                 );
+                                table_cacheable &= entry_ok;
                                 table_words[start_word as usize + k as usize] = slot_out;
                             }
                         } else {
@@ -8401,7 +8665,7 @@ mod linux {
                                 let Some(h) = vh.handle(dst_slot) else {
                                     break;
                                 };
-                                let slot_out = self.resolve_table_slot(
+                                let (slot_out, _) = self.resolve_table_slot(
                                     list, host, heap_key, arena, table_plan, k, dst_slot, h, stores,
                                 );
                                 table_words.push(slot_out);
@@ -8411,7 +8675,8 @@ mod linux {
 
                         if !table_plan.half_dwords.is_empty() {
                             crate::halves::add(crate::halves::N::Binds, 1);
-                            let mut seen_k = Vec::new();
+                            let mut seen_k = std::mem::take(&mut self.scratch_seen_k);
+                            seen_k.clear();
                             let mut fresh = false;
                             for &dword in &table_plan.half_dwords {
                                 let k = dword / 8;
@@ -8447,28 +8712,53 @@ mod linux {
                                         None
                                     };
                                     if let Some(dyn_slot) = dyn_slot {
-                                        self.refresh_view(list, &view, stores);
+                                        let _ = self.refresh_view(list, view_key, &view, stores);
                                         if let Some(w) = table_words.get_mut(start_word as usize + k as usize) {
                                             *w = dyn_slot;
                                         }
                                     }
                                 }
                             }
+                            self.scratch_seen_k = seen_k;
+                        }
+
+                        if table_cacheable
+                            && let Some(key) = cache_key
+                            && self.built_table_words.len() < (1 << 20)
+                            && let Ok(c_start) = u32::try_from(self.built_table_words.len())
+                        {
+                            let built_slice = &table_words[start_word as usize..];
+                            if let Ok(c_len) = u32::try_from(built_slice.len()) {
+                                self.built_table_words.extend_from_slice(built_slice);
+                                self.built_tables.insert(key, (c_start, c_len));
+                            }
                         }
 
                         made.push((slot, start_word << 5));
                     } else {
+                        let host_count = host.count();
                         for u in &table_plan.used {
                             let k = u.table_offset_dwords / 8;
                             let dst_slot = first + k;
                             if let Some(h) = vh.handle(dst_slot) {
                                 let (key, view) = crate::descriptor::view_with_key(h);
                                 if let Some(view) = view {
-                                    if host.made_key(dst_slot) != key || key == 0 {
-                                        let _ = mirror_timed(host, dst_slot, h);
+                                    if dst_slot < host_count && (host.made_key(dst_slot) != key || key == 0) {
+                                        if key == 0 || !self.failed_mirrors.contains(&(heap_key, dst_slot, key)) {
+                                            let mirrored = mirror_timed(host, dst_slot, h);
+                                            let failed = mirrored.is_none()
+                                                || if matches!(view, crate::descriptor::View::Constant(..)) {
+                                                    host.made_key(dst_slot) == 0 && !host.keeps(dst_slot)
+                                                } else {
+                                                    host.made_key(dst_slot) != key
+                                                };
+                                            if key != 0 && failed {
+                                                self.failed_mirrors.insert((heap_key, dst_slot, key));
+                                            }
+                                        }
                                     }
-                                    self.refresh_view(list, &view, stores);
-                                } else if host.made_key(dst_slot) != 0 {
+                                    let _ = self.refresh_view(list, key, &view, stores);
+                                } else if dst_slot < host_count && host.made_key(dst_slot) != 0 {
                                     let _ = mirror_timed(host, dst_slot, h);
                                 }
                             }
@@ -8480,11 +8770,26 @@ mod linux {
                     && let Some(shost) = sh.host()
                     && let Some(first) = sh.index(table)
                 {
+                    let sheap_key = std::ptr::from_ref(sh) as usize;
+                    let sh_count = shost.count();
                     for u in &table_plan.used {
                         let k = u.table_offset_dwords / 4;
                         let dst_slot = first + k;
+                        if dst_slot >= sh_count {
+                            continue;
+                        }
                         if let Some(h) = sh.handle(dst_slot) {
-                            let _ = mirror_timed(shost, dst_slot, h);
+                            let [tag, i, generation] = crate::descriptor::read_record::<3>(h);
+                            let is_view = tag == crate::descriptor::VIEW_TAG;
+                            let key = if is_view { (u64::from(generation) << 32) | u64::from(i) } else { 0 };
+                            if shost.made_key(dst_slot) != key || (is_view && key == 0) {
+                                if key == 0 || !self.failed_mirrors.contains(&(sheap_key, dst_slot, key)) {
+                                    let mirrored = mirror_timed(shost, dst_slot, h);
+                                    if key != 0 && (mirrored.is_none() || shost.made_key(dst_slot) != key) {
+                                        self.failed_mirrors.insert((sheap_key, dst_slot, key));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -8569,18 +8874,36 @@ mod linux {
             if list.pass_state_left() {
                 self.after_foreign(list);
             }
+            let list_id = list.id();
+            let seq = crate::descriptor::stage::seq();
+            let ended = crate::descriptor::ended_count();
+            let opened = crate::bufobj::opened();
+            let host_inval = self.view_heap().and_then(|h| h.host()).map_or(0, |h| h.inval_seq());
+            if list_id != self.seen_refresh_list_id || seq != self.seen_refresh_seq {
+                self.seen_refresh_ro.clear();
+                self.seen_refresh_rw.clear();
+                self.failed_mirrors.clear();
+                self.clear_built_tables();
+                if list_id != self.seen_refresh_list_id {
+                    self.tlas_slots.clear();
+                    self.bda_local.clear();
+                }
+                self.seen_refresh_list_id = list_id;
+                self.seen_refresh_seq = seq;
+                self.built_table_ended = ended;
+                self.built_table_opened = opened;
+                self.built_table_host_inval = host_inval;
+            } else if ended != self.built_table_ended
+                || opened != self.built_table_opened
+                || host_inval != self.built_table_host_inval
+            {
+                self.clear_built_tables();
+                self.built_table_ended = ended;
+                self.built_table_opened = opened;
+                self.built_table_host_inval = host_inval;
+            }
             let Some(backend) = crate::backend::backend() else { return false };
             let Some(arena) = BdaArena::get() else { return false };
-            if self.bound_pipeline != Some(p.id) {
-                backend.cmd_set_pipeline(list.list, p.id);
-                list.note_pipeline(&p.name);
-                self.bound_pipeline = Some(p.id);
-            }
-            if !self.bound_heaps {
-                let (view_h, samp_h) = crate::descriptor::host::bound_heaps(&self.heaps);
-                backend.cmd_set_descriptor_heaps(list.list, view_h, samp_h);
-                self.bound_heaps = true;
-            }
 
             {
                 let _t_hs = DumpTimer::start(&DUMP_HEAP_STRUCTURES_NS);
@@ -8629,175 +8952,240 @@ mod linux {
                     &mut stage_made[si],
                 );
             }
-            if needs_heap_buffers {
-                self.refresh_heap_buffers(list, heap_buffer_stores);
-            } else {
-                self.mirror_pending_heap_buffers(list, any_stores);
+            {
+                let _t_rh = DumpTimer::start(&DUMP_REFRESH_HEAP_NS);
+                if needs_heap_buffers {
+                    self.refresh_heap_buffers(list, heap_buffer_stores);
+                } else {
+                    self.mirror_pending_heap_buffers(list, any_stores);
+                }
             }
 
-            let memory = if needs_memory {
-                self.memory_ready(list, compute, memory_writes)
-            } else {
-                None
-            };
-
-            let to_bda = |opt: Option<(u64, u32)>| -> BdaBuffer {
-                match opt {
-                    Some((addr, size_bytes)) if addr != 0 => BdaBuffer { addr, size_bytes, _pad: 0 },
-                    _ => arena.zero_buf,
+            let memory = {
+                let _t_mr = DumpTimer::start(&DUMP_MEMORY_READY_NS);
+                if needs_memory {
+                    self.memory_ready(list, compute, memory_writes)
+                } else {
+                    None
                 }
             };
-            let view_host = self.view_heap().and_then(|h| h.host());
-            let tables_bda = arena.write_u32_slice(list, &table_words).unwrap_or(arena.zero_buf);
-            self.scratch_table_words = table_words;
-            let globals = GlobalBuffers {
-                tables: tables_bda,
-                shifts: to_bda(view_host.and_then(|h| h.shifts_bda())),
-                memory: to_bda(memory.as_ref().map(|m| (m.directory, larp_shader::emit::MEMORY_PAGES * 8))),
-                strides: to_bda(view_host.and_then(|h| h.strides_bda())),
-                rt_counts: to_bda(crate::rt::counts_bda()),
-                faults: to_bda(memory.as_ref().map(|m| (m.faults, larp_shader::emit::MEMORY_FAULTS * 4))),
-                pool: to_bda(crate::rt::pool_bda()),
-                zero_va: arena.zero_buf.addr,
-                sink_va: arena.sink_va,
-            };
-            let Some(globals_bda) = arena.write_val(list, &globals) else {
-                self.scratch_stage_made = stage_made;
-                return false;
-            };
-            backend.cmd_set_root_cbv(list.list, compute, 0, globals_bda);
 
             let inline_cap = if compute {
                 INLINE_USER_DATA_CS as usize
             } else {
                 INLINE_USER_DATA_GFX as usize
             };
-            let mut bound_stage0 = false;
-            let mut bound_ps = false;
-            let mut ud = std::mem::take(&mut self.scratch_ud);
-            let mut descs = std::mem::take(&mut self.scratch_descs);
+            let mut ud0_buf = [0u32; INLINE_USER_DATA_CS as usize];
+            let mut ud1_buf = [0u32; INLINE_USER_DATA_CS as usize];
+            let mut has_ud0 = false;
+            let mut has_ud1 = false;
+            let mut root1_bda = arena.empty_root_va;
+            let mut root2_bda = if compute { None } else { Some(arena.empty_root_va) };
 
-            for (si, stage) in p.stages.iter().enumerate() {
-                let t = stage.translated();
-                let is_ps = !compute && stage.spv.is_pixel;
-                let made = &stage_made[si];
-
-                let ud_len = stage.spv.user_data_dwords as usize;
-                ud.clear();
-                ud.resize(ud_len, 0);
-                for u in &stage.spv.user_data {
-                    let idx = u.index as usize;
-                    if idx >= ud.len() {
-                        continue;
+            let globals_bda = {
+                let _t_rd = DumpTimer::start(&DUMP_ROOT_DESCS_NS);
+                let to_bda = |opt: Option<(u64, u32)>| -> BdaBuffer {
+                    match opt {
+                        Some((addr, size_bytes)) if addr != 0 => BdaBuffer { addr, size_bytes, _pad: 0 },
+                        _ => arena.zero_buf,
                     }
-                    if let RootType::Other(kind) = u.root {
-                        ud[idx] = self.host_word(compute, kind, u.slot, u.dword, p.samples, memory.as_ref());
-                        continue;
+                };
+                let view_host = self.view_heap().and_then(|h| h.host());
+                let tables_bda = self.bda_local.write_u32_slice(arena, list, &table_words).unwrap_or(arena.zero_buf);
+                self.scratch_table_words = table_words;
+                let globals = GlobalBuffers {
+                    tables: tables_bda,
+                    shifts: to_bda(view_host.and_then(|h| h.shifts_bda())),
+                    memory: to_bda(memory.as_ref().map(|m| (m.directory, larp_shader::emit::MEMORY_PAGES * 8))),
+                    strides: to_bda(view_host.and_then(|h| h.strides_bda())),
+                    rt_counts: to_bda(crate::rt::counts_bda()),
+                    faults: to_bda(memory.as_ref().map(|m| (m.faults, larp_shader::emit::MEMORY_FAULTS * 4))),
+                    pool: to_bda(crate::rt::pool_bda()),
+                    zero_va: arena.zero_buf.addr,
+                    sink_va: arena.sink_va,
+                };
+                let Some(globals_bda) = self.bda_local.write_val(arena, list, &globals) else {
+                    self.scratch_stage_made = stage_made;
+                    return false;
+                };
+
+                let mut bound_ps = false;
+                let mut ud = std::mem::take(&mut self.scratch_ud);
+                let mut descs = std::mem::take(&mut self.scratch_descs);
+
+                for (si, stage) in p.stages.iter().enumerate() {
+                    let t = stage.translated();
+                    let is_ps = !compute && stage.spv.is_pixel;
+                    let made = &stage_made[si];
+
+                    let ud_len = stage.spv.user_data_dwords as usize;
+                    ud.clear();
+                    ud.resize(ud_len, 0);
+                    for u in &stage.spv.user_data {
+                        let idx = u.index as usize;
+                        if idx >= ud.len() {
+                            continue;
+                        }
+                        if let RootType::Other(kind) = u.root {
+                            ud[idx] = self.host_word(compute, kind, u.slot, u.dword, p.samples, memory.as_ref());
+                            continue;
+                        }
+                        let listed = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+                        ud[idx] = match listed {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        };
                     }
-                    let listed = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    ud[idx] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
-                }
 
-                let mut inline_buf = [0u32; INLINE_USER_DATA_CS as usize];
-                let copy_len = ud.len().min(inline_cap);
-                inline_buf[..copy_len].copy_from_slice(&ud[..copy_len]);
-                let ud_param = if is_ps { 1 } else { 0 };
-                backend.cmd_set_root_constants(list.list, compute, ud_param, &inline_buf[..inline_cap], 0);
-
-                let needs_root = stage.spv.uses_bda_user_data
-                    || ud.len() > inline_cap
-                    || stage.spv.rtas_mask != 0
-                    || stage.spv.rt_instances_mask != 0
-                    || !stage.spv.root_bindings.is_empty();
-
-                let root_bda = if needs_root {
-                    let mut header = StageRootTableHeader {
-                        rtas_slots: [0; 4],
-                        instances: [arena.zero_buf; 4],
-                        user_data: arena.zero_buf,
-                    };
-                    if stage.spv.uses_bda_user_data || ud.len() > inline_cap {
-                        header.user_data = arena.write_u32_slice(list, &ud).unwrap_or(arena.zero_buf);
+                    let copy_len = ud.len().min(inline_cap);
+                    if is_ps {
+                        ud1_buf[..inline_cap].fill(0);
+                        ud1_buf[..copy_len].copy_from_slice(&ud[..copy_len]);
+                        has_ud1 = true;
+                    } else {
+                        ud0_buf[..inline_cap].fill(0);
+                        ud0_buf[..copy_len].copy_from_slice(&ud[..copy_len]);
+                        has_ud0 = true;
                     }
-                    let rt_mask = stage.spv.rtas_mask | stage.spv.rt_instances_mask;
-                    if rt_mask != 0 {
-                        for k in 0..4usize {
-                            if (rt_mask & (1u8 << k)) == 0 {
-                                continue;
-                            }
-                            let title = stage.plan.structure_user[k]
-                                .and_then(|(s, d)| self.structure_view_address(compute, s, d));
-                            let Some((tlas_gpu, inst_gpu, inst_size)) =
-                                crate::rt::structure_bda(list, title, &stage.shader.hash, k as u32)
-                            else {
-                                self.scratch_ud = ud;
-                                self.scratch_descs = descs;
-                                self.scratch_stage_made = stage_made;
-                                return false;
-                            };
-                            if (stage.spv.rtas_mask & (1u8 << k)) != 0
-                                && let Some(vh) = self.view_heap()
-                                && let Some(host) = vh.host()
-                                && let Some(dyn_slot) = host.dynamic(1)
-                            {
-                                backend.write_srv_accel_struct(host.handle, dyn_slot, tlas_gpu);
-                                list.hold_dyn_slot(std::ptr::from_ref(vh) as usize, dyn_slot);
-                                header.rtas_slots[k] = dyn_slot;
-                            }
-                            if inst_gpu != 0 {
-                                header.instances[k] =
-                                    BdaBuffer { addr: inst_gpu, size_bytes: inst_size, _pad: 0 };
+
+                    let needs_root = stage.spv.uses_bda_user_data
+                        || ud.len() > inline_cap
+                        || stage.spv.rtas_mask != 0
+                        || stage.spv.rt_instances_mask != 0
+                        || !stage.spv.root_bindings.is_empty();
+
+                    let root_bda = if needs_root {
+                        let mut header = StageRootTableHeader {
+                            rtas_slots: [0; 4],
+                            instances: [arena.zero_buf; 4],
+                            user_data: arena.zero_buf,
+                        };
+                        if stage.spv.uses_bda_user_data || ud.len() > inline_cap {
+                            header.user_data = self.bda_local.write_u32_slice(arena, list, &ud).unwrap_or(arena.zero_buf);
+                        }
+                        let rt_mask = stage.spv.rtas_mask | stage.spv.rt_instances_mask;
+                        if rt_mask != 0 {
+                            for k in 0..4usize {
+                                if (rt_mask & (1u8 << k)) == 0 {
+                                    continue;
+                                }
+                                let title = stage.plan.structure_user[k]
+                                    .and_then(|(s, d)| self.structure_view_address(compute, s, d));
+                                let Some((tlas_gpu, inst_gpu, inst_size)) =
+                                    crate::rt::structure_bda(list, title, &stage.shader.hash, k as u32)
+                                else {
+                                    self.scratch_ud = ud;
+                                    self.scratch_descs = descs;
+                                    self.scratch_stage_made = stage_made;
+                                    return false;
+                                };
+                                if (stage.spv.rtas_mask & (1u8 << k)) != 0 {
+                                    let dyn_slot = if let Some(vh) = self.view_heap()
+                                        && let Some(host) = vh.host()
+                                    {
+                                        let heap_key = std::ptr::from_ref(vh) as usize;
+                                        if let Some(&cached) = self.tlas_slots.get(&(heap_key, tlas_gpu)) {
+                                            Some(cached)
+                                        } else if let Some(ds) = host.dynamic(1) {
+                                            backend.write_srv_accel_struct(host.handle, ds, tlas_gpu);
+                                            list.hold_dyn_slot(heap_key, ds);
+                                            self.tlas_slots.insert((heap_key, tlas_gpu), ds);
+                                            Some(ds)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let Some(dyn_slot) = dyn_slot else {
+                                        static ONCE: std::sync::Once = std::sync::Once::new();
+                                        ONCE.call_once(|| {
+                                            tracing::warn!(
+                                                shader = %stage.shader.hash,
+                                                slot = k,
+                                                "draw/dispatch: dropped, no view heap or dynamic slot for TLAS"
+                                            );
+                                        });
+                                        self.scratch_ud = ud;
+                                        self.scratch_descs = descs;
+                                        self.scratch_stage_made = stage_made;
+                                        return false;
+                                    };
+                                    header.rtas_slots[k] = dyn_slot;
+                                }
+                                if inst_gpu != 0 {
+                                    header.instances[k] =
+                                        BdaBuffer { addr: inst_gpu, size_bytes: inst_size, _pad: 0 };
+                                }
                             }
                         }
+                        descs.clear();
+                        for rb in &stage.spv.root_bindings {
+                            let biased = stage.spv.user_data.iter().any(|u| {
+                                u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS)
+                                    && u.slot == rb.slot
+                            });
+                            descs.push(self.resolve_root_desc(
+                                list,
+                                compute,
+                                rb.kind,
+                                rb.slot,
+                                biased,
+                                t.stores,
+                                arena.zero_buf,
+                            ));
+                        }
+                        self.bda_local.write_root_table(arena, list, &header, &descs).unwrap_or(arena.empty_root_va)
+                    } else {
+                        arena.empty_root_va
+                    };
+
+                    if is_ps {
+                        bound_ps = true;
+                        root2_bda = Some(root_bda);
+                    } else {
+                        root1_bda = root_bda;
                     }
-                    descs.clear();
-                    for rb in &stage.spv.root_bindings {
-                        let biased = stage.spv.user_data.iter().any(|u| {
-                            u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS)
-                                && u.slot == rb.slot
-                        });
-                        descs.push(self.resolve_root_desc(
-                            list,
-                            compute,
-                            rb.kind,
-                            rb.slot,
-                            biased,
-                            t.stores,
-                            arena.zero_buf,
-                        ));
-                    }
-                    arena.write_root_table(list, &header, &descs).unwrap_or(arena.empty_root_va)
-                } else {
-                    arena.empty_root_va
-                };
-
-                let root_param = if is_ps {
-                    bound_ps = true;
-                    2
-                } else {
-                    bound_stage0 = true;
-                    1
-                };
-                backend.cmd_set_root_cbv(list.list, compute, root_param, root_bda);
-            }
-
-            self.scratch_ud = ud;
-            self.scratch_descs = descs;
-            self.scratch_stage_made = stage_made;
-
-            if !bound_stage0 {
-                backend.cmd_set_root_cbv(list.list, compute, 1, arena.empty_root_va);
-            }
-            if !compute && !bound_ps {
-                backend.cmd_set_root_cbv(list.list, false, 2, arena.empty_root_va);
-                if p.quad_stage {
-                    let mut quad_ud = [0u32; INLINE_USER_DATA_GFX as usize];
-                    quad_ud[0] = self.quad_bits(p.samples);
-                    backend.cmd_set_root_constants(list.list, false, 1, &quad_ud, 0);
                 }
+
+                self.scratch_ud = ud;
+                self.scratch_descs = descs;
+                self.scratch_stage_made = stage_made;
+
+                if !compute && !bound_ps && p.quad_stage {
+                    ud1_buf[..inline_cap].fill(0);
+                    ud1_buf[0] = self.quad_bits(p.samples);
+                    has_ud1 = true;
+                }
+                globals_bda
+            };
+
+            {
+                let _t_bs = DumpTimer::start(&DUMP_BACKEND_SETTERS_NS);
+                if !self.bound_heaps {
+                    let (view_h, samp_h) = crate::descriptor::host::bound_heaps(&self.heaps);
+                    backend.cmd_set_descriptor_heaps(list.list, view_h, samp_h);
+                    self.bound_heaps = true;
+                }
+                let pipeline_to_bind = if self.bound_pipeline != Some(p.id) {
+                    list.note_pipeline(&p.name);
+                    self.bound_pipeline = Some(p.id);
+                    Some(p.id)
+                } else {
+                    None
+                };
+                let ud0 = has_ud0.then_some(&ud0_buf[..inline_cap]);
+                let ud1 = has_ud1.then_some(&ud1_buf[..inline_cap]);
+                backend.cmd_bind_draw_state(
+                    list.list,
+                    compute,
+                    pipeline_to_bind,
+                    globals_bda,
+                    root1_bda,
+                    root2_bda,
+                    ud0,
+                    ud1,
+                );
             }
             static PROBE_PBR_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !compute
@@ -9380,10 +9768,20 @@ mod linux {
                 if !crate::indirect::bound_split(list.list, (dst_buf, dst_off), budget_va, (arg_buf, arg_off)) {
                     return false;
                 }
-                backend.cmd_legacy_barriers(
-                    list.list,
-                    &[larp_gpu_abi::LegacyBarrier::Uav { buffer: Some(dst_buf) }],
-                );
+                let split_ready = larp_gpu_abi::BufferBarrier {
+                    sync: [
+                        larp_gpu_abi::BarrierSync::COMPUTE_SHADING.0,
+                        larp_gpu_abi::BarrierSync::EXECUTE_INDIRECT.0,
+                    ],
+                    access: [
+                        larp_gpu_abi::BarrierAccess::UNORDERED_ACCESS.0,
+                        larp_gpu_abi::BarrierAccess::INDIRECT_ARGUMENT.0,
+                    ],
+                    buffer: dst_buf,
+                    offset: dst_off,
+                    size: split_bytes,
+                };
+                backend.cmd_barrier(list.list, &[], &[], &[split_ready]);
                 self.host_compute_lost();
                 let Some(split_sig) = get_sig(2, crate::indirect::PART_BYTES as u32, IndirectKind::Dispatch) else {
                     return false;
@@ -9406,7 +9804,7 @@ mod linux {
                         backend.cmd_set_marker(list.list, &format!("indirect:{} k=2 +{base}", p.name));
                     }
                     let at = dst_off + u64::from(part) * crate::indirect::PART_BYTES;
-                    backend.cmd_execute_indirect(list.list, split_sig, 1, dst_buf, at, None);
+                    backend.cmd_execute_indirect_direct(list.list, split_sig, 1, dst_buf, at, None);
                 }
                 self.group_base = 0;
                 if !uses_bda && dword < INLINE_USER_DATA_CS {
@@ -9461,7 +9859,25 @@ mod linux {
             if crate::host::breadcrumbs_on() {
                 backend.cmd_set_marker(list.list, &format!("indirect:{} k={kind} max={max}", p.name));
             }
-            backend.cmd_execute_indirect(list.list, sig, max, arg_buf, arg_off, count_buf);
+            let direct_compute = kind == 2
+                && max == 1
+                && count.is_none()
+                && p.stages
+                    .first()
+                    .and_then(|s| crate::indirect::bounded(s.shader.hash.as_str()))
+                    .is_some_and(|b| {
+                        matches!(
+                            b,
+                            crate::indirect::Bound::Writer
+                                | crate::indirect::Bound::Screen
+                                | crate::indirect::Bound::Cpu
+                        )
+                    });
+            if direct_compute {
+                backend.cmd_execute_indirect_direct(list.list, sig, max, arg_buf, arg_off, count_buf);
+            } else {
+                backend.cmd_execute_indirect(list.list, sig, max, arg_buf, arg_off, count_buf);
+            }
             if kind == 2 {
                 DISPATCHED.fetch_add(1, Ordering::Relaxed);
             } else {

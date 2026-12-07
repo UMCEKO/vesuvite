@@ -12,6 +12,30 @@ use super::diag::{BreadcrumbTracker, GpuBusyTracker};
 use super::handles::HandleTable;
 use super::instance::VkInstance;
 
+const KHR_MAINTENANCE8_NAME: &CStr = c"VK_KHR_maintenance8";
+const STYPE_MAINTENANCE8_FEATURES_KHR: vk::StructureType = vk::StructureType::from_raw(1000574000);
+
+#[allow(dead_code)]
+#[repr(C)]
+struct PhysicalDeviceMaintenance8FeaturesKHR {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    maintenance8: vk::Bool32,
+}
+
+impl Default for PhysicalDeviceMaintenance8FeaturesKHR {
+    fn default() -> Self {
+        Self {
+            s_type: STYPE_MAINTENANCE8_FEATURES_KHR,
+            p_next: std::ptr::null_mut(),
+            maintenance8: vk::FALSE,
+        }
+    }
+}
+
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDeviceMaintenance8FeaturesKHR {}
+unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDeviceMaintenance8FeaturesKHR {}
+
 pub struct QueueSlot {
     pub family: u32,
     pub index: u32,
@@ -40,6 +64,7 @@ pub struct VkDevice {
     pub has_robustness2: bool,
     pub has_depth_clip: bool,
     pub has_maintenance5: bool,
+    pub has_maintenance8: bool,
     pub has_custom_border: bool,
     pub has_sampler_anisotropy: bool,
     pub has_sampler_filter_minmax: bool,
@@ -99,6 +124,7 @@ impl VkDevice {
         let has_unused_attachments =
             has_ext(&avail_exts, vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME);
         let has_maintenance5 = has_ext(&avail_exts, vk::KHR_MAINTENANCE5_NAME);
+        let has_maintenance8 = has_ext(&avail_exts, KHR_MAINTENANCE8_NAME);
         let has_custom_border = has_ext(&avail_exts, vk::EXT_CUSTOM_BORDER_COLOR_NAME);
         let has_image_2d_of_3d = has_ext(&avail_exts, vk::EXT_IMAGE_2D_VIEW_OF_3D_NAME);
         let has_interlock = has_ext(&avail_exts, vk::EXT_FRAGMENT_SHADER_INTERLOCK_NAME);
@@ -176,7 +202,7 @@ impl VkDevice {
                 all_ext_names.push(cs);
             }
         }
-        let ext_ptrs: Vec<*const std::ffi::c_char> =
+        let mut ext_ptrs: Vec<*const std::ffi::c_char> =
             all_ext_names.iter().map(|s| s.as_ptr()).collect();
 
         let queue_families =
@@ -241,6 +267,7 @@ impl VkDevice {
         let mut q_unused_att =
             vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
         let mut q_maint5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+        let mut q_maint8 = PhysicalDeviceMaintenance8FeaturesKHR::default();
         let mut q_custom_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
         let mut q_img2d3d = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default();
         let mut q_interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
@@ -287,6 +314,9 @@ impl VkDevice {
             }
             if has_maintenance5 {
                 q_features = q_features.push_next(&mut q_maint5);
+            }
+            if has_maintenance8 {
+                q_features = q_features.push_next(&mut q_maint8);
             }
             if has_custom_border {
                 q_features = q_features.push_next(&mut q_custom_border);
@@ -529,6 +559,17 @@ impl VkDevice {
         let robustness2_null_desc = has_robustness2 && e_robust2.null_descriptor == vk::TRUE;
         let depth_clip_enabled = has_depth_clip && e_depth_clip.depth_clip_enable == vk::TRUE;
         let maintenance5_enabled = has_maintenance5 && e_maint5.maintenance5 == vk::TRUE;
+        let want_maint8 = std::env::var("LARP_VK_MAINT8")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let maintenance8_enabled = want_maint8 && has_maintenance8 && q_maint8.maintenance8 != 0;
+        let mut e_maint8 = PhysicalDeviceMaintenance8FeaturesKHR {
+            maintenance8: vk::TRUE,
+            ..Default::default()
+        };
+        if maintenance8_enabled && !all_ext_names.contains(&KHR_MAINTENANCE8_NAME) {
+            ext_ptrs.push(KHR_MAINTENANCE8_NAME.as_ptr());
+        }
         let sampler_anisotropy_enabled = e_core.sampler_anisotropy == vk::TRUE;
         let sampler_filter_minmax_enabled = e_vk12.sampler_filter_minmax == vk::TRUE;
         let host_query_reset_enabled = e_vk12.host_query_reset == vk::TRUE;
@@ -614,10 +655,13 @@ impl VkDevice {
             enabled_features2 = enabled_features2.push_next(&mut e_device_fault);
         }
 
-        let create_info = vk::DeviceCreateInfo::default()
+        let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
             .enabled_extension_names(&ext_ptrs)
             .push_next(&mut enabled_features2);
+        if maintenance8_enabled {
+            create_info = create_info.push_next(&mut e_maint8);
+        }
 
         let raw = unsafe { vk_inst.create_device(pdevice, &create_info, None) }
             .map_err(|e| vk_err("vkCreateDevice", e))?;
@@ -800,6 +844,7 @@ impl VkDevice {
             has_robustness2: robustness2_null_desc,
             has_depth_clip: depth_clip_enabled,
             has_maintenance5: maintenance5_enabled,
+            has_maintenance8: maintenance8_enabled,
             has_custom_border: custom_border_enabled,
             has_sampler_anisotropy: sampler_anisotropy_enabled,
             has_sampler_filter_minmax: sampler_filter_minmax_enabled,
@@ -924,55 +969,107 @@ impl VkDevice {
         bin_waits: &[(vk::Semaphore, vk::PipelineStageFlags2)],
         bin_signals: &[vk::Semaphore],
     ) -> BackendResult<()> {
-        let mut wait_infos = Vec::with_capacity(waits.len() + bin_waits.len());
+        const INLINE_SUBMIT: usize = 16;
+        let wait_total = waits.len() + bin_waits.len();
+        let mut wait_stack = [vk::SemaphoreSubmitInfo::default(); INLINE_SUBMIT];
+        let mut wait_heap = Vec::new();
+        let mut wait_len = 0usize;
+        if wait_total > INLINE_SUBMIT {
+            wait_heap.reserve(wait_total);
+        }
         for &(fence, value) in waits {
             let sem = self
                 .fence_semaphore(fence)
                 .ok_or(BackendError::InvalidHandle("fence"))?;
-            wait_infos.push(
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(sem)
-                    .value(value)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-            );
+            let info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            if wait_total > INLINE_SUBMIT {
+                wait_heap.push(info);
+            } else {
+                wait_stack[wait_len] = info;
+                wait_len += 1;
+            }
         }
         for &(sem, stage) in bin_waits {
-            wait_infos.push(
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(sem)
-                    .stage_mask(stage),
-            );
+            let info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .stage_mask(stage);
+            if wait_total > INLINE_SUBMIT {
+                wait_heap.push(info);
+            } else {
+                wait_stack[wait_len] = info;
+                wait_len += 1;
+            }
         }
+        let wait_slice = if wait_total > INLINE_SUBMIT {
+            wait_heap.as_slice()
+        } else {
+            &wait_stack[..wait_len]
+        };
 
-        let cmd_infos: Vec<vk::CommandBufferSubmitInfo<'_>> = cmd_bufs
-            .iter()
-            .map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb))
-            .collect();
+        let mut cmd_stack = [vk::CommandBufferSubmitInfo::default(); INLINE_SUBMIT];
+        let mut cmd_heap = Vec::new();
+        if cmd_bufs.len() > INLINE_SUBMIT {
+            cmd_heap.reserve(cmd_bufs.len());
+            for &cb in cmd_bufs {
+                cmd_heap.push(vk::CommandBufferSubmitInfo::default().command_buffer(cb));
+            }
+        } else {
+            for (i, &cb) in cmd_bufs.iter().enumerate() {
+                cmd_stack[i] = vk::CommandBufferSubmitInfo::default().command_buffer(cb);
+            }
+        }
+        let cmd_slice = if cmd_bufs.len() > INLINE_SUBMIT {
+            cmd_heap.as_slice()
+        } else {
+            &cmd_stack[..cmd_bufs.len()]
+        };
 
-        let mut signal_infos = Vec::with_capacity(signals.len() + bin_signals.len());
+        let signal_total = signals.len() + bin_signals.len();
+        let mut signal_stack = [vk::SemaphoreSubmitInfo::default(); INLINE_SUBMIT];
+        let mut signal_heap = Vec::new();
+        let mut signal_len = 0usize;
+        if signal_total > INLINE_SUBMIT {
+            signal_heap.reserve(signal_total);
+        }
         for &(fence, value) in signals {
             let sem = self
                 .fence_semaphore(fence)
                 .ok_or(BackendError::InvalidHandle("fence"))?;
-            signal_infos.push(
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(sem)
-                    .value(value)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-            );
+            let info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            if signal_total > INLINE_SUBMIT {
+                signal_heap.push(info);
+            } else {
+                signal_stack[signal_len] = info;
+                signal_len += 1;
+            }
         }
         for &sem in bin_signals {
-            signal_infos.push(
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(sem)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-            );
+            let info = vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            if signal_total > INLINE_SUBMIT {
+                signal_heap.push(info);
+            } else {
+                signal_stack[signal_len] = info;
+                signal_len += 1;
+            }
         }
+        let signal_slice = if signal_total > INLINE_SUBMIT {
+            signal_heap.as_slice()
+        } else {
+            &signal_stack[..signal_len]
+        };
 
         let submit = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&wait_infos)
-            .command_buffer_infos(&cmd_infos)
-            .signal_semaphore_infos(&signal_infos);
+            .wait_semaphore_infos(wait_slice)
+            .command_buffer_infos(cmd_slice)
+            .signal_semaphore_infos(signal_slice);
 
         let slot = self.queue(kind);
         let res = {
@@ -983,6 +1080,7 @@ impl VkDevice {
             Ok(()) => {
                 if !cmd_bufs.is_empty() {
                     self.busy_tracker.on_submit(kind, signals);
+                    crate::prof::inc_submits(cmd_bufs.len() as u64);
                 }
                 Ok(())
             }

@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 use larp_gpu_abi::{
@@ -19,10 +20,33 @@ use super::descriptors::DescriptorManager;
 use super::device::VkDevice;
 use super::handles::HandleTable;
 use super::pipeline::{DynamicGraphicsState, PipelineBindingInfo, PipelineManager};
+use super::prof::{GpuProfiler, StampKind};
 use super::resource::{ResourceStore, VkImageEntry, dxgi_to_vk_format, vk_format_aspect};
 use super::rt::RtManager;
 use super::shaders::InternalShaders;
 use super::timing::TimingManager;
+
+const MAX_RECYCLED_CMD_POOLS: usize = 32;
+const MAX_RECYCLED_INIT_POOLS: usize = 16;
+
+const CLAMP_BIT_DRAW: u8 = 1;
+const CLAMP_BIT_INDEXED: u8 = 2;
+const CLAMP_BIT_DISPATCH: u8 = 4;
+const CLAMP_BIT_MESH: u8 = 8;
+
+fn clamp_indirect_mask() -> u8 {
+    static MASK: OnceLock<u8> = OnceLock::new();
+    *MASK.get_or_init(|| match std::env::var("LARP_CLAMP_INDIRECT").as_deref() {
+        Ok("0" | "none") => 0,
+        Ok("1" | "all") => 0xF,
+        Ok("dispatch") => CLAMP_BIT_DISPATCH,
+        Ok("draw") => CLAMP_BIT_DRAW | CLAMP_BIT_INDEXED,
+        Ok("mesh") => CLAMP_BIT_MESH,
+        Ok("no_mesh") => CLAMP_BIT_DRAW | CLAMP_BIT_INDEXED | CLAMP_BIT_DISPATCH,
+        Ok("no_gfx") => CLAMP_BIT_DISPATCH,
+        _ => CLAMP_BIT_DISPATCH,
+    })
+}
 
 struct CmdListSlot {
     queue: QueueKind,
@@ -30,13 +54,18 @@ struct CmdListSlot {
     buf: vk::CommandBuffer,
     is_open: bool,
     rendering_active: bool,
+    active_render_extent: vk::Extent2D,
+    active_render_layers: u32,
     render_targets: Vec<(ImageId, RtvDesc)>,
     depth_target: Option<(ImageId, DsvDesc)>,
     bound_gfx: Option<PipelineBindingInfo>,
+    bound_gfx_handle: Option<PipelineId>,
     bound_compute: Option<PipelineBindingInfo>,
+    bound_compute_handle: Option<PipelineId>,
     last_dyn_state: Option<DynamicGraphicsState>,
-    set0_bound_gfx: bool,
-    set0_bound_compute: bool,
+    primitive_restart_enabled: Option<bool>,
+    bound_set0_gfx: vk::DescriptorSet,
+    bound_set0_compute: vk::DescriptorSet,
     gfx_push: PushConstantsGraphics,
     compute_push: PushConstantsCompute,
     gfx_push_dirty: bool,
@@ -59,6 +88,12 @@ struct CmdListSlot {
     dispatch_budget: Option<BufferId>,
     dispatch_budget_zeroed: bool,
     retired_buffers: Vec<BufferId>,
+    last_submit: Option<(FenceHandle, u64)>,
+    scratch_mem_barriers: Vec<vk::MemoryBarrier2<'static>>,
+    scratch_img_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    scratch_buf_barriers: Vec<vk::BufferMemoryBarrier2<'static>>,
+    cmd_scope: Option<u32>,
+    rp_scope: Option<(u32, u32, u32)>,
 }
 
 unsafe impl Send for CmdListSlot {}
@@ -66,10 +101,13 @@ unsafe impl Send for CmdListSlot {}
 impl CmdListSlot {
     fn invalidate_bindings(&mut self) {
         self.bound_gfx = None;
+        self.bound_gfx_handle = None;
         self.bound_compute = None;
+        self.bound_compute_handle = None;
         self.last_dyn_state = None;
-        self.set0_bound_gfx = false;
-        self.set0_bound_compute = false;
+        self.primitive_restart_enabled = None;
+        self.bound_set0_gfx = vk::DescriptorSet::null();
+        self.bound_set0_compute = vk::DescriptorSet::null();
         self.gfx_push_dirty = true;
         self.compute_push_dirty = true;
         self.vp_dirty = true;
@@ -79,6 +117,8 @@ impl CmdListSlot {
 
     fn reset_state(&mut self) {
         self.rendering_active = false;
+        self.active_render_extent = vk::Extent2D::default();
+        self.active_render_layers = 0;
         self.render_targets.clear();
         self.depth_target = None;
         self.gfx_push = PushConstantsGraphics::default();
@@ -98,8 +138,37 @@ impl CmdListSlot {
         self.scissor_dirty = false;
         self.dyn_defaults_dirty = false;
         self.dispatch_budget_zeroed = false;
+        self.cmd_scope = None;
+        self.rp_scope = None;
+    }
+
+    fn note_rp_draw(&mut self) {
+        if let Some((_, pso, draws)) = self.rp_scope.as_mut() {
+            if *pso == 0 {
+                *pso = self.bound_gfx_handle.map_or(0, |p| p.index());
+            }
+            *draws = draws.saturating_add(1);
+        }
     }
 }
+
+struct DeferredCmdRetire {
+    fence: FenceHandle,
+    value: u64,
+    queue: QueueKind,
+    pool: vk::CommandPool,
+    buf: vk::CommandBuffer,
+    buffers: Vec<BufferId>,
+}
+
+unsafe impl Send for DeferredCmdRetire {}
+
+struct CmdPoolCache {
+    free: [Vec<(vk::CommandPool, vk::CommandBuffer)>; 3],
+    deferred: VecDeque<DeferredCmdRetire>,
+}
+
+unsafe impl Send for CmdPoolCache {}
 
 struct InitCmdState {
     fence: FenceHandle,
@@ -118,6 +187,41 @@ fn queue_index(queue: QueueKind) -> usize {
     }
 }
 
+fn queue_begin_label(queue: QueueKind) -> &'static str {
+    match queue {
+        QueueKind::Graphics => "cmd_begin(Graphics)",
+        QueueKind::Compute => "cmd_begin(Compute)",
+        QueueKind::Copy => "cmd_begin(Copy)",
+    }
+}
+
+fn queue_end_label(queue: QueueKind) -> &'static str {
+    match queue {
+        QueueKind::Graphics => "cmd_end(Graphics)",
+        QueueKind::Compute => "cmd_end(Compute)",
+        QueueKind::Copy => "cmd_end(Copy)",
+    }
+}
+
+fn viewports_eq(a: &[vk::Viewport], b: &[vk::Viewport]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.x.to_bits() == y.x.to_bits()
+                && x.y.to_bits() == y.y.to_bits()
+                && x.width.to_bits() == y.width.to_bits()
+                && x.height.to_bits() == y.height.to_bits()
+                && x.min_depth.to_bits() == y.min_depth.to_bits()
+                && x.max_depth.to_bits() == y.max_depth.to_bits()
+        })
+}
+
+fn blend_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+        && a[3].to_bits() == b[3].to_bits()
+}
+
 pub struct CmdManager {
     device: Arc<VkDevice>,
     resources: Arc<ResourceStore>,
@@ -126,11 +230,14 @@ pub struct CmdManager {
     rt: Arc<RtManager>,
     shaders: Arc<InternalShaders>,
     timing: Arc<TimingManager>,
+    prof: Arc<GpuProfiler>,
     lists: HandleTable<Arc<Mutex<CmdListSlot>>>,
+    pool_cache: Mutex<CmdPoolCache>,
     init_state: Mutex<InitCmdState>,
     max_framebuffer_width: u32,
     max_framebuffer_height: u32,
     max_framebuffer_layers: u32,
+    warn_budget: AtomicU32,
 }
 
 unsafe impl Send for CmdManager {}
@@ -161,6 +268,7 @@ impl CmdManager {
         rt: Arc<RtManager>,
         shaders: Arc<InternalShaders>,
         timing: Arc<TimingManager>,
+        prof: Arc<GpuProfiler>,
     ) -> BackendResult<Self> {
         let init_fence = device.create_fence(0)?;
         let limits = unsafe {
@@ -178,7 +286,12 @@ impl CmdManager {
             rt,
             shaders,
             timing,
+            prof,
             lists: HandleTable::new(),
+            pool_cache: Mutex::new(CmdPoolCache {
+                free: [Vec::new(), Vec::new(), Vec::new()],
+                deferred: VecDeque::new(),
+            }),
             init_state: Mutex::new(InitCmdState {
                 fence: init_fence,
                 next_seq: 1,
@@ -190,18 +303,80 @@ impl CmdManager {
             max_framebuffer_width: limits.max_framebuffer_width.max(1),
             max_framebuffer_height: limits.max_framebuffer_height.max(1),
             max_framebuffer_layers: limits.max_framebuffer_layers.max(1),
+            warn_budget: AtomicU32::new(16),
         })
+    }
+
+    fn warn_limited(&self, msg: impl std::fmt::Display) {
+        if self
+            .warn_budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            tracing::warn!(target: "larp_gpu_vk::cmd", "{msg}");
+        }
     }
 
     fn get_slot(&self, cmd: CmdListHandle) -> Option<Arc<Mutex<CmdListSlot>>> {
         self.lists.get(cmd, cmd_parts)
     }
 
-    pub fn create_cmd_list(
+    fn is_submit_in_flight(&self, submit: Option<(FenceHandle, u64)>) -> bool {
+        let Some((fence, value)) = submit else {
+            return false;
+        };
+        if self.device.diag.is_device_lost() || self.device.fence_semaphore(fence).is_none() {
+            return false;
+        }
+        self.device.fence_completed_value(fence) < value
+    }
+
+    fn reap_deferred_retires(&self) {
+        let ready = {
+            let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.deferred.is_empty() {
+                return;
+            }
+            let mut done = Vec::new();
+            let mut i = 0;
+            while i < cache.deferred.len() {
+                let item = &cache.deferred[i];
+                if !self.is_submit_in_flight(Some((item.fence, item.value))) {
+                    if let Some(removed) = cache.deferred.remove(i) {
+                        done.push(removed);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            done
+        };
+        for item in ready {
+            for buf_id in item.buffers {
+                self.resources.destroy_buffer(buf_id);
+            }
+            self.recycle_or_destroy_pool(item.queue, item.pool, item.buf);
+        }
+    }
+
+    fn acquire_cmd_pool(
         &self,
         queue: QueueKind,
-        initially_open: bool,
-    ) -> BackendResult<CmdListHandle> {
+    ) -> BackendResult<(vk::CommandPool, vk::CommandBuffer)> {
+        self.reap_deferred_retires();
+        let cached = {
+            let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.free[queue_index(queue)].pop()
+        };
+        if let Some((pool, buf)) = cached {
+            unsafe {
+                self.device
+                    .raw
+                    .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                    .map_err(|e| vk_err("reset_command_pool", e))?;
+            }
+            return Ok((pool, buf));
+        }
         let family = self.device.queue(queue).family;
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(family)
@@ -219,11 +394,55 @@ impl CmdManager {
                 return Err(vk_err("allocate_command_buffers", e));
             }
         };
+        Ok((pool, buf))
+    }
+
+    fn recycle_or_destroy_pool(
+        &self,
+        queue: QueueKind,
+        pool: vk::CommandPool,
+        buf: vk::CommandBuffer,
+    ) {
+        let should_destroy = {
+            let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let bucket = &mut cache.free[queue_index(queue)];
+            if bucket.len() < MAX_RECYCLED_CMD_POOLS {
+                bucket.push((pool, buf));
+                false
+            } else {
+                true
+            }
+        };
+        if should_destroy {
+            unsafe {
+                self.device.raw.destroy_command_pool(pool, None);
+            }
+        }
+    }
+
+    fn mark_lists_submitted(&self, lists: &[CmdListHandle], signals: &[(FenceHandle, u64)]) {
+        let Some(sig) = signals.last().copied() else {
+            return;
+        };
+        for &h in lists {
+            if let Some(slot_arc) = self.get_slot(h) {
+                let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+                slot.last_submit = Some(sig);
+            }
+        }
+    }
+
+    pub fn create_cmd_list(
+        &self,
+        queue: QueueKind,
+        initially_open: bool,
+    ) -> BackendResult<CmdListHandle> {
+        let (pool, buf) = self.acquire_cmd_pool(queue)?;
         if initially_open {
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             if let Err(e) = unsafe { self.device.raw.begin_command_buffer(buf, &begin) } {
-                unsafe { self.device.raw.destroy_command_pool(pool, None) };
+                self.recycle_or_destroy_pool(queue, pool, buf);
                 return Err(vk_err("begin_command_buffer", e));
             }
         }
@@ -233,13 +452,18 @@ impl CmdManager {
             buf,
             is_open: initially_open,
             rendering_active: false,
+            active_render_extent: vk::Extent2D::default(),
+            active_render_layers: 0,
             render_targets: Vec::with_capacity(8),
             depth_target: None,
             bound_gfx: None,
+            bound_gfx_handle: None,
             bound_compute: None,
+            bound_compute_handle: None,
             last_dyn_state: None,
-            set0_bound_gfx: false,
-            set0_bound_compute: false,
+            primitive_restart_enabled: None,
+            bound_set0_gfx: vk::DescriptorSet::null(),
+            bound_set0_compute: vk::DescriptorSet::null(),
             gfx_push: PushConstantsGraphics::default(),
             compute_push: PushConstantsCompute::default(),
             gfx_push_dirty: true,
@@ -262,11 +486,19 @@ impl CmdManager {
             dispatch_budget: None,
             dispatch_budget_zeroed: false,
             retired_buffers: Vec::new(),
+            last_submit: None,
+            scratch_mem_barriers: Vec::new(),
+            scratch_img_barriers: Vec::new(),
+            scratch_buf_barriers: Vec::new(),
+            cmd_scope: None,
+            rp_scope: None,
         };
         if initially_open {
             self.emit_graphics_defaults(&mut slot);
             self.device
-                .emit_breadcrumb(slot.buf, false, &format!("cmd_begin({:?})", slot.queue));
+                .emit_breadcrumb(slot.buf, false, queue_begin_label(slot.queue));
+            crate::prof::inc_cmd_bufs();
+            slot.cmd_scope = self.prof.begin_scope(slot.buf, slot.queue, false);
         }
         Ok(self
             .lists
@@ -379,6 +611,7 @@ impl CmdManager {
                 .raw
                 .cmd_set_primitive_restart_enable(slot.buf, false);
         }
+        slot.primitive_restart_enabled = Some(false);
         self.apply_dynamic_graphics_state(slot, DynamicGraphicsState::default());
     }
 
@@ -387,15 +620,46 @@ impl CmdManager {
             .get_slot(cmd)
             .ok_or(BackendError::InvalidHandle("cmd_list"))?;
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-        for old_buf in slot.retired_buffers.drain(..) {
-            self.resources.destroy_buffer(old_buf);
+        if self.is_submit_in_flight(slot.last_submit) {
+            let (new_pool, new_buf) = self.acquire_cmd_pool(slot.queue)?;
+            let mut buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
+            if let Some((buf_id, _)) = slot.dispatch_scratch.take() {
+                buffers.push(buf_id);
+            }
+            if let Some(buf_id) = slot.dispatch_budget.take() {
+                buffers.push(buf_id);
+            }
+            let old_pool = std::mem::replace(&mut slot.pool, new_pool);
+            let old_buf = std::mem::replace(&mut slot.buf, new_buf);
+            if let Some((fence, value)) = slot.last_submit.take() {
+                self.pool_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .deferred
+                    .push_back(DeferredCmdRetire {
+                        fence,
+                        value,
+                        queue: slot.queue,
+                        pool: old_pool,
+                        buf: old_buf,
+                        buffers,
+                    });
+            }
+            slot.dispatch_scratch_cursor = 0;
+        } else {
+            for old_buf in slot.retired_buffers.drain(..) {
+                self.resources.destroy_buffer(old_buf);
+            }
+            slot.dispatch_scratch_cursor = 0;
+            slot.last_submit = None;
+            unsafe {
+                self.device
+                    .raw
+                    .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())
+                    .map_err(|e| vk_err("reset_command_pool", e))?;
+            }
         }
-        slot.dispatch_scratch_cursor = 0;
         unsafe {
-            self.device
-                .raw
-                .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())
-                .map_err(|e| vk_err("reset_command_pool", e))?;
             let begin = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device
@@ -407,7 +671,9 @@ impl CmdManager {
         slot.is_open = true;
         self.emit_graphics_defaults(&mut slot);
         self.device
-            .emit_breadcrumb(slot.buf, false, &format!("cmd_begin({:?})", slot.queue));
+            .emit_breadcrumb(slot.buf, false, queue_begin_label(slot.queue));
+        crate::prof::inc_cmd_bufs();
+        slot.cmd_scope = self.prof.begin_scope(slot.buf, slot.queue, false);
         Ok(())
     }
 
@@ -421,7 +687,18 @@ impl CmdManager {
         }
         self.end_rendering_slot(&mut slot);
         self.device
-            .emit_breadcrumb(slot.buf, false, &format!("cmd_end({:?})", slot.queue));
+            .emit_breadcrumb(slot.buf, false, queue_end_label(slot.queue));
+        if let Some(q_start) = slot.cmd_scope.take() {
+            self.prof.end_scope(
+                slot.buf,
+                slot.queue,
+                false,
+                Some(q_start),
+                StampKind::CmdBuf,
+                0,
+                0,
+            );
+        }
         unsafe {
             self.device
                 .raw
@@ -435,19 +712,44 @@ impl CmdManager {
     pub fn destroy_cmd_list(&self, cmd: CmdListHandle) {
         if let Some(slot_arc) = self.lists.remove(cmd, cmd_parts) {
             let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-            for old_buf in slot.retired_buffers.drain(..) {
-                self.resources.destroy_buffer(old_buf);
-            }
-            if let Some((buf_id, _)) = slot.dispatch_scratch.take() {
-                self.resources.destroy_buffer(buf_id);
-            }
-            if let Some(buf_id) = slot.dispatch_budget.take() {
-                self.resources.destroy_buffer(buf_id);
-            }
-            unsafe {
-                self.device.raw.destroy_command_pool(slot.pool, None);
+            slot.cmd_scope = None;
+            slot.rp_scope = None;
+            if self.is_submit_in_flight(slot.last_submit) {
+                let mut buffers: Vec<BufferId> = slot.retired_buffers.drain(..).collect();
+                if let Some((buf_id, _)) = slot.dispatch_scratch.take() {
+                    buffers.push(buf_id);
+                }
+                if let Some(buf_id) = slot.dispatch_budget.take() {
+                    buffers.push(buf_id);
+                }
+                if let Some((fence, value)) = slot.last_submit.take() {
+                    self.pool_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .deferred
+                        .push_back(DeferredCmdRetire {
+                            fence,
+                            value,
+                            queue: slot.queue,
+                            pool: slot.pool,
+                            buf: slot.buf,
+                            buffers,
+                        });
+                }
+            } else {
+                for old_buf in slot.retired_buffers.drain(..) {
+                    self.resources.destroy_buffer(old_buf);
+                }
+                if let Some((buf_id, _)) = slot.dispatch_scratch.take() {
+                    self.resources.destroy_buffer(buf_id);
+                }
+                if let Some(buf_id) = slot.dispatch_budget.take() {
+                    self.resources.destroy_buffer(buf_id);
+                }
+                self.recycle_or_destroy_pool(slot.queue, slot.pool, slot.buf);
             }
         }
+        self.reap_deferred_retires();
     }
 
     pub fn raw_cmd_buf(&self, cmd: CmdListHandle) -> Option<vk::CommandBuffer> {
@@ -471,139 +773,213 @@ impl CmdManager {
         waits: &[(FenceHandle, u64)],
         signals: &[(FenceHandle, u64)],
     ) -> BackendResult<()> {
-        let mut raw_bufs = Vec::with_capacity(lists.len() + 1);
-        for &h in lists {
-            let slot_arc = self
-                .get_slot(h)
-                .ok_or(BackendError::InvalidHandle("cmd_list"))?;
-            let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-            raw_bufs.push(slot.buf);
+        self.reap_deferred_retires();
+        const INLINE_LISTS: usize = 16;
+        let mut raw_stack = [vk::CommandBuffer::null(); INLINE_LISTS];
+        let mut raw_heap = Vec::new();
+        if lists.len() > INLINE_LISTS {
+            raw_heap.reserve(lists.len());
+            for &h in lists {
+                let slot_arc = self
+                    .get_slot(h)
+                    .ok_or(BackendError::InvalidHandle("cmd_list"))?;
+                let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+                raw_heap.push(slot.buf);
+            }
+        } else {
+            for (i, &h) in lists.iter().enumerate() {
+                let slot_arc = self
+                    .get_slot(h)
+                    .ok_or(BackendError::InvalidHandle("cmd_list"))?;
+                let slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+                raw_stack[i] = slot.buf;
+            }
         }
+        let raw_bufs: &[vk::CommandBuffer] = if lists.len() > INLINE_LISTS {
+            raw_heap.as_slice()
+        } else {
+            &raw_stack[..lists.len()]
+        };
         if raw_bufs.is_empty() {
             self.device.diag.record_submit();
             return self
                 .device
-                .queue_submit_raw(queue, &raw_bufs, waits, signals, &[], &[]);
+                .queue_submit_raw(queue, raw_bufs, waits, signals, &[], &[]);
         }
-        let mut state = self.init_state.lock().unwrap_or_else(|e| e.into_inner());
-        let q_idx = queue_index(queue);
-        let (pending_imgs, pending_bufs) = self.resources.drain_pending_inits();
-        if pending_imgs.is_empty() && pending_bufs.is_empty() {
-            if state.last_init_seq > state.queue_synced[q_idx] {
-                let wait_seq = state.last_init_seq;
-                let mut all_waits = Vec::with_capacity(waits.len() + 1);
-                all_waits.extend_from_slice(waits);
-                all_waits.push((state.fence, wait_seq));
-                self.device.diag.record_submit();
-                let res = self
-                    .device
-                    .queue_submit_raw(queue, &raw_bufs, &all_waits, signals, &[], &[]);
-                if res.is_ok() {
-                    state.queue_synced[q_idx] = wait_seq;
+        let res = {
+            let mut state = self.init_state.lock().unwrap_or_else(|e| e.into_inner());
+            let q_idx = queue_index(queue);
+            let (pending_imgs, pending_bufs) = self.resources.drain_pending_inits();
+            if pending_imgs.is_empty() && pending_bufs.is_empty() {
+                if state.last_init_seq > state.queue_synced[q_idx] {
+                    let wait_seq = state.last_init_seq;
+                    let mut wait_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
+                    let mut wait_heap = Vec::new();
+                    let all_waits: &[(FenceHandle, u64)] = if waits.len() < INLINE_LISTS {
+                        wait_stack[..waits.len()].copy_from_slice(waits);
+                        wait_stack[waits.len()] = (state.fence, wait_seq);
+                        &wait_stack[..=waits.len()]
+                    } else {
+                        wait_heap.reserve(waits.len() + 1);
+                        wait_heap.extend_from_slice(waits);
+                        wait_heap.push((state.fence, wait_seq));
+                        wait_heap.as_slice()
+                    };
+                    self.device.diag.record_submit();
+                    let r = self
+                        .device
+                        .queue_submit_raw(queue, raw_bufs, all_waits, signals, &[], &[]);
+                    if r.is_ok() {
+                        state.queue_synced[q_idx] = wait_seq;
+                    }
+                    r
+                } else {
+                    self.device.diag.record_submit();
+                    self.device
+                        .queue_submit_raw(queue, raw_bufs, waits, signals, &[], &[])
                 }
-                return res;
-            }
-            self.device.diag.record_submit();
-            return self
-                .device
-                .queue_submit_raw(queue, &raw_bufs, waits, signals, &[], &[]);
-        }
-        let completed = self.device.fence_completed_value(state.fence);
-        while let Some(&(seq, pool, buf)) = state.in_flight.front() {
-            if seq <= completed {
-                state.in_flight.pop_front();
-                state.free.push((pool, buf));
             } else {
-                break;
-            }
-        }
-        let (pool, init_buf) = if let Some((pool, buf)) = state.free.pop() {
-            unsafe {
-                self.device
-                    .raw
-                    .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
-                    .map_err(|e| vk_err("reset_command_pool(init)", e))?;
-            }
-            (pool, buf)
-        } else {
-            let family = self.device.queue(QueueKind::Graphics).family;
-            let pool_info = vk::CommandPoolCreateInfo::default()
-                .queue_family_index(family)
-                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-            let pool = unsafe { self.device.raw.create_command_pool(&pool_info, None) }
-                .map_err(|e| vk_err("create_command_pool(init)", e))?;
-            let alloc_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let buf = match unsafe { self.device.raw.allocate_command_buffers(&alloc_info) } {
-                Ok(bufs) => bufs[0],
-                Err(e) => {
-                    unsafe { self.device.raw.destroy_command_pool(pool, None) };
-                    return Err(vk_err("allocate_command_buffers(init)", e));
+                let completed = self.device.fence_completed_value(state.fence);
+                while let Some(&(seq, pool, buf)) = state.in_flight.front() {
+                    if seq <= completed {
+                        state.in_flight.pop_front();
+                        if state.free.len() < MAX_RECYCLED_INIT_POOLS {
+                            state.free.push((pool, buf));
+                        } else {
+                            unsafe {
+                                self.device.raw.destroy_command_pool(pool, None);
+                            }
+                        }
+                    } else {
+                        break;
+                    }
                 }
-            };
-            (pool, buf)
+                let (pool, init_buf) = if let Some((pool, buf)) = state.free.pop() {
+                    unsafe {
+                        self.device
+                            .raw
+                            .reset_command_pool(pool, vk::CommandPoolResetFlags::empty())
+                            .map_err(|e| vk_err("reset_command_pool(init)", e))?;
+                    }
+                    (pool, buf)
+                } else {
+                    let family = self.device.queue(QueueKind::Graphics).family;
+                    let pool_info = vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+                    let pool = unsafe { self.device.raw.create_command_pool(&pool_info, None) }
+                        .map_err(|e| vk_err("create_command_pool(init)", e))?;
+                    let alloc_info = vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1);
+                    let buf = match unsafe { self.device.raw.allocate_command_buffers(&alloc_info) }
+                    {
+                        Ok(bufs) => bufs[0],
+                        Err(e) => {
+                            unsafe { self.device.raw.destroy_command_pool(pool, None) };
+                            return Err(vk_err("allocate_command_buffers(init)", e));
+                        }
+                    };
+                    (pool, buf)
+                };
+                if let Err(e) = self.record_init_cmd_buf(init_buf, &pending_imgs, &pending_bufs) {
+                    state.free.push((pool, init_buf));
+                    return Err(e);
+                }
+                let seq = state.next_seq;
+                let gfx_q = self.device.queue(QueueKind::Graphics);
+                let cur_q = self.device.queue(queue);
+                let same_as_gfx = queue == QueueKind::Graphics
+                    || (cur_q.family == gfx_q.family && cur_q.index == gfx_q.index);
+                if same_as_gfx {
+                    let mut buf_stack = [vk::CommandBuffer::null(); INLINE_LISTS];
+                    let mut buf_heap = Vec::new();
+                    let submit_bufs: &[vk::CommandBuffer] = if raw_bufs.len() < INLINE_LISTS {
+                        buf_stack[0] = init_buf;
+                        buf_stack[1..=raw_bufs.len()].copy_from_slice(raw_bufs);
+                        &buf_stack[..=raw_bufs.len()]
+                    } else {
+                        buf_heap.reserve(raw_bufs.len() + 1);
+                        buf_heap.push(init_buf);
+                        buf_heap.extend_from_slice(raw_bufs);
+                        buf_heap.as_slice()
+                    };
+                    let mut sig_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
+                    let mut sig_heap = Vec::new();
+                    let all_signals: &[(FenceHandle, u64)] = if signals.len() < INLINE_LISTS {
+                        sig_stack[..signals.len()].copy_from_slice(signals);
+                        sig_stack[signals.len()] = (state.fence, seq);
+                        &sig_stack[..=signals.len()]
+                    } else {
+                        sig_heap.reserve(signals.len() + 1);
+                        sig_heap.extend_from_slice(signals);
+                        sig_heap.push((state.fence, seq));
+                        sig_heap.as_slice()
+                    };
+                    self.device.diag.record_submit();
+                    let r = self.device.queue_submit_raw(
+                        QueueKind::Graphics,
+                        submit_bufs,
+                        waits,
+                        all_signals,
+                        &[],
+                        &[],
+                    );
+                    if r.is_ok() {
+                        state.next_seq += 1;
+                        state.last_init_seq = seq;
+                        state.queue_synced[0] = seq;
+                        state.queue_synced[q_idx] = seq;
+                        state.in_flight.push_back((seq, pool, init_buf));
+                    } else {
+                        state.free.push((pool, init_buf));
+                    }
+                    r
+                } else {
+                    let init_signals = [(state.fence, seq)];
+                    if let Err(e) = self.device.queue_submit_raw(
+                        QueueKind::Graphics,
+                        &[init_buf],
+                        &[],
+                        &init_signals,
+                        &[],
+                        &[],
+                    ) {
+                        state.free.push((pool, init_buf));
+                        return Err(e);
+                    }
+                    state.next_seq += 1;
+                    state.last_init_seq = seq;
+                    state.queue_synced[0] = seq;
+                    state.in_flight.push_back((seq, pool, init_buf));
+                    let mut wait_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
+                    let mut wait_heap = Vec::new();
+                    let all_waits: &[(FenceHandle, u64)] = if waits.len() < INLINE_LISTS {
+                        wait_stack[..waits.len()].copy_from_slice(waits);
+                        wait_stack[waits.len()] = (state.fence, seq);
+                        &wait_stack[..=waits.len()]
+                    } else {
+                        wait_heap.reserve(waits.len() + 1);
+                        wait_heap.extend_from_slice(waits);
+                        wait_heap.push((state.fence, seq));
+                        wait_heap.as_slice()
+                    };
+                    self.device.diag.record_submit();
+                    let r = self
+                        .device
+                        .queue_submit_raw(queue, raw_bufs, all_waits, signals, &[], &[]);
+                    if r.is_ok() {
+                        state.queue_synced[q_idx] = seq;
+                    }
+                    r
+                }
+            }
         };
-        if let Err(e) = self.record_init_cmd_buf(init_buf, &pending_imgs, &pending_bufs) {
-            state.free.push((pool, init_buf));
-            return Err(e);
+        if res.is_ok() {
+            self.mark_lists_submitted(lists, signals);
         }
-        let seq = state.next_seq;
-        if queue == QueueKind::Graphics {
-            let mut submit_bufs = Vec::with_capacity(raw_bufs.len() + 1);
-            submit_bufs.push(init_buf);
-            submit_bufs.extend_from_slice(&raw_bufs);
-            let mut all_signals = Vec::with_capacity(signals.len() + 1);
-            all_signals.extend_from_slice(signals);
-            all_signals.push((state.fence, seq));
-            self.device.diag.record_submit();
-            let res = self.device.queue_submit_raw(
-                QueueKind::Graphics,
-                &submit_bufs,
-                waits,
-                &all_signals,
-                &[],
-                &[],
-            );
-            if res.is_ok() {
-                state.next_seq += 1;
-                state.last_init_seq = seq;
-                state.queue_synced[0] = seq;
-                state.in_flight.push_back((seq, pool, init_buf));
-            } else {
-                state.free.push((pool, init_buf));
-            }
-            res
-        } else {
-            let init_signals = [(state.fence, seq)];
-            if let Err(e) = self.device.queue_submit_raw(
-                QueueKind::Graphics,
-                &[init_buf],
-                &[],
-                &init_signals,
-                &[],
-                &[],
-            ) {
-                state.free.push((pool, init_buf));
-                return Err(e);
-            }
-            state.next_seq += 1;
-            state.last_init_seq = seq;
-            state.queue_synced[0] = seq;
-            state.in_flight.push_back((seq, pool, init_buf));
-            let mut all_waits = Vec::with_capacity(waits.len() + 1);
-            all_waits.extend_from_slice(waits);
-            all_waits.push((state.fence, seq));
-            self.device.diag.record_submit();
-            let res = self
-                .device
-                .queue_submit_raw(queue, &raw_bufs, &all_waits, signals, &[], &[]);
-            if res.is_ok() {
-                state.queue_synced[q_idx] = seq;
-            }
-            res
-        }
+        res
     }
 
     fn record_init_cmd_buf(
@@ -735,6 +1111,19 @@ impl CmdManager {
                 self.device.raw.cmd_end_rendering(slot.buf);
             }
             slot.rendering_active = false;
+            slot.active_render_extent = vk::Extent2D::default();
+            slot.active_render_layers = 0;
+            if let Some((q_start, pso_raw, draw_count)) = slot.rp_scope.take() {
+                self.prof.end_scope(
+                    slot.buf,
+                    slot.queue,
+                    false,
+                    Some(q_start),
+                    StampKind::RenderPass,
+                    pso_raw,
+                    draw_count,
+                );
+            }
         }
     }
 
@@ -782,7 +1171,6 @@ impl CmdManager {
             return;
         }
         let no_attachments = slot.render_targets.is_empty() && slot.depth_target.is_none();
-        let mut color_atts = Vec::with_capacity(slot.render_targets.len());
         let mut extent: Option<vk::Extent2D> = None;
         let mut layers = 1u32;
         if no_attachments {
@@ -793,9 +1181,21 @@ impl CmdManager {
             .image_view(vk::ImageView::null())
             .load_op(vk::AttachmentLoadOp::DONT_CARE)
             .store_op(vk::AttachmentStoreOp::NONE);
+        let mut color_stack = [null_color_att; 8];
+        let mut color_heap = Vec::new();
+        let use_heap = slot.render_targets.len() > color_stack.len();
+        if use_heap {
+            color_heap.reserve(slot.render_targets.len());
+        }
+        let mut color_count = 0usize;
         for &(img_id, rtv) in &slot.render_targets {
             let Some(entry) = self.resources.get_image(img_id) else {
-                color_atts.push(null_color_att);
+                if use_heap {
+                    color_heap.push(null_color_att);
+                } else {
+                    color_stack[color_count] = null_color_att;
+                    color_count += 1;
+                }
                 continue;
             };
             let fmt = if rtv.format != DxgiFormat::UNKNOWN {
@@ -821,7 +1221,12 @@ impl CmdManager {
                 layer_count,
                 vk::ComponentMapping::default(),
             ) else {
-                color_atts.push(null_color_att);
+                if use_heap {
+                    color_heap.push(null_color_att);
+                } else {
+                    color_stack[color_count] = null_color_att;
+                    color_count += 1;
+                }
                 continue;
             };
             let att_ext = mip_extent(entry.desc.width as u32, entry.desc.height, rtv.mip_slice);
@@ -838,14 +1243,23 @@ impl CmdManager {
                     att_ext
                 }
             });
-            color_atts.push(
-                vk::RenderingAttachmentInfo::default()
-                    .image_view(view)
-                    .image_layout(vk::ImageLayout::GENERAL)
-                    .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::STORE),
-            );
+            let att = vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE);
+            if use_heap {
+                color_heap.push(att);
+            } else {
+                color_stack[color_count] = att;
+                color_count += 1;
+            }
         }
+        let color_atts: &[vk::RenderingAttachmentInfo<'_>] = if use_heap {
+            color_heap.as_slice()
+        } else {
+            &color_stack[..color_count]
+        };
         let mut depth_att = None;
         let mut stencil_att = None;
         if let Some((img_id, dsv)) = slot.depth_target
@@ -927,12 +1341,17 @@ impl CmdManager {
                 extent,
             })
             .layer_count(layers)
-            .color_attachments(&color_atts);
+            .color_attachments(color_atts);
         if let Some(ref d) = depth_att {
             info = info.depth_attachment(d);
         }
         if let Some(ref s) = stencil_att {
             info = info.stencil_attachment(s);
+        }
+        crate::prof::inc_begin_rendering();
+        if let Some(q_start) = self.prof.begin_scope(slot.buf, slot.queue, false) {
+            let pso_raw = slot.bound_gfx_handle.map_or(0, |p| p.index());
+            slot.rp_scope = Some((q_start, pso_raw, 0));
         }
         unsafe {
             self.device.raw.cmd_begin_rendering(slot.buf, &info);
@@ -972,6 +1391,8 @@ impl CmdManager {
             }
         }
         slot.rendering_active = true;
+        slot.active_render_extent = extent;
+        slot.active_render_layers = layers;
         if let Some((q_pool, q_idx, q_flags, begun)) = slot.active_occlusion.as_mut()
             && !*begun
         {
@@ -1038,31 +1459,31 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.end_rendering_slot(&mut slot);
         let is_copy = slot.queue == QueueKind::Copy;
         let has_mesh = self.device.ext_mesh_shader.is_some();
         let has_accel = self.device.ext_accel_struct.is_some();
-        let mem_barriers: Vec<vk::MemoryBarrier2<'_>> = globals
-            .iter()
-            .map(|g| {
-                let (ss, sa) = mask_for_queue(
-                    map_sync(g.sync[0], has_mesh, has_accel),
-                    map_access(g.access[0], g.sync[0], has_accel),
-                    is_copy,
-                );
-                let (ds, da) = mask_for_queue(
-                    map_sync(g.sync[1], has_mesh, has_accel),
-                    map_access(g.access[1], g.sync[1], has_accel),
-                    is_copy,
-                );
+        slot.scratch_mem_barriers.clear();
+        slot.scratch_img_barriers.clear();
+        slot.scratch_buf_barriers.clear();
+        for g in globals {
+            let (ss, sa) = mask_for_queue(
+                map_sync(g.sync[0], has_mesh, has_accel),
+                map_access(g.access[0], g.sync[0], has_accel),
+                is_copy,
+            );
+            let (ds, da) = mask_for_queue(
+                map_sync(g.sync[1], has_mesh, has_accel),
+                map_access(g.access[1], g.sync[1], has_accel),
+                is_copy,
+            );
+            slot.scratch_mem_barriers.push(
                 vk::MemoryBarrier2::default()
                     .src_stage_mask(ss)
                     .src_access_mask(sa)
                     .dst_stage_mask(ds)
-                    .dst_access_mask(da)
-            })
-            .collect();
-        let mut img_barriers = Vec::with_capacity(textures.len());
+                    .dst_access_mask(da),
+            );
+        }
         for t in textures {
             let Some(entry) = self.resources.get_image(t.image) else {
                 continue;
@@ -1092,7 +1513,7 @@ impl CmdManager {
             } else {
                 mapped_old
             };
-            img_barriers.push(
+            slot.scratch_img_barriers.push(
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(ss)
                     .src_access_mask(sa)
@@ -1106,7 +1527,6 @@ impl CmdManager {
                     .subresource_range(range),
             );
         }
-        let mut buf_barriers = Vec::with_capacity(buffers.len());
         for b in buffers {
             let Some(entry) = self.resources.get_buffer(b.buffer) else {
                 continue;
@@ -1126,7 +1546,7 @@ impl CmdManager {
             } else {
                 b.size
             };
-            buf_barriers.push(
+            slot.scratch_buf_barriers.push(
                 vk::BufferMemoryBarrier2::default()
                     .src_stage_mask(ss)
                     .src_access_mask(sa)
@@ -1139,16 +1559,50 @@ impl CmdManager {
                     .size(size),
             );
         }
-        if mem_barriers.is_empty() && img_barriers.is_empty() && buf_barriers.is_empty() {
+        if slot.scratch_mem_barriers.is_empty()
+            && slot.scratch_img_barriers.is_empty()
+            && slot.scratch_buf_barriers.is_empty()
+        {
             return;
         }
+        self.end_rendering_slot(&mut slot);
+        let has_all_cmd = (crate::prof::stats_enabled() || self.prof.is_gpu_profile_active())
+            && (slot.scratch_mem_barriers.iter().any(|b| {
+                b.src_stage_mask
+                    .contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    || b.dst_stage_mask
+                        .contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+            }) || slot.scratch_buf_barriers.iter().any(|b| {
+                b.src_stage_mask
+                    .contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    || b.dst_stage_mask
+                        .contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+            }) || slot.scratch_img_barriers.iter().any(|b| {
+                b.src_stage_mask
+                    .contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    || b.dst_stage_mask
+                        .contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+            }));
+        crate::prof::inc_barriers_enh(has_all_cmd);
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         let dep = vk::DependencyInfo::default()
-            .memory_barriers(&mem_barriers)
-            .buffer_memory_barriers(&buf_barriers)
-            .image_memory_barriers(&img_barriers);
+            .memory_barriers(&slot.scratch_mem_barriers)
+            .buffer_memory_barriers(&slot.scratch_buf_barriers)
+            .image_memory_barriers(&slot.scratch_img_barriers);
         unsafe {
             self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::BarrierEnh,
+            0,
+            u32::from(has_all_cmd),
+        );
     }
 
     pub fn cmd_legacy_barriers(&self, cmd: CmdListHandle, barriers: &[LegacyBarrier]) {
@@ -1159,27 +1613,55 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-        self.end_rendering_slot(&mut slot);
         let is_copy = slot.queue == QueueKind::Copy;
         let has_mesh = self.device.ext_mesh_shader.is_some();
         let has_accel = self.device.ext_accel_struct.is_some();
-        let mut mem_barriers = Vec::new();
-        let mut buf_barriers = Vec::new();
-        let mut img_barriers = Vec::new();
+        slot.scratch_mem_barriers.clear();
+        slot.scratch_buf_barriers.clear();
+        slot.scratch_img_barriers.clear();
+        let mut has_uav = false;
+        let uav_src_stage = vk::PipelineStageFlags2::ALL_GRAPHICS
+            | vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::TRANSFER
+            | if has_accel {
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+            } else {
+                vk::PipelineStageFlags2::empty()
+            };
+        let uav_src_access = vk::AccessFlags2::SHADER_WRITE
+            | vk::AccessFlags2::TRANSFER_WRITE
+            | if has_accel {
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+            } else {
+                vk::AccessFlags2::empty()
+            };
+        let uav_dst_stage = vk::PipelineStageFlags2::ALL_GRAPHICS
+            | vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::TRANSFER
+            | vk::PipelineStageFlags2::DRAW_INDIRECT
+            | if has_accel {
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+            } else {
+                vk::PipelineStageFlags2::empty()
+            };
+        let uav_dst_access = vk::AccessFlags2::SHADER_READ
+            | vk::AccessFlags2::SHADER_WRITE
+            | vk::AccessFlags2::TRANSFER_READ
+            | vk::AccessFlags2::TRANSFER_WRITE
+            | vk::AccessFlags2::INDIRECT_COMMAND_READ
+            | if has_accel {
+                vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                    | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
+            } else {
+                vk::AccessFlags2::empty()
+            };
         for b in barriers {
             match *b {
                 LegacyBarrier::Uav { buffer: None } => {
-                    let (ss, sa) = mask_for_queue(
-                        vk::PipelineStageFlags2::ALL_COMMANDS,
-                        vk::AccessFlags2::MEMORY_WRITE,
-                        is_copy,
-                    );
-                    let (ds, da) = mask_for_queue(
-                        vk::PipelineStageFlags2::ALL_COMMANDS,
-                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        is_copy,
-                    );
-                    mem_barriers.push(
+                    has_uav = true;
+                    let (ss, sa) = mask_for_queue(uav_src_stage, uav_src_access, is_copy);
+                    let (ds, da) = mask_for_queue(uav_dst_stage, uav_dst_access, is_copy);
+                    slot.scratch_mem_barriers.push(
                         vk::MemoryBarrier2::default()
                             .src_stage_mask(ss)
                             .src_access_mask(sa)
@@ -1189,17 +1671,10 @@ impl CmdManager {
                 }
                 LegacyBarrier::Uav { buffer: Some(id) } => {
                     if let Some(entry) = self.resources.get_buffer(id) {
-                        let (ss, sa) = mask_for_queue(
-                            vk::PipelineStageFlags2::ALL_COMMANDS,
-                            vk::AccessFlags2::MEMORY_WRITE,
-                            is_copy,
-                        );
-                        let (ds, da) = mask_for_queue(
-                            vk::PipelineStageFlags2::ALL_COMMANDS,
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                            is_copy,
-                        );
-                        buf_barriers.push(
+                        has_uav = true;
+                        let (ss, sa) = mask_for_queue(uav_src_stage, uav_src_access, is_copy);
+                        let (ds, da) = mask_for_queue(uav_dst_stage, uav_dst_access, is_copy);
+                        slot.scratch_buf_barriers.push(
                             vk::BufferMemoryBarrier2::default()
                                 .src_stage_mask(ss)
                                 .src_access_mask(sa)
@@ -1225,7 +1700,7 @@ impl CmdManager {
                             legacy_state_to_vk(after, false, has_mesh, has_accel);
                         let (ss, sa) = mask_for_queue(ss, sa, is_copy);
                         let (ds, da) = mask_for_queue(ds, da, is_copy);
-                        buf_barriers.push(
+                        slot.scratch_buf_barriers.push(
                             vk::BufferMemoryBarrier2::default()
                                 .src_stage_mask(ss)
                                 .src_access_mask(sa)
@@ -1290,7 +1765,7 @@ impl CmdManager {
                                 layer_count: 1,
                             }
                         };
-                        img_barriers.push(
+                        slot.scratch_img_barriers.push(
                             vk::ImageMemoryBarrier2::default()
                                 .src_stage_mask(ss)
                                 .src_access_mask(sa)
@@ -1307,16 +1782,41 @@ impl CmdManager {
                 }
             }
         }
-        if mem_barriers.is_empty() && buf_barriers.is_empty() && img_barriers.is_empty() {
+        if slot.scratch_mem_barriers.is_empty()
+            && slot.scratch_buf_barriers.is_empty()
+            && slot.scratch_img_barriers.is_empty()
+        {
             return;
         }
+        self.end_rendering_slot(&mut slot);
+        if has_uav {
+            crate::prof::inc_barriers_leg_uav();
+        } else {
+            crate::prof::inc_barriers_leg_other();
+        }
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         let dep = vk::DependencyInfo::default()
-            .memory_barriers(&mem_barriers)
-            .buffer_memory_barriers(&buf_barriers)
-            .image_memory_barriers(&img_barriers);
+            .memory_barriers(&slot.scratch_mem_barriers)
+            .buffer_memory_barriers(&slot.scratch_buf_barriers)
+            .image_memory_barriers(&slot.scratch_img_barriers);
         unsafe {
             self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            if has_uav {
+                StampKind::BarrierLegUav
+            } else {
+                StampKind::BarrierLegOther
+            },
+            0,
+            barriers.len() as u32,
+        );
     }
 
     pub fn cmd_set_render_targets(
@@ -1353,7 +1853,6 @@ impl CmdManager {
         let Some(entry) = self.resources.get_image(image) else {
             return;
         };
-        self.end_rendering_slot(&mut slot);
         let fmt = if desc.format != DxgiFormat::UNKNOWN {
             dxgi_to_vk_format(desc.format, false)
         } else {
@@ -1370,6 +1869,76 @@ impl CmdManager {
             desc.first_array_slice,
             total_slices,
         );
+        let extent = mip_extent(entry.desc.width as u32, entry.desc.height, desc.mip_slice);
+        let clear_color = clear_color_for_format(fmt, rgba);
+        let clear_layers = layer_count.max(1);
+        if slot.rendering_active
+            && clear_layers <= slot.active_render_layers
+            && let Some(color_idx) = slot.render_targets.iter().position(|&(rt_img, rt_desc)| {
+                let rt_fmt = if rt_desc.format != DxgiFormat::UNKNOWN {
+                    dxgi_to_vk_format(rt_desc.format, false)
+                } else {
+                    entry.vk_format
+                };
+                rt_img == image
+                    && rt_fmt == fmt
+                    && rt_desc.mip_slice == desc.mip_slice
+                    && rt_desc.first_array_slice == desc.first_array_slice
+                    && rt_desc.array_size == desc.array_size
+                    && rt_desc.dimension == desc.dimension
+            })
+        {
+            let clear_att = vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: color_idx as u32,
+                clear_value: vk::ClearValue { color: clear_color },
+            };
+            if rects.is_empty() {
+                if extent.width <= slot.active_render_extent.width
+                    && extent.height <= slot.active_render_extent.height
+                {
+                    let clear_rect = vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent,
+                        },
+                        base_array_layer: 0,
+                        layer_count: clear_layers,
+                    };
+                    crate::prof::inc_clears_rtv();
+                    unsafe {
+                        self.device.raw.cmd_clear_attachments(
+                            slot.buf,
+                            std::slice::from_ref(&clear_att),
+                            std::slice::from_ref(&clear_rect),
+                        );
+                    }
+                    return;
+                }
+            } else {
+                let clear_rects = clamp_clear_rects(rects, extent, clear_layers);
+                let fits = clear_rects.iter().all(|r| {
+                    r.rect.offset.x.saturating_add(r.rect.extent.width as i32)
+                        <= slot.active_render_extent.width as i32
+                        && r.rect.offset.y.saturating_add(r.rect.extent.height as i32)
+                            <= slot.active_render_extent.height as i32
+                });
+                if fits {
+                    crate::prof::inc_clears_rtv();
+                    if !clear_rects.is_empty() {
+                        unsafe {
+                            self.device.raw.cmd_clear_attachments(
+                                slot.buf,
+                                std::slice::from_ref(&clear_att),
+                                &clear_rects,
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        self.end_rendering_slot(&mut slot);
         let Ok(view) = self.resources.get_or_create_image_view(
             image,
             view_type,
@@ -1383,13 +1952,11 @@ impl CmdManager {
         ) else {
             return;
         };
-        let extent = mip_extent(entry.desc.width as u32, entry.desc.height, desc.mip_slice);
         let load_op = if rects.is_empty() {
             vk::AttachmentLoadOp::CLEAR
         } else {
             vk::AttachmentLoadOp::LOAD
         };
-        let clear_color = clear_color_for_format(fmt, rgba);
         let color_att = vk::RenderingAttachmentInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::GENERAL)
@@ -1403,6 +1970,8 @@ impl CmdManager {
             })
             .layer_count(layer_count.max(1))
             .color_attachments(std::slice::from_ref(&color_att));
+        crate::prof::inc_clears_rtv();
+        let q_start = self.prof.begin_scope(slot.buf, slot.queue, false);
         unsafe {
             self.device.raw.cmd_begin_rendering(slot.buf, &info);
             if !rects.is_empty() {
@@ -1422,6 +1991,15 @@ impl CmdManager {
             }
             self.device.raw.cmd_end_rendering(slot.buf);
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            false,
+            q_start,
+            StampKind::ClearRtv,
+            0,
+            rects.len() as u32,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1442,19 +2020,110 @@ impl CmdManager {
         let Some(entry) = self.resources.get_image(image) else {
             return;
         };
-        self.end_rendering_slot(&mut slot);
         let fmt = if desc.format != DxgiFormat::UNKNOWN {
             dxgi_to_vk_format(desc.format, true)
         } else {
             entry.vk_format
         };
         let aspect = vk_format_aspect(fmt);
+        let clear_depth = (flags & 1) != 0 && aspect.contains(vk::ImageAspectFlags::DEPTH);
+        let clear_stencil = (flags & 2) != 0 && aspect.contains(vk::ImageAspectFlags::STENCIL);
+        if !clear_depth && !clear_stencil {
+            return;
+        }
         let (view_type, layer_count) = dsv_view_type(
             desc.dimension,
             desc.array_size,
             desc.first_array_slice,
             entry.array_layers,
         );
+        let extent = mip_extent(entry.desc.width as u32, entry.desc.height, desc.mip_slice);
+        let clear_val = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth,
+                stencil: u32::from(stencil),
+            },
+        };
+        let clear_layers = layer_count.max(1);
+        if slot.rendering_active
+            && clear_layers <= slot.active_render_layers
+            && let Some((active_img, active_dsv)) = slot.depth_target
+        {
+            let active_fmt = if active_dsv.format != DxgiFormat::UNKNOWN {
+                dxgi_to_vk_format(active_dsv.format, true)
+            } else {
+                entry.vk_format
+            };
+            let depth_ro = (active_dsv.flags & 1) != 0;
+            let stencil_ro = (active_dsv.flags & 2) != 0;
+            let writable = (!clear_depth || !depth_ro) && (!clear_stencil || !stencil_ro);
+            if active_img == image
+                && active_fmt == fmt
+                && active_dsv.mip_slice == desc.mip_slice
+                && active_dsv.first_array_slice == desc.first_array_slice
+                && active_dsv.array_size == desc.array_size
+                && active_dsv.dimension == desc.dimension
+                && writable
+            {
+                let mut clear_aspect = vk::ImageAspectFlags::empty();
+                if clear_depth {
+                    clear_aspect |= vk::ImageAspectFlags::DEPTH;
+                }
+                if clear_stencil {
+                    clear_aspect |= vk::ImageAspectFlags::STENCIL;
+                }
+                let clear_att = vk::ClearAttachment {
+                    aspect_mask: clear_aspect,
+                    color_attachment: 0,
+                    clear_value: clear_val,
+                };
+                if rects.is_empty() {
+                    if extent.width <= slot.active_render_extent.width
+                        && extent.height <= slot.active_render_extent.height
+                    {
+                        let clear_rect = vk::ClearRect {
+                            rect: vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent,
+                            },
+                            base_array_layer: 0,
+                            layer_count: clear_layers,
+                        };
+                        crate::prof::inc_clears_dsv();
+                        unsafe {
+                            self.device.raw.cmd_clear_attachments(
+                                slot.buf,
+                                std::slice::from_ref(&clear_att),
+                                std::slice::from_ref(&clear_rect),
+                            );
+                        }
+                        return;
+                    }
+                } else {
+                    let clear_rects = clamp_clear_rects(rects, extent, clear_layers);
+                    let fits = clear_rects.iter().all(|r| {
+                        r.rect.offset.x.saturating_add(r.rect.extent.width as i32)
+                            <= slot.active_render_extent.width as i32
+                            && r.rect.offset.y.saturating_add(r.rect.extent.height as i32)
+                                <= slot.active_render_extent.height as i32
+                    });
+                    if fits {
+                        crate::prof::inc_clears_dsv();
+                        if !clear_rects.is_empty() {
+                            unsafe {
+                                self.device.raw.cmd_clear_attachments(
+                                    slot.buf,
+                                    std::slice::from_ref(&clear_att),
+                                    &clear_rects,
+                                );
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        self.end_rendering_slot(&mut slot);
         let Ok(view) = self.resources.get_or_create_image_view(
             image,
             view_type,
@@ -1467,18 +2136,6 @@ impl CmdManager {
             vk::ComponentMapping::default(),
         ) else {
             return;
-        };
-        let clear_depth = (flags & 1) != 0 && aspect.contains(vk::ImageAspectFlags::DEPTH);
-        let clear_stencil = (flags & 2) != 0 && aspect.contains(vk::ImageAspectFlags::STENCIL);
-        if !clear_depth && !clear_stencil {
-            return;
-        }
-        let extent = mip_extent(entry.desc.width as u32, entry.desc.height, desc.mip_slice);
-        let clear_val = vk::ClearValue {
-            depth_stencil: vk::ClearDepthStencilValue {
-                depth,
-                stencil: u32::from(stencil),
-            },
         };
         let depth_att = vk::RenderingAttachmentInfo::default()
             .image_view(view)
@@ -1512,6 +2169,8 @@ impl CmdManager {
         if aspect.contains(vk::ImageAspectFlags::STENCIL) {
             info = info.stencil_attachment(&stencil_att);
         }
+        crate::prof::inc_clears_dsv();
+        let q_start = self.prof.begin_scope(slot.buf, slot.queue, false);
         unsafe {
             self.device.raw.cmd_begin_rendering(slot.buf, &info);
             if !rects.is_empty() {
@@ -1538,73 +2197,128 @@ impl CmdManager {
             }
             self.device.raw.cmd_end_rendering(slot.buf);
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            false,
+            q_start,
+            StampKind::ClearDsv,
+            0,
+            rects.len() as u32,
+        );
     }
 
     pub fn cmd_set_viewports(&self, cmd: CmdListHandle, viewports: &[Viewport]) {
+        if viewports.is_empty() {
+            return;
+        }
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if viewports.is_empty() {
+        let mut vp_stack = [vk::Viewport::default(); 16];
+        let mut vp_heap = Vec::new();
+        // Negative viewport height flips Vulkan clip Y to match D3D12 without shader Y negation.
+        let vk_vps: &[vk::Viewport] = if viewports.len() <= vp_stack.len() {
+            for (i, vp) in viewports.iter().enumerate() {
+                vp_stack[i] = vk::Viewport {
+                    x: vp.top_left_x,
+                    y: vp.top_left_y + vp.height,
+                    width: vp.width,
+                    height: -vp.height,
+                    min_depth: vp.min_depth,
+                    max_depth: vp.max_depth,
+                };
+            }
+            &vp_stack[..viewports.len()]
+        } else {
+            vp_heap.reserve(viewports.len());
+            for vp in viewports {
+                vp_heap.push(vk::Viewport {
+                    x: vp.top_left_x,
+                    y: vp.top_left_y + vp.height,
+                    width: vp.width,
+                    height: -vp.height,
+                    min_depth: vp.min_depth,
+                    max_depth: vp.max_depth,
+                });
+            }
+            vp_heap.as_slice()
+        };
+        if !slot.vp_dirty && !slot.dyn_defaults_dirty && viewports_eq(&slot.viewports, vk_vps) {
             return;
         }
         if slot.rendering_active && slot.render_targets.is_empty() && slot.depth_target.is_none() {
             self.end_rendering_slot(&mut slot);
         }
-        // Negative viewport height flips Vulkan clip Y to match D3D12 without shader Y negation.
-        let vk_vps: Vec<vk::Viewport> = viewports
-            .iter()
-            .map(|vp| vk::Viewport {
-                x: vp.top_left_x,
-                y: vp.top_left_y + vp.height,
-                width: vp.width,
-                height: -vp.height,
-                min_depth: vp.min_depth,
-                max_depth: vp.max_depth,
-            })
-            .collect();
         unsafe {
             self.device
                 .raw
-                .cmd_set_viewport_with_count(slot.buf, &vk_vps);
+                .cmd_set_viewport_with_count(slot.buf, vk_vps);
         }
-        slot.viewports = vk_vps;
+        slot.viewports.clear();
+        slot.viewports.extend_from_slice(vk_vps);
         slot.vp_dirty = false;
     }
 
     pub fn cmd_set_scissors(&self, cmd: CmdListHandle, rects: &[Rect]) {
+        if rects.is_empty() {
+            return;
+        }
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if rects.is_empty() {
-            return;
-        }
-        if slot.rendering_active && slot.render_targets.is_empty() && slot.depth_target.is_none() {
-            self.end_rendering_slot(&mut slot);
-        }
-        let vk_rects: Vec<vk::Rect2D> = rects
-            .iter()
-            .map(|r| {
+        let mut sc_stack = [vk::Rect2D::default(); 16];
+        let mut sc_heap = Vec::new();
+        let vk_rects: &[vk::Rect2D] = if rects.len() <= sc_stack.len() {
+            for (i, r) in rects.iter().enumerate() {
                 let x0 = r.left.max(0);
                 let y0 = r.top.max(0);
                 let x1 = r.right.max(x0);
                 let y1 = r.bottom.max(y0);
-                vk::Rect2D {
+                sc_stack[i] = vk::Rect2D {
                     offset: vk::Offset2D { x: x0, y: y0 },
                     extent: vk::Extent2D {
                         width: (x1 - x0) as u32,
                         height: (y1 - y0) as u32,
                     },
-                }
-            })
-            .collect();
+                };
+            }
+            &sc_stack[..rects.len()]
+        } else {
+            sc_heap.reserve(rects.len());
+            for r in rects {
+                let x0 = r.left.max(0);
+                let y0 = r.top.max(0);
+                let x1 = r.right.max(x0);
+                let y1 = r.bottom.max(y0);
+                sc_heap.push(vk::Rect2D {
+                    offset: vk::Offset2D { x: x0, y: y0 },
+                    extent: vk::Extent2D {
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    },
+                });
+            }
+            sc_heap.as_slice()
+        };
+        if !slot.scissor_dirty
+            && !slot.dyn_defaults_dirty
+            && slot.scissors.as_slice() == vk_rects
+        {
+            return;
+        }
+        if slot.rendering_active && slot.render_targets.is_empty() && slot.depth_target.is_none() {
+            self.end_rendering_slot(&mut slot);
+        }
         unsafe {
             self.device
                 .raw
-                .cmd_set_scissor_with_count(slot.buf, &vk_rects);
+                .cmd_set_scissor_with_count(slot.buf, vk_rects);
         }
-        slot.scissors = vk_rects;
+        slot.scissors.clear();
+        slot.scissors.extend_from_slice(vk_rects);
         slot.scissor_dirty = false;
     }
 
@@ -1613,6 +2327,9 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.dyn_defaults_dirty && blend_eq(slot.blend_constants, factor) {
+            return;
+        }
         slot.blend_constants = factor;
         unsafe {
             self.device.raw.cmd_set_blend_constants(slot.buf, &factor);
@@ -1624,6 +2341,9 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.dyn_defaults_dirty && slot.stencil_ref == reference {
+            return;
+        }
         slot.stencil_ref = reference;
         unsafe {
             self.device.raw.cmd_set_stencil_reference(
@@ -1642,6 +2362,12 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.dyn_defaults_dirty
+            && slot.depth_bounds.0.to_bits() == min.to_bits()
+            && slot.depth_bounds.1.to_bits() == max.to_bits()
+        {
+            return;
+        }
         slot.depth_bounds = (min, max);
         unsafe {
             self.device.raw.cmd_set_depth_bounds(slot.buf, min, max);
@@ -1653,76 +2379,90 @@ impl CmdManager {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_topo = slot.topology;
         slot.topology = topology;
-        let vk_topo = map_topology(topology);
         let strip_cut = slot
             .bound_gfx
             .map_or(IndexStripCut::Disabled, |g| g.strip_cut);
         let restart = should_enable_primitive_restart(&slot, strip_cut);
+        if !slot.dyn_defaults_dirty
+            && prev_topo == topology
+            && slot.primitive_restart_enabled == Some(restart)
+        {
+            return;
+        }
+        let vk_topo = map_topology(topology);
         unsafe {
             self.device
                 .raw
                 .cmd_set_primitive_topology(slot.buf, vk_topo);
-            self.device
-                .raw
-                .cmd_set_primitive_restart_enable(slot.buf, restart);
+            if slot.primitive_restart_enabled != Some(restart) {
+                self.device
+                    .raw
+                    .cmd_set_primitive_restart_enable(slot.buf, restart);
+                slot.primitive_restart_enabled = Some(restart);
+            }
         }
     }
 
-    pub fn cmd_set_pipeline(&self, cmd: CmdListHandle, pipeline: PipelineId) {
-        let Some(slot_arc) = self.get_slot(cmd) else {
-            return;
-        };
-        let Some(info) = self.pipelines.get_pipeline(pipeline) else {
-            return;
-        };
-        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+    fn bind_pipeline_in_slot(
+        &self,
+        slot: &mut CmdListSlot,
+        pipeline: PipelineId,
+        info: PipelineBindingInfo,
+    ) {
         let raw = &self.device.raw;
-        unsafe {
-            raw.cmd_bind_pipeline(slot.buf, info.bind_point, info.pipeline);
-        }
-        let set0 = self.descriptors.set0_descriptor_set();
         match info.bind_point {
             vk::PipelineBindPoint::GRAPHICS => {
-                if !slot.set0_bound_gfx {
+                let set0 = self.descriptors.set0_descriptor_set();
+                let same = slot.bound_gfx_handle == Some(pipeline)
+                    && slot.bound_gfx.is_some_and(|b| b.pipeline == info.pipeline)
+                    && slot.bound_set0_gfx == set0;
+                if !same {
                     unsafe {
-                        raw.cmd_bind_descriptor_sets(
-                            slot.buf,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            info.layout,
-                            0,
-                            std::slice::from_ref(&set0),
-                            &[],
-                        );
+                        raw.cmd_bind_pipeline(slot.buf, info.bind_point, info.pipeline);
                     }
-                    slot.set0_bound_gfx = true;
-                }
-                if let Some(s1) = info.set1 {
-                    unsafe {
-                        raw.cmd_bind_descriptor_sets(
-                            slot.buf,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            info.layout,
-                            1,
-                            std::slice::from_ref(&s1),
-                            &[],
-                        );
+                    if slot.bound_set0_gfx != set0 {
+                        unsafe {
+                            raw.cmd_bind_descriptor_sets(
+                                slot.buf,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                info.layout,
+                                0,
+                                std::slice::from_ref(&set0),
+                                &[],
+                            );
+                        }
+                        slot.bound_set0_gfx = set0;
                     }
-                }
-                if let Some(s2) = info.set2 {
-                    unsafe {
-                        raw.cmd_bind_descriptor_sets(
-                            slot.buf,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            info.layout,
-                            2,
-                            std::slice::from_ref(&s2),
-                            &[],
-                        );
+                    if let Some(s1) = info.set1 {
+                        unsafe {
+                            raw.cmd_bind_descriptor_sets(
+                                slot.buf,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                info.layout,
+                                1,
+                                std::slice::from_ref(&s1),
+                                &[],
+                            );
+                        }
                     }
+                    if let Some(s2) = info.set2 {
+                        unsafe {
+                            raw.cmd_bind_descriptor_sets(
+                                slot.buf,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                info.layout,
+                                2,
+                                std::slice::from_ref(&s2),
+                                &[],
+                            );
+                        }
+                    }
+                    slot.bound_gfx = Some(info);
+                    slot.bound_gfx_handle = Some(pipeline);
+                    slot.gfx_push_dirty = true;
                 }
-                slot.bound_gfx = Some(info);
-                slot.gfx_push_dirty = true;
                 if slot.dyn_defaults_dirty {
                     unsafe {
                         raw.cmd_set_primitive_topology(slot.buf, map_topology(slot.topology));
@@ -1743,46 +2483,72 @@ impl CmdManager {
                     slot.dyn_defaults_dirty = false;
                 }
                 if let Some(ds) = info.dyn_state {
-                    self.apply_dynamic_graphics_state(&mut slot, ds);
+                    self.apply_dynamic_graphics_state(slot, ds);
                 }
                 if !info.is_mesh {
-                    let restart = should_enable_primitive_restart(&slot, info.strip_cut);
-                    unsafe {
-                        raw.cmd_set_primitive_restart_enable(slot.buf, restart);
+                    let restart = should_enable_primitive_restart(slot, info.strip_cut);
+                    if slot.primitive_restart_enabled != Some(restart) {
+                        unsafe {
+                            raw.cmd_set_primitive_restart_enable(slot.buf, restart);
+                        }
+                        slot.primitive_restart_enabled = Some(restart);
                     }
                 }
             }
             vk::PipelineBindPoint::COMPUTE => {
-                if !slot.set0_bound_compute {
+                let set0 = self.descriptors.set0_descriptor_set();
+                let same = slot.bound_compute_handle == Some(pipeline)
+                    && slot
+                        .bound_compute
+                        .is_some_and(|b| b.pipeline == info.pipeline)
+                    && slot.bound_set0_compute == set0;
+                if !same {
                     unsafe {
-                        raw.cmd_bind_descriptor_sets(
-                            slot.buf,
-                            vk::PipelineBindPoint::COMPUTE,
-                            info.layout,
-                            0,
-                            std::slice::from_ref(&set0),
-                            &[],
-                        );
+                        raw.cmd_bind_pipeline(slot.buf, info.bind_point, info.pipeline);
                     }
-                    slot.set0_bound_compute = true;
-                }
-                if let Some(s1) = info.set1 {
-                    unsafe {
-                        raw.cmd_bind_descriptor_sets(
-                            slot.buf,
-                            vk::PipelineBindPoint::COMPUTE,
-                            info.layout,
-                            1,
-                            std::slice::from_ref(&s1),
-                            &[],
-                        );
+                    if slot.bound_set0_compute != set0 {
+                        unsafe {
+                            raw.cmd_bind_descriptor_sets(
+                                slot.buf,
+                                vk::PipelineBindPoint::COMPUTE,
+                                info.layout,
+                                0,
+                                std::slice::from_ref(&set0),
+                                &[],
+                            );
+                        }
+                        slot.bound_set0_compute = set0;
                     }
+                    if let Some(s1) = info.set1 {
+                        unsafe {
+                            raw.cmd_bind_descriptor_sets(
+                                slot.buf,
+                                vk::PipelineBindPoint::COMPUTE,
+                                info.layout,
+                                1,
+                                std::slice::from_ref(&s1),
+                                &[],
+                            );
+                        }
+                    }
+                    slot.bound_compute = Some(info);
+                    slot.bound_compute_handle = Some(pipeline);
+                    slot.compute_push_dirty = true;
                 }
-                slot.bound_compute = Some(info);
-                slot.compute_push_dirty = true;
             }
             _ => {}
         }
+    }
+
+    pub fn cmd_set_pipeline(&self, cmd: CmdListHandle, pipeline: PipelineId) {
+        let Some(slot_arc) = self.get_slot(cmd) else {
+            return;
+        };
+        let Some(info) = self.pipelines.get_pipeline(pipeline) else {
+            return;
+        };
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.bind_pipeline_in_slot(&mut slot, pipeline, info);
     }
 
     pub fn cmd_set_descriptor_heaps(
@@ -1797,34 +2563,38 @@ impl CmdManager {
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         let set0 = self.descriptors.set0_descriptor_set();
         if let Some(info) = slot.bound_gfx {
-            unsafe {
-                self.device.raw.cmd_bind_descriptor_sets(
-                    slot.buf,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    info.layout,
-                    0,
-                    std::slice::from_ref(&set0),
-                    &[],
-                );
+            if slot.bound_set0_gfx != set0 {
+                unsafe {
+                    self.device.raw.cmd_bind_descriptor_sets(
+                        slot.buf,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        info.layout,
+                        0,
+                        std::slice::from_ref(&set0),
+                        &[],
+                    );
+                }
+                slot.bound_set0_gfx = set0;
             }
-            slot.set0_bound_gfx = true;
         } else {
-            slot.set0_bound_gfx = false;
+            slot.bound_set0_gfx = vk::DescriptorSet::null();
         }
         if let Some(info) = slot.bound_compute {
-            unsafe {
-                self.device.raw.cmd_bind_descriptor_sets(
-                    slot.buf,
-                    vk::PipelineBindPoint::COMPUTE,
-                    info.layout,
-                    0,
-                    std::slice::from_ref(&set0),
-                    &[],
-                );
+            if slot.bound_set0_compute != set0 {
+                unsafe {
+                    self.device.raw.cmd_bind_descriptor_sets(
+                        slot.buf,
+                        vk::PipelineBindPoint::COMPUTE,
+                        info.layout,
+                        0,
+                        std::slice::from_ref(&set0),
+                        &[],
+                    );
+                }
+                slot.bound_set0_compute = set0;
             }
-            slot.set0_bound_compute = true;
         } else {
-            slot.set0_bound_compute = false;
+            slot.bound_set0_compute = vk::DescriptorSet::null();
         }
     }
 
@@ -1846,8 +2616,12 @@ impl CmdManager {
                 .len()
                 .min(slot.compute_push.cs_user_data.len().saturating_sub(start));
             if len > 0 {
-                slot.compute_push.cs_user_data[start..start + len].copy_from_slice(&values[..len]);
-                slot.compute_push_dirty = true;
+                let dst = &mut slot.compute_push.cs_user_data[start..start + len];
+                let src = &values[..len];
+                if dst != src {
+                    dst.copy_from_slice(src);
+                    slot.compute_push_dirty = true;
+                }
             }
         } else {
             let dst = if param_idx == 0 {
@@ -1858,8 +2632,12 @@ impl CmdManager {
             let start = dest_offset as usize;
             let len = values.len().min(dst.len().saturating_sub(start));
             if len > 0 {
-                dst[start..start + len].copy_from_slice(&values[..len]);
-                slot.gfx_push_dirty = true;
+                let slice = &mut dst[start..start + len];
+                let src = &values[..len];
+                if slice != src {
+                    slice.copy_from_slice(src);
+                    slot.gfx_push_dirty = true;
+                }
             }
         }
     }
@@ -1870,19 +2648,25 @@ impl CmdManager {
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         if compute {
-            if param_idx == 0 {
-                slot.compute_push.globals_bda = gpu_va;
+            let target = if param_idx == 0 {
+                &mut slot.compute_push.globals_bda
             } else {
-                slot.compute_push.cs_root_bda = gpu_va;
+                &mut slot.compute_push.cs_root_bda
+            };
+            if *target != gpu_va {
+                *target = gpu_va;
+                slot.compute_push_dirty = true;
             }
-            slot.compute_push_dirty = true;
         } else {
-            match param_idx {
-                0 => slot.gfx_push.globals_bda = gpu_va,
-                1 => slot.gfx_push.stage0_root_bda = gpu_va,
-                _ => slot.gfx_push.ps_root_bda = gpu_va,
+            let target = match param_idx {
+                0 => &mut slot.gfx_push.globals_bda,
+                1 => &mut slot.gfx_push.stage0_root_bda,
+                _ => &mut slot.gfx_push.ps_root_bda,
+            };
+            if *target != gpu_va {
+                *target = gpu_va;
+                slot.gfx_push_dirty = true;
             }
-            slot.gfx_push_dirty = true;
         }
     }
 
@@ -1903,6 +2687,104 @@ impl CmdManager {
         slot_idx: u32,
     ) {
         self.cmd_set_root_constants(cmd, compute, param_idx, &[slot_idx], 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cmd_bind_draw_state(
+        &self,
+        cmd: CmdListHandle,
+        compute: bool,
+        pipeline: Option<PipelineId>,
+        globals_bda: u64,
+        root1_bda: u64,
+        root2_bda: Option<u64>,
+        ud0: Option<&[u32]>,
+        ud1: Option<&[u32]>,
+    ) {
+        let pipeline_info =
+            pipeline.and_then(|p| self.pipelines.get_pipeline(p).map(|info| (p, info)));
+        let Some(slot_arc) = self.get_slot(cmd) else {
+            return;
+        };
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((p, info)) = pipeline_info {
+            self.bind_pipeline_in_slot(&mut slot, p, info);
+        }
+        if compute {
+            if slot.compute_push.globals_bda != globals_bda {
+                slot.compute_push.globals_bda = globals_bda;
+                slot.compute_push_dirty = true;
+            }
+            if slot.compute_push.cs_root_bda != root1_bda {
+                slot.compute_push.cs_root_bda = root1_bda;
+                slot.compute_push_dirty = true;
+            }
+            if let Some(r2) = root2_bda
+                && slot.compute_push.cs_root_bda != r2
+            {
+                slot.compute_push.cs_root_bda = r2;
+                slot.compute_push_dirty = true;
+            }
+            if let Some(u0) = ud0 {
+                let len = u0.len().min(slot.compute_push.cs_user_data.len());
+                if len > 0 {
+                    let dst = &mut slot.compute_push.cs_user_data[..len];
+                    let src = &u0[..len];
+                    if dst != src {
+                        dst.copy_from_slice(src);
+                        slot.compute_push_dirty = true;
+                    }
+                }
+            }
+            if let Some(u1) = ud1 {
+                let len = u1.len().min(slot.compute_push.cs_user_data.len());
+                if len > 0 {
+                    let dst = &mut slot.compute_push.cs_user_data[..len];
+                    let src = &u1[..len];
+                    if dst != src {
+                        dst.copy_from_slice(src);
+                        slot.compute_push_dirty = true;
+                    }
+                }
+            }
+        } else {
+            if slot.gfx_push.globals_bda != globals_bda {
+                slot.gfx_push.globals_bda = globals_bda;
+                slot.gfx_push_dirty = true;
+            }
+            if slot.gfx_push.stage0_root_bda != root1_bda {
+                slot.gfx_push.stage0_root_bda = root1_bda;
+                slot.gfx_push_dirty = true;
+            }
+            if let Some(r2) = root2_bda
+                && slot.gfx_push.ps_root_bda != r2
+            {
+                slot.gfx_push.ps_root_bda = r2;
+                slot.gfx_push_dirty = true;
+            }
+            if let Some(u0) = ud0 {
+                let len = u0.len().min(slot.gfx_push.stage0_user_data.len());
+                if len > 0 {
+                    let dst = &mut slot.gfx_push.stage0_user_data[..len];
+                    let src = &u0[..len];
+                    if dst != src {
+                        dst.copy_from_slice(src);
+                        slot.gfx_push_dirty = true;
+                    }
+                }
+            }
+            if let Some(u1) = ud1 {
+                let len = u1.len().min(slot.gfx_push.ps_user_data.len());
+                if len > 0 {
+                    let dst = &mut slot.gfx_push.ps_user_data[..len];
+                    let src = &u1[..len];
+                    if dst != src {
+                        dst.copy_from_slice(src);
+                        slot.gfx_push_dirty = true;
+                    }
+                }
+            }
+        }
     }
 
     fn ensure_index_buffer_bound(&self, slot: &mut CmdListSlot) {
@@ -1938,35 +2820,70 @@ impl CmdManager {
             slot.vertex_buffers.resize(end, VertexBufferView::default());
         }
         let (dummy_buf, dummy_size) = self.resources.dummy_zero_buffer();
-        let mut vk_bufs = Vec::with_capacity(views.len());
-        let mut offsets = Vec::with_capacity(views.len());
-        let mut sizes = Vec::with_capacity(views.len());
-        let mut strides = Vec::with_capacity(views.len());
-        for (i, &v) in views.iter().enumerate() {
-            slot.vertex_buffers[start_slot as usize + i] = v;
-            let (buf, off, size) = if v.buffer_location != 0 {
-                if let Some((b, o, rem)) = self.resources.resolve_buffer_va(v.buffer_location) {
-                    (b, o, u64::from(v.size_in_bytes).min(rem).max(1))
+        const INLINE_VBS: usize = 16;
+        if views.len() <= INLINE_VBS {
+            let mut vk_bufs = [vk::Buffer::null(); INLINE_VBS];
+            let mut offsets = [0 as vk::DeviceSize; INLINE_VBS];
+            let mut sizes = [0 as vk::DeviceSize; INLINE_VBS];
+            let mut strides = [0 as vk::DeviceSize; INLINE_VBS];
+            for (i, &v) in views.iter().enumerate() {
+                slot.vertex_buffers[start_slot as usize + i] = v;
+                let (buf, off, size) = if v.buffer_location != 0 {
+                    if let Some((b, o, rem)) = self.resources.resolve_buffer_va(v.buffer_location) {
+                        (b, o, u64::from(v.size_in_bytes).min(rem).max(1))
+                    } else {
+                        (dummy_buf, 0, dummy_size)
+                    }
                 } else {
                     (dummy_buf, 0, dummy_size)
-                }
-            } else {
-                (dummy_buf, 0, dummy_size)
-            };
-            vk_bufs.push(buf);
-            offsets.push(off);
-            sizes.push(size);
-            strides.push(u64::from(v.stride_in_bytes));
-        }
-        unsafe {
-            self.device.raw.cmd_bind_vertex_buffers2(
-                slot.buf,
-                start_slot,
-                &vk_bufs,
-                &offsets,
-                Some(&sizes),
-                Some(&strides),
-            );
+                };
+                vk_bufs[i] = buf;
+                offsets[i] = off;
+                sizes[i] = size;
+                strides[i] = u64::from(v.stride_in_bytes);
+            }
+            let n = views.len();
+            unsafe {
+                self.device.raw.cmd_bind_vertex_buffers2(
+                    slot.buf,
+                    start_slot,
+                    &vk_bufs[..n],
+                    &offsets[..n],
+                    Some(&sizes[..n]),
+                    Some(&strides[..n]),
+                );
+            }
+        } else {
+            let mut vk_bufs = Vec::with_capacity(views.len());
+            let mut offsets = Vec::with_capacity(views.len());
+            let mut sizes = Vec::with_capacity(views.len());
+            let mut strides = Vec::with_capacity(views.len());
+            for (i, &v) in views.iter().enumerate() {
+                slot.vertex_buffers[start_slot as usize + i] = v;
+                let (buf, off, size) = if v.buffer_location != 0 {
+                    if let Some((b, o, rem)) = self.resources.resolve_buffer_va(v.buffer_location) {
+                        (b, o, u64::from(v.size_in_bytes).min(rem).max(1))
+                    } else {
+                        (dummy_buf, 0, dummy_size)
+                    }
+                } else {
+                    (dummy_buf, 0, dummy_size)
+                };
+                vk_bufs.push(buf);
+                offsets.push(off);
+                sizes.push(size);
+                strides.push(u64::from(v.stride_in_bytes));
+            }
+            unsafe {
+                self.device.raw.cmd_bind_vertex_buffers2(
+                    slot.buf,
+                    start_slot,
+                    &vk_bufs,
+                    &offsets,
+                    Some(&sizes),
+                    Some(&strides),
+                );
+            }
         }
     }
 
@@ -2005,10 +2922,13 @@ impl CmdManager {
             && !g.is_mesh
         {
             let restart = should_enable_primitive_restart(&slot, g.strip_cut);
-            unsafe {
-                self.device
-                    .raw
-                    .cmd_set_primitive_restart_enable(slot.buf, restart);
+            if slot.primitive_restart_enabled != Some(restart) {
+                unsafe {
+                    self.device
+                        .raw
+                        .cmd_set_primitive_restart_enable(slot.buf, restart);
+                }
+                slot.primitive_restart_enabled = Some(restart);
             }
         }
     }
@@ -2027,6 +2947,8 @@ impl CmdManager {
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_rendering_slot(&mut slot);
         self.flush_gfx_push(&mut slot);
+        crate::prof::inc_draws();
+        slot.note_rp_draw();
         unsafe {
             self.device.raw.cmd_draw(
                 slot.buf,
@@ -2054,6 +2976,8 @@ impl CmdManager {
         self.ensure_rendering_slot(&mut slot);
         self.ensure_index_buffer_bound(&mut slot);
         self.flush_gfx_push(&mut slot);
+        crate::prof::inc_draws();
+        slot.note_rp_draw();
         unsafe {
             self.device.raw.cmd_draw_indexed(
                 slot.buf,
@@ -2073,9 +2997,23 @@ impl CmdManager {
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
         self.flush_compute_push(&mut slot);
+        crate::prof::inc_dispatches();
+        let pso_raw = slot.bound_compute_handle.map_or(0, |p| p.index());
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         unsafe {
             self.device.raw.cmd_dispatch(slot.buf, x, y, z);
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::Compute,
+            pso_raw,
+            0,
+        );
     }
 
     pub fn cmd_dispatch_mesh(&self, cmd: CmdListHandle, x: u32, y: u32, z: u32) {
@@ -2088,8 +3026,33 @@ impl CmdManager {
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_rendering_slot(&mut slot);
         self.flush_gfx_push(&mut slot);
+        crate::prof::inc_mesh_draws();
+        slot.note_rp_draw();
         unsafe {
             ext.cmd_draw_mesh_tasks(slot.buf, x, y, z);
+        }
+    }
+
+    fn emit_indirect_read_barrier_outside_pass(&self, slot: &mut CmdListSlot) {
+        if !slot.rendering_active {
+            self.emit_indirect_read_barrier(slot);
+        }
+    }
+
+    fn emit_indirect_read_barrier(&self, slot: &mut CmdListSlot) {
+        self.end_rendering_slot(slot);
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(
+                vk::PipelineStageFlags2::ALL_GRAPHICS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::TRANSFER,
+            )
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
+            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
+        let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+        unsafe {
+            self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);
         }
     }
 
@@ -2107,12 +3070,14 @@ impl CmdManager {
         if arg_entry.gpu_va == 0 {
             return None;
         }
-        let cva = match count_buf {
+        let (count_buf_vk, cva) = match count_buf {
             Some((cbuf_id, coff)) => match self.resources.get_buffer(cbuf_id) {
-                Some(entry) if entry.gpu_va != 0 => entry.gpu_va + coff,
+                Some(entry) if entry.gpu_va != 0 => {
+                    (Some((entry.buffer, coff, entry.vk_size)), entry.gpu_va + coff)
+                }
                 _ => return None,
             },
-            None => 0,
+            None => (None, 0),
         };
         let args_bytes = (u64::from(max_count) * stride).next_multiple_of(4);
         let need_bytes = args_bytes.max(4).next_multiple_of(64);
@@ -2133,6 +3098,13 @@ impl CmdManager {
             );
             return None;
         };
+        if scratch.gpu_va == 0 || budget.gpu_va == 0 {
+            self.warn_limited(format_args!(
+                "skipping indirect clamp: zero internal GPU VA (scratch={:#x}, budget={:#x})",
+                scratch.gpu_va, budget.gpu_va
+            ));
+            return None;
+        }
         let params = IndirectClampParams {
             kind,
             stride: stride as u32,
@@ -2141,29 +3113,101 @@ impl CmdManager {
             has_count: u32::from(count_buf.is_some()),
             count_offset: 0,
         };
-        let clear_to_comp = vk::MemoryBarrier2::default()
+        let mut pre_barriers = [vk::BufferMemoryBarrier2::default(); 4];
+        let mut pre_count = 0usize;
+        let (arg_b_off, arg_b_size) = if arg_offset < arg_entry.vk_size {
+            (arg_offset, need_bytes.min(arg_entry.vk_size - arg_offset))
+        } else {
+            (0, vk::WHOLE_SIZE)
+        };
+        pre_barriers[pre_count] = vk::BufferMemoryBarrier2::default()
             .src_stage_mask(
-                vk::PipelineStageFlags2::TRANSFER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::PipelineStageFlags2::ALL_GRAPHICS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::TRANSFER,
             )
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::SHADER_WRITE)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
-        let comp_to_ind = vk::MemoryBarrier2::default()
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(arg_entry.buffer)
+            .offset(arg_b_off)
+            .size(arg_b_size);
+        pre_count += 1;
+        if let Some((cbuf, coff, csize)) = count_buf_vk {
+            let (cb_off, cb_size) = if coff < csize {
+                (coff, 4u64.min(csize - coff))
+            } else {
+                (0, vk::WHOLE_SIZE)
+            };
+            pre_barriers[pre_count] = vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::ALL_GRAPHICS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER,
+                )
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(cbuf)
+                .offset(cb_off)
+                .size(cb_size);
+            pre_count += 1;
+        }
+        let comp_to_ind = vk::BufferMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
+            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(scratch.buffer)
+            .offset(scratch_off)
+            .size(need_bytes);
         let raw = &self.device.raw;
+        crate::prof::inc_clamps_inline();
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         if !slot.dispatch_budget_zeroed {
             unsafe {
                 raw.cmd_fill_buffer(slot.buf, budget.buffer, 0, 64, 0);
             }
             slot.dispatch_budget_zeroed = true;
+            pre_barriers[pre_count] = vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(budget.buffer)
+                .offset(0)
+                .size(64);
+            pre_count += 1;
+        }
+        if count_buf.is_some() {
+            unsafe {
+                raw.cmd_fill_buffer(slot.buf, scratch.buffer, scratch_off, need_bytes, 0);
+            }
+            pre_barriers[pre_count] = vk::BufferMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(scratch.buffer)
+                .offset(scratch_off)
+                .size(need_bytes);
+            pre_count += 1;
         }
         unsafe {
-            raw.cmd_fill_buffer(slot.buf, scratch.buffer, scratch_off, need_bytes, 0);
             let dep1 = vk::DependencyInfo::default()
-                .memory_barriers(std::slice::from_ref(&clear_to_comp));
+                .buffer_memory_barriers(&pre_barriers[..pre_count]);
             raw.cmd_pipeline_barrier2(slot.buf, &dep1);
         }
         self.shaders.dispatch_indirect_clamp(
@@ -2178,9 +3222,18 @@ impl CmdManager {
         slot.compute_push_dirty = true;
         unsafe {
             let dep2 = vk::DependencyInfo::default()
-                .memory_barriers(std::slice::from_ref(&comp_to_ind));
+                .buffer_memory_barriers(std::slice::from_ref(&comp_to_ind));
             raw.cmd_pipeline_barrier2(slot.buf, &dep2);
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::ClampInline,
+            0,
+            max_count,
+        );
         if let Some(info) = slot.bound_compute {
             let set0 = self.descriptors.set0_descriptor_set();
             unsafe {
@@ -2204,7 +3257,9 @@ impl CmdManager {
                     );
                 }
             }
-            slot.set0_bound_compute = true;
+            slot.bound_set0_compute = set0;
+        } else {
+            slot.bound_set0_compute = vk::DescriptorSet::null();
         }
         Some((scratch.buffer, scratch_off))
     }
@@ -2240,20 +3295,31 @@ impl CmdManager {
         match sig_info.kind {
             IndirectKind::Draw => {
                 let stride = u64::from(sig_info.byte_stride.max(16));
-                let (ind_buf, ind_off, ind_stride) = match self.clamp_indirect_args(
-                    &mut slot,
-                    0,
-                    stride,
-                    max_count,
-                    &arg_entry,
-                    arg_offset,
-                    count_buf,
-                ) {
-                    Some((buf, off)) => (buf, off, stride as u32),
-                    None => (arg_entry.buffer, arg_offset, stride as u32),
-                };
+                let (ind_buf, ind_off, ind_stride) =
+                    if (clamp_indirect_mask() & CLAMP_BIT_DRAW) != 0 {
+                        match self.clamp_indirect_args(
+                            &mut slot,
+                            0,
+                            stride,
+                            max_count,
+                            &arg_entry,
+                            arg_offset,
+                            count_buf,
+                        ) {
+                            Some((buf, off)) => (buf, off, stride as u32),
+                            None => {
+                                self.emit_indirect_read_barrier_outside_pass(&mut slot);
+                                (arg_entry.buffer, arg_offset, stride as u32)
+                            }
+                        }
+                    } else {
+                        self.emit_indirect_read_barrier_outside_pass(&mut slot);
+                        (arg_entry.buffer, arg_offset, stride as u32)
+                    };
                 self.ensure_rendering_slot(&mut slot);
                 self.flush_gfx_push(&mut slot);
+                crate::prof::inc_draws_ind();
+                slot.note_rp_draw();
                 unsafe {
                     if let Some((cbuf, coff)) = count_vk {
                         raw.cmd_draw_indirect_count(
@@ -2272,21 +3338,32 @@ impl CmdManager {
             }
             IndirectKind::DrawIndexed => {
                 let stride = u64::from(sig_info.byte_stride.max(20));
-                let (ind_buf, ind_off, ind_stride) = match self.clamp_indirect_args(
-                    &mut slot,
-                    1,
-                    stride,
-                    max_count,
-                    &arg_entry,
-                    arg_offset,
-                    count_buf,
-                ) {
-                    Some((buf, off)) => (buf, off, stride as u32),
-                    None => (arg_entry.buffer, arg_offset, stride as u32),
-                };
+                let (ind_buf, ind_off, ind_stride) =
+                    if (clamp_indirect_mask() & CLAMP_BIT_INDEXED) != 0 {
+                        match self.clamp_indirect_args(
+                            &mut slot,
+                            1,
+                            stride,
+                            max_count,
+                            &arg_entry,
+                            arg_offset,
+                            count_buf,
+                        ) {
+                            Some((buf, off)) => (buf, off, stride as u32),
+                            None => {
+                                self.emit_indirect_read_barrier_outside_pass(&mut slot);
+                                (arg_entry.buffer, arg_offset, stride as u32)
+                            }
+                        }
+                    } else {
+                        self.emit_indirect_read_barrier_outside_pass(&mut slot);
+                        (arg_entry.buffer, arg_offset, stride as u32)
+                    };
                 self.ensure_rendering_slot(&mut slot);
                 self.ensure_index_buffer_bound(&mut slot);
                 self.flush_gfx_push(&mut slot);
+                crate::prof::inc_draws_ind();
+                slot.note_rp_draw();
                 unsafe {
                     if let Some((cbuf, coff)) = count_vk {
                         raw.cmd_draw_indexed_indirect_count(
@@ -2311,45 +3388,80 @@ impl CmdManager {
             }
             IndirectKind::Dispatch => {
                 let stride = u64::from(sig_info.byte_stride.max(12));
-                let (ind_buf, ind_off) = match self.clamp_indirect_args(
-                    &mut slot,
-                    2,
-                    stride,
-                    max_count,
-                    &arg_entry,
-                    arg_offset,
-                    count_buf,
-                ) {
-                    Some(pair) => pair,
-                    None if count_buf.is_some() => return,
-                    None => (arg_entry.buffer, arg_offset),
+                let (ind_buf, ind_off) = if (clamp_indirect_mask() & CLAMP_BIT_DISPATCH) != 0
+                    || count_buf.is_some()
+                {
+                    match self.clamp_indirect_args(
+                        &mut slot,
+                        2,
+                        stride,
+                        max_count,
+                        &arg_entry,
+                        arg_offset,
+                        count_buf,
+                    ) {
+                        Some(pair) => pair,
+                        None if count_buf.is_some() => return,
+                        None => {
+                            self.emit_indirect_read_barrier(&mut slot);
+                            (arg_entry.buffer, arg_offset)
+                        }
+                    }
+                } else {
+                    self.emit_indirect_read_barrier(&mut slot);
+                    (arg_entry.buffer, arg_offset)
                 };
                 self.flush_compute_push(&mut slot);
+                crate::prof::inc_dispatches_ind();
+                let pso_raw = slot.bound_compute_handle.map_or(0, |p| p.index());
+                let q_start = self
+                    .prof
+                    .begin_scope(slot.buf, slot.queue, slot.rendering_active);
                 unsafe {
                     for i in 0..u64::from(max_count) {
                         raw.cmd_dispatch_indirect(slot.buf, ind_buf, ind_off + i * stride);
                     }
                 }
+                self.prof.end_scope(
+                    slot.buf,
+                    slot.queue,
+                    slot.rendering_active,
+                    q_start,
+                    StampKind::ComputeInd,
+                    pso_raw,
+                    max_count,
+                );
             }
             IndirectKind::DispatchMesh => {
                 let Some(ext) = self.device.ext_mesh_shader.as_ref() else {
                     return;
                 };
                 let stride = u64::from(sig_info.byte_stride.max(12));
-                let (ind_buf, ind_off, ind_stride) = match self.clamp_indirect_args(
-                    &mut slot,
-                    10,
-                    stride,
-                    max_count,
-                    &arg_entry,
-                    arg_offset,
-                    count_buf,
-                ) {
-                    Some((buf, off)) => (buf, off, stride as u32),
-                    None => (arg_entry.buffer, arg_offset, stride as u32),
-                };
+                let (ind_buf, ind_off, ind_stride) =
+                    if (clamp_indirect_mask() & CLAMP_BIT_MESH) != 0 {
+                        match self.clamp_indirect_args(
+                            &mut slot,
+                            10,
+                            stride,
+                            max_count,
+                            &arg_entry,
+                            arg_offset,
+                            count_buf,
+                        ) {
+                            Some((buf, off)) => (buf, off, stride as u32),
+                            None => {
+                                self.emit_indirect_read_barrier_outside_pass(&mut slot);
+                                (arg_entry.buffer, arg_offset, stride as u32)
+                            }
+                        }
+                    } else {
+                        self.emit_indirect_read_barrier_outside_pass(&mut slot);
+                        (arg_entry.buffer, arg_offset, stride as u32)
+                    };
                 self.ensure_rendering_slot(&mut slot);
                 self.flush_gfx_push(&mut slot);
+                crate::prof::inc_mesh_ind();
+                slot.note_rp_draw();
                 unsafe {
                     if let Some((cbuf, coff)) = count_vk {
                         ext.cmd_draw_mesh_tasks_indirect_count(
@@ -2375,6 +3487,61 @@ impl CmdManager {
         }
     }
 
+    pub fn cmd_execute_indirect_direct(
+        &self,
+        cmd: CmdListHandle,
+        sig: CmdSigHandle,
+        max_count: u32,
+        arg_buf: BufferId,
+        arg_offset: u64,
+        count_buf: Option<(BufferId, u64)>,
+    ) {
+        if max_count == 0 {
+            return;
+        }
+        if clamp_indirect_mask() == 0xF || count_buf.is_some() {
+            self.cmd_execute_indirect(cmd, sig, max_count, arg_buf, arg_offset, count_buf);
+            return;
+        }
+        let Some(sig_info) = self.pipelines.get_command_signature(sig) else {
+            return;
+        };
+        if !matches!(sig_info.kind, IndirectKind::Dispatch) {
+            self.cmd_execute_indirect(cmd, sig, max_count, arg_buf, arg_offset, count_buf);
+            return;
+        }
+        let Some(arg_entry) = self.resources.get_buffer(arg_buf) else {
+            return;
+        };
+        let Some(slot_arc) = self.get_slot(cmd) else {
+            return;
+        };
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let raw = &self.device.raw;
+        let stride = u64::from(sig_info.byte_stride.max(12));
+        self.emit_indirect_read_barrier(&mut slot);
+        self.flush_compute_push(&mut slot);
+        crate::prof::inc_dispatches_ind_direct();
+        let pso_raw = slot.bound_compute_handle.map_or(0, |p| p.index());
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+        unsafe {
+            for i in 0..u64::from(max_count) {
+                raw.cmd_dispatch_indirect(slot.buf, arg_entry.buffer, arg_offset + i * stride);
+            }
+        }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::ComputeIndDirect,
+            pso_raw,
+            max_count,
+        );
+    }
+
     pub fn cmd_copy_buffer_region(
         &self,
         cmd: CmdListHandle,
@@ -2398,6 +3565,10 @@ impl CmdManager {
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
+        crate::prof::inc_buf_copies();
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         let region = vk::BufferCopy {
             src_offset,
             dst_offset,
@@ -2411,13 +3582,22 @@ impl CmdManager {
                 std::slice::from_ref(&region),
             );
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::CopyBuf,
+            0,
+            bytes.min(u64::from(u32::MAX)) as u32,
+        );
     }
 
     fn copy_image_via_staging(
         &self,
         slot: &mut CmdListSlot,
         src_img: vk::Image,
-        dst_img: vk::Image,
+        dst: &VkImageEntry,
         src_regions: &[vk::BufferImageCopy],
         dst_regions: &[vk::BufferImageCopy],
         staging_bytes: u64,
@@ -2436,20 +3616,51 @@ impl CmdManager {
             return;
         };
         slot.retired_buffers.push(staging_id);
-        let mid_barrier = vk::MemoryBarrier2::default()
+        let mid_barrier = vk::BufferMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ);
-        let mid_dep =
-            vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mid_barrier));
-        let post_barrier = vk::MemoryBarrier2::default()
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(staging.buffer)
+            .offset(0)
+            .size(vk::WHOLE_SIZE);
+        let mid_dep = vk::DependencyInfo::default()
+            .buffer_memory_barriers(std::slice::from_ref(&mid_barrier));
+        let (post_dst_stage, post_dst_access) = mask_for_queue(
+            vk::PipelineStageFlags2::ALL_GRAPHICS
+                | vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_READ
+                | vk::AccessFlags2::TRANSFER_WRITE,
+            slot.queue == QueueKind::Copy,
+        );
+        let post_barrier = vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COPY)
             .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
-        let post_dep =
-            vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&post_barrier));
+            .dst_stage_mask(post_dst_stage)
+            .dst_access_mask(post_dst_access)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(dst.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: dst.aspect,
+                base_mip_level: 0,
+                level_count: dst.mip_levels,
+                base_array_layer: 0,
+                layer_count: dst.array_layers,
+            });
+        let post_dep = vk::DependencyInfo::default()
+            .image_memory_barriers(std::slice::from_ref(&post_barrier));
         unsafe {
             self.device.raw.cmd_copy_image_to_buffer(
                 slot.buf,
@@ -2462,7 +3673,7 @@ impl CmdManager {
             self.device.raw.cmd_copy_buffer_to_image(
                 slot.buf,
                 staging.buffer,
-                dst_img,
+                dst.image,
                 vk::ImageLayout::GENERAL,
                 dst_regions,
             );
@@ -2490,14 +3701,109 @@ impl CmdManager {
         if common_aspect.is_empty() || ds_fmt_mismatch {
             let src_aspect = if s.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                 vk::ImageAspectFlags::DEPTH
+            } else if s.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                vk::ImageAspectFlags::STENCIL
             } else {
                 vk::ImageAspectFlags::COLOR
             };
             let dst_aspect = if d.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                 vk::ImageAspectFlags::DEPTH
+            } else if d.aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                vk::ImageAspectFlags::STENCIL
             } else {
                 vk::ImageAspectFlags::COLOR
             };
+            let dims_valid = s.desc.dimension == d.desc.dimension
+                && s.desc.sample_desc.count == d.desc.sample_desc.count
+                && d.desc.width >= s.desc.width
+                && d.desc.height >= s.desc.height
+                && (!is_3d || d.desc.depth_or_array_size >= s.desc.depth_or_array_size);
+            if self.device.has_maintenance8
+                && slot.queue == QueueKind::Graphics
+                && dims_valid
+                && is_maintenance8_depth_color_compatible(
+                    s.vk_format,
+                    d.vk_format,
+                    src_aspect,
+                    dst_aspect,
+                )
+            {
+                let mut regions = Vec::with_capacity(mips as usize);
+                for mip in 0..mips {
+                    let w = ((s.desc.width as u32) >> mip).max(1);
+                    let h = (s.desc.height >> mip).max(1);
+                    let depth = if is_3d {
+                        (u32::from(s.desc.depth_or_array_size) >> mip).max(1)
+                    } else {
+                        1
+                    };
+                    regions.push(vk::ImageCopy {
+                        src_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: src_aspect,
+                            mip_level: mip,
+                            base_array_layer: 0,
+                            layer_count: layers,
+                        },
+                        src_offset: vk::Offset3D::default(),
+                        dst_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: dst_aspect,
+                            mip_level: mip,
+                            base_array_layer: 0,
+                            layer_count: layers,
+                        },
+                        dst_offset: vk::Offset3D::default(),
+                        extent: vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth,
+                        },
+                    });
+                }
+                crate::prof::inc_img_copies();
+                let q_start = self
+                    .prof
+                    .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+                unsafe {
+                    self.device.raw.cmd_copy_image(
+                        slot.buf,
+                        s.image,
+                        vk::ImageLayout::GENERAL,
+                        d.image,
+                        vk::ImageLayout::GENERAL,
+                        &regions,
+                    );
+                    let post = vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::GENERAL)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(d.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: dst_aspect,
+                            base_mip_level: 0,
+                            level_count: mips,
+                            base_array_layer: 0,
+                            layer_count: layers,
+                        });
+                    let dep = vk::DependencyInfo::default()
+                        .image_memory_barriers(std::slice::from_ref(&post));
+                    self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);
+                }
+                self.prof.end_scope(
+                    slot.buf,
+                    slot.queue,
+                    slot.rendering_active,
+                    q_start,
+                    StampKind::CopyImg,
+                    0,
+                    mips,
+                );
+                return;
+            }
             let bpp = depth_color_copy_bpp(s.vk_format, d.vk_format, src_aspect, dst_aspect);
             let mut src_regions = Vec::with_capacity(mips as usize);
             let mut dst_regions = Vec::with_capacity(mips as usize);
@@ -2545,13 +3851,26 @@ impl CmdManager {
                 });
                 cursor = offset + bytes;
             }
+            crate::prof::inc_img_copies();
+            let q_start = self
+                .prof
+                .begin_scope(slot.buf, slot.queue, slot.rendering_active);
             self.copy_image_via_staging(
                 &mut slot,
                 s.image,
-                d.image,
+                &d,
                 &src_regions,
                 &dst_regions,
                 cursor,
+            );
+            self.prof.end_scope(
+                slot.buf,
+                slot.queue,
+                slot.rendering_active,
+                q_start,
+                StampKind::CopyImg,
+                0,
+                mips,
             );
             return;
         }
@@ -2586,6 +3905,10 @@ impl CmdManager {
                 },
             });
         }
+        crate::prof::inc_img_copies();
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         unsafe {
             self.device.raw.cmd_copy_image(
                 slot.buf,
@@ -2596,6 +3919,15 @@ impl CmdManager {
                 &regions,
             );
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::CopyImg,
+            0,
+            mips,
+        );
     }
 
     pub fn cmd_copy_buffer_whole(&self, cmd: CmdListHandle, dst: BufferId, src: BufferId) {
@@ -2676,46 +4008,99 @@ impl CmdManager {
                     .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
                     && d.vk_format != s.vk_format;
                 if (d_aspect & s_aspect).is_empty() || ds_fmt_mismatch {
-                    let bpp = depth_color_copy_bpp(s.vk_format, d.vk_format, s_aspect, d_aspect);
-                    let bytes = u64::from(extent.width)
-                        * u64::from(extent.height)
-                        * u64::from(extent.depth)
-                        * bpp;
-                    let src_region = vk::BufferImageCopy {
-                        buffer_offset: 0,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: vk::ImageSubresourceLayers {
-                            aspect_mask: s_aspect,
-                            mip_level: s_mip,
-                            base_array_layer: s_layer,
-                            layer_count: 1,
-                        },
-                        image_offset: src_off,
-                        image_extent: extent,
+                    let s_mip_w = ((s.desc.width as u32) >> s_mip).max(1);
+                    let s_mip_h = (s.desc.height >> s_mip).max(1);
+                    let s_mip_d = if s.desc.dimension == 4 {
+                        (u32::from(s.desc.depth_or_array_size) >> s_mip).max(1)
+                    } else {
+                        1
                     };
-                    let dst_region = vk::BufferImageCopy {
-                        buffer_offset: 0,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: vk::ImageSubresourceLayers {
-                            aspect_mask: d_aspect,
-                            mip_level: d_mip,
-                            base_array_layer: d_layer,
-                            layer_count: 1,
-                        },
-                        image_offset: dst_off,
-                        image_extent: extent,
+                    let d_mip_w = ((d.desc.width as u32) >> d_mip).max(1);
+                    let d_mip_h = (d.desc.height >> d_mip).max(1);
+                    let d_mip_d = if d.desc.dimension == 4 {
+                        (u32::from(d.desc.depth_or_array_size) >> d_mip).max(1)
+                    } else {
+                        1
                     };
-                    self.copy_image_via_staging(
-                        &mut slot,
-                        s.image,
-                        d.image,
-                        std::slice::from_ref(&src_region),
-                        std::slice::from_ref(&dst_region),
-                        bytes,
-                    );
-                    return;
+                    let dims_valid = s.desc.dimension == d.desc.dimension
+                        && s.desc.sample_desc.count == d.desc.sample_desc.count
+                        && src_off.x >= 0
+                        && src_off.y >= 0
+                        && src_off.z >= 0
+                        && dst_off.x >= 0
+                        && dst_off.y >= 0
+                        && dst_off.z >= 0
+                        && (src_off.x as u32).saturating_add(extent.width) <= s_mip_w
+                        && (src_off.y as u32).saturating_add(extent.height) <= s_mip_h
+                        && (src_off.z as u32).saturating_add(extent.depth) <= s_mip_d
+                        && (dst_off.x as u32).saturating_add(extent.width) <= d_mip_w
+                        && (dst_off.y as u32).saturating_add(extent.height) <= d_mip_h
+                        && (dst_off.z as u32).saturating_add(extent.depth) <= d_mip_d;
+                    let can_maint8_direct = self.device.has_maintenance8
+                        && slot.queue == QueueKind::Graphics
+                        && dims_valid
+                        && is_maintenance8_depth_color_compatible(
+                            s.vk_format,
+                            d.vk_format,
+                            s_aspect,
+                            d_aspect,
+                        );
+                    if !can_maint8_direct {
+                        let bpp =
+                            depth_color_copy_bpp(s.vk_format, d.vk_format, s_aspect, d_aspect);
+                        let bytes = u64::from(extent.width)
+                            * u64::from(extent.height)
+                            * u64::from(extent.depth)
+                            * bpp;
+                        let src_region = vk::BufferImageCopy {
+                            buffer_offset: 0,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: s_aspect,
+                                mip_level: s_mip,
+                                base_array_layer: s_layer,
+                                layer_count: 1,
+                            },
+                            image_offset: src_off,
+                            image_extent: extent,
+                        };
+                        let dst_region = vk::BufferImageCopy {
+                            buffer_offset: 0,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: d_aspect,
+                                mip_level: d_mip,
+                                base_array_layer: d_layer,
+                                layer_count: 1,
+                            },
+                            image_offset: dst_off,
+                            image_extent: extent,
+                        };
+                        crate::prof::inc_img_copies();
+                        let q_start = self
+                            .prof
+                            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+                        self.copy_image_via_staging(
+                            &mut slot,
+                            s.image,
+                            &d,
+                            std::slice::from_ref(&src_region),
+                            std::slice::from_ref(&dst_region),
+                            bytes,
+                        );
+                        self.prof.end_scope(
+                            slot.buf,
+                            slot.queue,
+                            slot.rendering_active,
+                            q_start,
+                            StampKind::CopyImg,
+                            0,
+                            0,
+                        );
+                        return;
+                    }
                 }
                 let region = vk::ImageCopy {
                     src_subresource: vk::ImageSubresourceLayers {
@@ -2734,6 +4119,10 @@ impl CmdManager {
                     dst_offset: dst_off,
                     extent,
                 };
+                crate::prof::inc_img_copies();
+                let q_start = self
+                    .prof
+                    .begin_scope(slot.buf, slot.queue, slot.rendering_active);
                 unsafe {
                     self.device.raw.cmd_copy_image(
                         slot.buf,
@@ -2743,7 +4132,38 @@ impl CmdManager {
                         vk::ImageLayout::GENERAL,
                         std::slice::from_ref(&region),
                     );
+                    if s_aspect != d_aspect || ds_fmt_mismatch {
+                        let post = vk::ImageMemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                            .old_layout(vk::ImageLayout::GENERAL)
+                            .new_layout(vk::ImageLayout::GENERAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(d.image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: d_aspect,
+                                base_mip_level: d_mip,
+                                level_count: 1,
+                                base_array_layer: d_layer,
+                                layer_count: 1,
+                            });
+                        let dep = vk::DependencyInfo::default()
+                            .image_memory_barriers(std::slice::from_ref(&post));
+                        self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);
+                    }
                 }
+                self.prof.end_scope(
+                    slot.buf,
+                    slot.queue,
+                    slot.rendering_active,
+                    q_start,
+                    StampKind::CopyImg,
+                    0,
+                    0,
+                );
             }
             (
                 TextureCopyLocation::SubresourceIndex {
@@ -2793,6 +4213,10 @@ impl CmdManager {
                     },
                     image_extent: extent,
                 };
+                crate::prof::inc_img_copies();
+                let q_start = self
+                    .prof
+                    .begin_scope(slot.buf, slot.queue, slot.rendering_active);
                 unsafe {
                     self.device.raw.cmd_copy_buffer_to_image(
                         slot.buf,
@@ -2802,6 +4226,15 @@ impl CmdManager {
                         std::slice::from_ref(&region),
                     );
                 }
+                self.prof.end_scope(
+                    slot.buf,
+                    slot.queue,
+                    slot.rendering_active,
+                    q_start,
+                    StampKind::CopyImg,
+                    0,
+                    1,
+                );
             }
             (
                 TextureCopyLocation::PlacedFootprint {
@@ -2861,6 +4294,10 @@ impl CmdManager {
                     image_offset: img_off,
                     image_extent: extent,
                 };
+                crate::prof::inc_img_copies();
+                let q_start = self
+                    .prof
+                    .begin_scope(slot.buf, slot.queue, slot.rendering_active);
                 unsafe {
                     self.device.raw.cmd_copy_image_to_buffer(
                         slot.buf,
@@ -2870,6 +4307,15 @@ impl CmdManager {
                         std::slice::from_ref(&region),
                     );
                 }
+                self.prof.end_scope(
+                    slot.buf,
+                    slot.queue,
+                    slot.rendering_active,
+                    q_start,
+                    StampKind::CopyImg,
+                    0,
+                    2,
+                );
             }
             (
                 TextureCopyLocation::PlacedFootprint { .. },
@@ -3175,6 +4621,15 @@ impl CmdManager {
         dst_args_va: u64,
         budget_va: u64,
     ) {
+        let needs_count = (params.has_count & 1) != 0;
+        if src_args_va == 0 || dst_args_va == 0 || budget_va == 0 || (needs_count && count_va == 0)
+        {
+            self.warn_limited(format_args!(
+                "skipping cmd_clamp_indirect: zero GPU VA (src={src_args_va:#x}, count={count_va:#x}, dst={dst_args_va:#x}, budget={budget_va:#x}, has_count={:#x})",
+                params.has_count
+            ));
+            return;
+        }
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
@@ -3183,13 +4638,19 @@ impl CmdManager {
         slot.invalidate_bindings();
         let pre_clamp = vk::MemoryBarrier2::default()
             .src_stage_mask(
-                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                vk::PipelineStageFlags2::ALL_GRAPHICS
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER
+                    | vk::PipelineStageFlags2::TRANSFER,
             )
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
             .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
         let pre_dep =
             vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&pre_clamp));
+        crate::prof::inc_clamps_explicit();
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         unsafe {
             self.device.raw.cmd_pipeline_barrier2(slot.buf, &pre_dep);
         }
@@ -3204,13 +4665,26 @@ impl CmdManager {
         let comp_to_ind = vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
-            .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ);
+            .dst_stage_mask(
+                vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .dst_access_mask(
+                vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::SHADER_READ,
+            );
         let dep =
             vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&comp_to_ind));
         unsafe {
             self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);
         }
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::ClampExplicit,
+            0,
+            params.records,
+        );
     }
 
     pub fn cmd_card_compare(&self, cmd: CmdListHandle, desc: &CardComparePassDesc) {
@@ -3440,13 +4914,60 @@ impl CmdManager {
         scratch_va: u64,
         postbuild: Option<(BufferId, u64)>,
     ) {
+        if self.device.ext_accel_struct.is_none() {
+            return;
+        }
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
+        let as_kind = match inputs {
+            AccelStructInputs::TopLevel { .. } => {
+                crate::prof::inc_tlas_builds();
+                StampKind::TlasBuild
+            }
+            AccelStructInputs::BottomLevel { .. } => {
+                crate::prof::inc_blas_builds();
+                StampKind::BlasBuild
+            }
+        };
+        let q_build = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         self.rt
-            .cmd_build_accel_struct(slot.buf, dst, src, inputs, flags, scratch_va, postbuild);
+            .cmd_build_accel_struct(slot.buf, dst, src, inputs, flags, scratch_va, None);
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_build,
+            as_kind,
+            0,
+            0,
+        );
+        if let Some((post_buf, post_offset)) = postbuild {
+            crate::prof::inc_as_queries();
+            let q_qry = self
+                .prof
+                .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+            self.rt.cmd_emit_accel_struct_postbuild_info(
+                slot.buf,
+                dst,
+                RtPostbuildInfoKind::CompactedSize,
+                post_buf,
+                post_offset,
+            );
+            self.prof.end_scope(
+                slot.buf,
+                slot.queue,
+                slot.rendering_active,
+                q_qry,
+                StampKind::AsQuery,
+                0,
+                0,
+            );
+        }
     }
 
     pub fn cmd_copy_accel_struct(
@@ -3456,12 +4977,28 @@ impl CmdManager {
         src: AccelStructHandle,
         mode: AccelStructCopyMode,
     ) {
+        if self.device.ext_accel_struct.is_none() {
+            return;
+        }
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
+        crate::prof::inc_as_copies();
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         self.rt.cmd_copy_accel_struct(slot.buf, dst, src, mode);
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::AsCopy,
+            0,
+            0,
+        );
     }
 
     pub fn cmd_emit_accel_struct_postbuild_info(
@@ -3477,8 +5014,21 @@ impl CmdManager {
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
+        crate::prof::inc_as_queries();
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
         self.rt
             .cmd_emit_accel_struct_postbuild_info(slot.buf, accel, kind, dst, dst_offset);
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::AsQuery,
+            0,
+            0,
+        );
     }
     fn ensure_dispatch_scratch(
         &self,
@@ -3496,7 +5046,7 @@ impl CmdManager {
         let alloc_bytes = off.saturating_add(need_bytes).max(4096).next_power_of_two();
         let new_id = self
             .resources
-            .create_buffer(MemoryKind::Card, MemoryPool::Copies, alloc_bytes, true, false)
+            .create_buffer_no_zero(MemoryKind::Card, MemoryPool::Copies, alloc_bytes, true, false)
             .ok()?;
         if let Some((old_id, _)) = slot.dispatch_scratch.replace((new_id, alloc_bytes)) {
             slot.retired_buffers.push(old_id);
@@ -3526,6 +5076,19 @@ impl CmdManager {
 
 impl Drop for CmdManager {
     fn drop(&mut self) {
+        let has_deferred = self
+            .pool_cache
+            .lock()
+            .map(|c| !c.deferred.is_empty())
+            .unwrap_or(false);
+        let has_init_in_flight = self
+            .init_state
+            .lock()
+            .map(|s| !s.in_flight.is_empty())
+            .unwrap_or(false);
+        if has_deferred || has_init_in_flight {
+            self.device.wait_idle();
+        }
         let all = self.lists.drain_all();
         for slot_arc in all {
             let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -3540,6 +5103,23 @@ impl Drop for CmdManager {
             }
             unsafe {
                 self.device.raw.destroy_command_pool(slot.pool, None);
+            }
+        }
+        if let Ok(mut cache) = self.pool_cache.lock() {
+            for item in cache.deferred.drain(..) {
+                for buf_id in item.buffers {
+                    self.resources.destroy_buffer(buf_id);
+                }
+                unsafe {
+                    self.device.raw.destroy_command_pool(item.pool, None);
+                }
+            }
+            for bucket in &mut cache.free {
+                for (pool, _) in bucket.drain(..) {
+                    unsafe {
+                        self.device.raw.destroy_command_pool(pool, None);
+                    }
+                }
             }
         }
         if let Ok(mut state) = self.init_state.lock() {
@@ -3730,7 +5310,7 @@ fn map_sync(sync: u32, has_mesh: bool, has_accel: bool) -> vk::PipelineStageFlag
     }
     if (sync & BarrierSync::COPY_RTAS.0) != 0 {
         out |= if has_accel {
-            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR
+            vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
         } else {
             vk::PipelineStageFlags2::COPY
         };
@@ -4142,6 +5722,67 @@ fn footprint_copy_params(
         }
     };
     (row_len, img_height, extent, placed.offset + extra_off)
+}
+
+fn is_maintenance8_depth_color_compatible(
+    src_fmt: vk::Format,
+    dst_fmt: vk::Format,
+    src_aspect: vk::ImageAspectFlags,
+    dst_aspect: vk::ImageAspectFlags,
+) -> bool {
+    let pair = |ds_fmt: vk::Format,
+                color_fmt: vk::Format,
+                ds_aspect: vk::ImageAspectFlags,
+                color_aspect: vk::ImageAspectFlags|
+     -> bool {
+        if color_aspect != vk::ImageAspectFlags::COLOR {
+            return false;
+        }
+        match ds_fmt {
+            vk::Format::D32_SFLOAT => {
+                ds_aspect == vk::ImageAspectFlags::DEPTH
+                    && matches!(
+                        color_fmt,
+                        vk::Format::R32_UINT | vk::Format::R32_SINT | vk::Format::R32_SFLOAT
+                    )
+            }
+            vk::Format::D16_UNORM => {
+                ds_aspect == vk::ImageAspectFlags::DEPTH
+                    && matches!(
+                        color_fmt,
+                        vk::Format::R16_UINT
+                            | vk::Format::R16_SINT
+                            | vk::Format::R16_UNORM
+                            | vk::Format::R16_SFLOAT
+                    )
+            }
+            vk::Format::S8_UINT => {
+                ds_aspect == vk::ImageAspectFlags::STENCIL
+                    && matches!(
+                        color_fmt,
+                        vk::Format::R8_UINT | vk::Format::R8_SINT | vk::Format::R8_UNORM
+                    )
+            }
+            vk::Format::D32_SFLOAT_S8_UINT => {
+                if ds_aspect == vk::ImageAspectFlags::DEPTH {
+                    matches!(
+                        color_fmt,
+                        vk::Format::R32_UINT | vk::Format::R32_SINT | vk::Format::R32_SFLOAT
+                    )
+                } else if ds_aspect == vk::ImageAspectFlags::STENCIL {
+                    matches!(
+                        color_fmt,
+                        vk::Format::R8_UINT | vk::Format::R8_SINT | vk::Format::R8_UNORM
+                    )
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    };
+    pair(src_fmt, dst_fmt, src_aspect, dst_aspect)
+        || pair(dst_fmt, src_fmt, dst_aspect, src_aspect)
 }
 
 fn depth_color_copy_bpp(

@@ -4953,7 +4953,7 @@ pub(crate) use win::report;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -4965,7 +4965,7 @@ mod linux {
 
     use super::POSITION_COUNTS_AT;
     use crate::askwhy::{Ask, Who};
-    use crate::host::HostList;
+    use crate::host::{HostList, OwnedBuffer};
 
     const POOL_MB: u64 = 512;
     const POSITION_COUNTS: u32 = 16;
@@ -5077,8 +5077,12 @@ mod linux {
         backend.cmd_build_accel_struct(cmd, empty, None, &empty_inputs, 0, scratch_va, None);
         let _ = backend.close_cmd_list(cmd);
         let fence = backend.create_fence(0).ok()?;
-        let _ = backend.queue_submit(QueueKind::Graphics, &[cmd], &[], &[(fence, 1)]);
-        let _ = backend.fence_wait_cpu(fence, 1, 2_000_000_000);
+        if backend.queue_submit(QueueKind::Graphics, &[cmd], &[], &[(fence, 1)]).is_ok()
+            && !matches!(backend.fence_wait_cpu(fence, 1, 2_000_000_000), Ok(true))
+        {
+            tracing::warn!("host ray tracing: bootstrap fence wait did not finish in 2s; waiting for device idle");
+            backend.wait_idle();
+        }
         backend.destroy_fence(fence);
         backend.destroy_cmd_list(cmd);
         backend.destroy_buffer(scratch_buf);
@@ -5189,7 +5193,7 @@ mod linux {
     }
 
     struct Block {
-        buf: BufferId,
+        buf: OwnedBuffer,
         gpu: u64,
         len: u64,
     }
@@ -5208,22 +5212,15 @@ mod linux {
 
     struct AccelOwned {
         handle: AccelStructHandle,
-        buf: BufferId,
-        owned_buf: bool,
+        backing: OwnedBuffer,
     }
 
     impl Drop for AccelOwned {
         fn drop(&mut self) {
             if let Some(h) = crate::host::host() {
                 h.retire_accel_struct(self.handle);
-                if self.owned_buf {
-                    h.retire_buffer(self.buf);
-                }
             } else if let Some(backend) = crate::backend::backend() {
                 backend.destroy_accel_struct(self.handle);
-                if self.owned_buf {
-                    backend.destroy_buffer(self.buf);
-                }
             }
         }
     }
@@ -5247,11 +5244,264 @@ mod linux {
         }
     }
 
+    const CARD_CHUNK_MIN: u64 = 2 << 20;
+    const CARD_POOL_MAX_BYTES: u64 = 64 << 20;
+    const UPLOAD_CHUNK_MIN: u64 = 64 << 10;
+    const UPLOAD_POOL_MAX_BYTES: u64 = 8 << 20;
+    const TEMP_POOL_MAX_COUNT: usize = 32;
+
+    struct PooledBuffer {
+        id: BufferId,
+        gpu: u64,
+        ptr: usize,
+        cap: u64,
+        upload: bool,
+    }
+
+    struct TempSubPool {
+        free: Vec<PooledBuffer>,
+        pending: VecDeque<(u64, PooledBuffer)>,
+        cached_bytes: u64,
+        max_bytes: u64,
+        max_count: usize,
+    }
+
+    impl TempSubPool {
+        const fn new(max_bytes: u64, max_count: usize) -> Self {
+            Self {
+                free: Vec::new(),
+                pending: VecDeque::new(),
+                cached_bytes: 0,
+                max_bytes,
+                max_count,
+            }
+        }
+
+        fn push_free_or_retire(&mut self, buf: PooledBuffer, retire: &mut Vec<BufferId>) {
+            if self.free.len() + self.pending.len() < self.max_count
+                && self.cached_bytes.saturating_add(buf.cap) <= self.max_bytes
+            {
+                self.cached_bytes += buf.cap;
+                self.free.push(buf);
+            } else {
+                retire.push(buf.id);
+            }
+        }
+
+        fn sweep(&mut self, done: u64, retire: &mut Vec<BufferId>) {
+            while self.pending.front().is_some_and(|&(v, _)| v <= done) {
+                if let Some((_, buf)) = self.pending.pop_front() {
+                    self.cached_bytes = self.cached_bytes.saturating_sub(buf.cap);
+                    self.push_free_or_retire(buf, retire);
+                }
+            }
+        }
+
+        fn take_free(&mut self, need: u64) -> Option<PooledBuffer> {
+            let best = self
+                .free
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.cap >= need)
+                .min_by_key(|(_, b)| b.cap)
+                .map(|(i, _)| i)?;
+            let buf = self.free.swap_remove(best);
+            self.cached_bytes = self.cached_bytes.saturating_sub(buf.cap);
+            Some(buf)
+        }
+
+        fn release(&mut self, buf: PooledBuffer, tag: u64, done: u64, retire: &mut Vec<BufferId>) {
+            if tag <= done {
+                self.push_free_or_retire(buf, retire);
+            } else if self.free.len() + self.pending.len() < self.max_count
+                && self.cached_bytes.saturating_add(buf.cap) <= self.max_bytes
+            {
+                self.cached_bytes += buf.cap;
+                self.pending.push_back((tag, buf));
+            } else {
+                retire.push(buf.id);
+            }
+        }
+    }
+
+    struct TempPool {
+        card: TempSubPool,
+        upload: TempSubPool,
+    }
+
+    static TEMP_POOL: Mutex<TempPool> = Mutex::new(TempPool {
+        card: TempSubPool::new(CARD_POOL_MAX_BYTES, TEMP_POOL_MAX_COUNT),
+        upload: TempSubPool::new(UPLOAD_POOL_MAX_BYTES, TEMP_POOL_MAX_COUNT),
+    });
+
+    fn retire_buffers(ids: Vec<BufferId>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(h) = crate::host::host() {
+            for id in ids {
+                h.retire_buffer(id);
+            }
+        } else if let Some(b) = crate::backend::backend() {
+            for id in ids {
+                b.destroy_buffer(id);
+            }
+        }
+    }
+
+    fn take_temp_buf(
+        backend: &dyn larp_gpu_abi::HostBackend,
+        need: u64,
+        upload: bool,
+    ) -> Option<PooledBuffer> {
+        let mut retire = Vec::new();
+        let cached = {
+            let mut pool = TEMP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let done = crate::host::finished();
+            let sub = if upload { &mut pool.upload } else { &mut pool.card };
+            sub.sweep(done, &mut retire);
+            sub.take_free(need)
+        };
+        retire_buffers(retire);
+        if let Some(buf) = cached {
+            return Some(buf);
+        }
+        let min_chunk = if upload { UPLOAD_CHUNK_MIN } else { CARD_CHUNK_MIN };
+        let alloc_size = if need <= min_chunk {
+            min_chunk
+        } else {
+            need.checked_next_power_of_two().unwrap_or_else(|| need.next_multiple_of(4096))
+        };
+        let kind = if upload { MemoryKind::Upload } else { MemoryKind::Card };
+        let id = backend.create_buffer(kind, MemoryPool::RayTracing, alloc_size, !upload, false).ok()?;
+        let ptr = if upload {
+            let Some(p) = backend.buffer_mapped_ptr(id) else {
+                backend.destroy_buffer(id);
+                return None;
+            };
+            p as usize
+        } else {
+            0
+        };
+        let gpu = backend.buffer_gpu_address(id);
+        Some(PooledBuffer { id, gpu, ptr, cap: alloc_size, upload })
+    }
+
+    fn return_temp_bufs(bufs: Vec<PooledBuffer>) {
+        if bufs.is_empty() {
+            return;
+        }
+        let mut retire = Vec::new();
+        {
+            let mut pool = TEMP_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let tag = crate::host::started();
+            let done = crate::host::finished();
+            pool.card.sweep(done, &mut retire);
+            pool.upload.sweep(done, &mut retire);
+            for buf in bufs {
+                let sub = if buf.upload { &mut pool.upload } else { &mut pool.card };
+                sub.release(buf, tag, done, &mut retire);
+            }
+        }
+        retire_buffers(retire);
+    }
+
+    struct PooledBufferGuard(Option<PooledBuffer>);
+
+    impl PooledBufferGuard {
+        fn new(buf: PooledBuffer) -> Self {
+            Self(Some(buf))
+        }
+    }
+
+    impl Drop for PooledBufferGuard {
+        fn drop(&mut self) {
+            if let Some(buf) = self.0.take() {
+                return_temp_bufs(vec![buf]);
+            }
+        }
+    }
+
+    struct PooledTempBufs(Vec<PooledBuffer>);
+
+    impl Drop for PooledTempBufs {
+        fn drop(&mut self) {
+            return_temp_bufs(std::mem::take(&mut self.0));
+        }
+    }
+
+    struct BatchArena {
+        upload: bool,
+        active: Option<(PooledBuffer, u64)>,
+        used: Vec<PooledBuffer>,
+    }
+
+    impl BatchArena {
+        fn new(upload: bool) -> Self {
+            Self { upload, active: None, used: Vec::new() }
+        }
+
+        fn alloc(
+            &mut self,
+            backend: &dyn larp_gpu_abi::HostBackend,
+            size: u64,
+            align: u64,
+        ) -> Option<(u64, *mut u8)> {
+            let size = size.max(1);
+            let align = align.max(1);
+            if let Some((ref buf, ref mut cursor)) = self.active {
+                let aligned_va = (buf.gpu + *cursor).next_multiple_of(align);
+                let off = aligned_va - buf.gpu;
+                if off.checked_add(size).is_some_and(|end| end <= buf.cap) {
+                    *cursor = off + size;
+                    let ptr = if self.upload {
+                        (buf.ptr as *mut u8).wrapping_add(off as usize)
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    return Some((aligned_va, ptr));
+                }
+            }
+            let need = size.checked_add(align)?;
+            let buf = take_temp_buf(backend, need, self.upload)?;
+            let aligned_va = buf.gpu.next_multiple_of(align);
+            let off = aligned_va - buf.gpu;
+            if off.checked_add(size).is_none_or(|end| end > buf.cap) {
+                return_temp_bufs(vec![buf]);
+                return None;
+            }
+            let ptr = if self.upload {
+                (buf.ptr as *mut u8).wrapping_add(off as usize)
+            } else {
+                std::ptr::null_mut()
+            };
+            if let Some((prev, _)) = self.active.replace((buf, off + size)) {
+                self.used.push(prev);
+            }
+            Some((aligned_va, ptr))
+        }
+
+        fn drain_into(&mut self, out: &mut Vec<PooledBuffer>) {
+            if let Some((buf, _)) = self.active.take() {
+                out.push(buf);
+            }
+            out.append(&mut self.used);
+        }
+    }
+
+    impl Drop for BatchArena {
+        fn drop(&mut self) {
+            let mut bufs = Vec::new();
+            self.drain_into(&mut bufs);
+            return_temp_bufs(bufs);
+        }
+    }
+
     struct BlasTableCache {
         generation: u64,
         entries: u32,
-        tbl_buf: crate::host::OwnedBuffer,
-        cpy_buf: crate::host::OwnedBuffer,
+        tbl_buf: Arc<PooledBufferGuard>,
+        cpy_buf: Arc<PooledBufferGuard>,
         tbl_va: u64,
         cpy_va: u64,
         holds: Vec<Arc<Structure>>,
@@ -5275,7 +5525,7 @@ mod linux {
 
     fn blas_table(
         backend: &'static dyn larp_gpu_abi::HostBackend,
-    ) -> Option<(u32, u64, u64, crate::host::OwnedBuffer, crate::host::OwnedBuffer, Vec<Arc<Structure>>)> {
+    ) -> Option<(u32, u64, u64, Arc<PooledBufferGuard>, Arc<PooledBufferGuard>, Vec<Arc<Structure>>)> {
         let generation = BLAS_GEN.load(Ordering::Acquire);
         {
             let guard = BLAS_TABLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -5298,31 +5548,29 @@ mod linux {
         let entries = table.len() as u32;
         let table_bytes = (table.len().max(1) * 16) as u64;
         let copies_bytes = (table.len().max(1) * 4) as u64;
-        let tbl_raw = backend.create_buffer(MemoryKind::Upload, MemoryPool::RayTracing, table_bytes, false, false).ok()?;
-        let cpy_raw = match backend.create_buffer(MemoryKind::Upload, MemoryPool::RayTracing, copies_bytes, false, false) {
-            Ok(b) => b,
-            Err(_) => {
-                backend.destroy_buffer(tbl_raw);
+        let tbl_pooled = take_temp_buf(backend, table_bytes, true)?;
+        let cpy_pooled = match take_temp_buf(backend, copies_bytes, true) {
+            Some(b) => b,
+            None => {
+                return_temp_bufs(vec![tbl_pooled]);
                 return None;
             }
         };
-        if let Some(ptr) = backend.buffer_mapped_ptr(tbl_raw) {
-            for (idx, &(k, gpu, _)) in table.iter().enumerate() {
-                unsafe {
-                    ptr.add(idx * 16).cast::<u64>().write(k);
-                    ptr.add(idx * 16 + 8).cast::<u64>().write(gpu);
-                }
+        let tbl_ptr = tbl_pooled.ptr as *mut u8;
+        for (idx, &(k, gpu, _)) in table.iter().enumerate() {
+            unsafe {
+                tbl_ptr.add(idx * 16).cast::<u64>().write(k);
+                tbl_ptr.add(idx * 16 + 8).cast::<u64>().write(gpu);
             }
         }
-        if let Some(ptr) = backend.buffer_mapped_ptr(cpy_raw) {
-            for (idx, &(_, _, off)) in table.iter().enumerate() {
-                unsafe { ptr.add(idx * 4).cast::<u32>().write(off) };
-            }
+        let cpy_ptr = cpy_pooled.ptr as *mut u8;
+        for (idx, &(_, _, off)) in table.iter().enumerate() {
+            unsafe { cpy_ptr.add(idx * 4).cast::<u32>().write(off) };
         }
-        let tbl_va = backend.buffer_gpu_address(tbl_raw);
-        let cpy_va = backend.buffer_gpu_address(cpy_raw);
-        let tbl_buf = crate::host::OwnedBuffer::new(tbl_raw);
-        let cpy_buf = crate::host::OwnedBuffer::new(cpy_raw);
+        let tbl_va = tbl_pooled.gpu;
+        let cpy_va = cpy_pooled.gpu;
+        let tbl_buf = Arc::new(PooledBufferGuard::new(tbl_pooled));
+        let cpy_buf = Arc::new(PooledBufferGuard::new(cpy_pooled));
         let mut guard = BLAS_TABLE.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(BlasTableCache {
             generation,
@@ -5349,12 +5597,14 @@ mod linux {
     }
 
     fn remake_shown(title: u64) {
+        let empty_handle = made().map(|r| r.empty);
         let live_handle = MAP
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&title)
             .filter(|s| s.top)
-            .map(|s| s.owned.handle);
+            .map(|s| s.owned.handle)
+            .or(empty_handle);
         let handles: Vec<u64> = {
             let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
             shown
@@ -5507,7 +5757,7 @@ mod linux {
             return at;
         };
         let gpu = backend.buffer_gpu_address(buf);
-        blocks().by_gpu.insert(gpu, Block { buf, gpu, len: size });
+        blocks().by_gpu.insert(gpu, Block { buf: OwnedBuffer::new(buf), gpu, len: size });
         gpu
     }
 
@@ -5516,10 +5766,15 @@ mod linux {
             return true;
         }
         if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
-            if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&at).is_some_and(|s| !s.top) {
-                bump_blas_gen();
-            }
+            let removed_s = MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
             POST_MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at as usize));
+            if let Some(s) = removed_s {
+                if s.top {
+                    remake_shown(at);
+                } else {
+                    bump_blas_gen();
+                }
+            }
             return true;
         }
         let removed = {
@@ -5536,9 +5791,14 @@ mod linux {
             let mut m = MAP.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<u64> = m.range(at..at + block.len).map(|(&k, _)| k).collect();
             let mut removed_blas = false;
+            let mut removed_top = Vec::new();
             for k in keys {
-                if m.remove(&k).is_some_and(|s| !s.top) {
-                    removed_blas = true;
+                if let Some(s) = m.remove(&k) {
+                    if s.top {
+                        removed_top.push(k);
+                    } else {
+                        removed_blas = true;
+                    }
                 }
             }
             drop(m);
@@ -5551,21 +5811,24 @@ mod linux {
                 pm.remove(&k);
             }
             drop(pm);
-            if let Some(h) = crate::host::host() {
-                h.retire_buffer(block.buf);
-            } else if let Some(backend) = crate::backend::backend() {
-                backend.destroy_buffer(block.buf);
+            for k in removed_top {
+                remake_shown(k);
             }
             return false;
         }
-        if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&at).is_some_and(|s| !s.top) {
-            bump_blas_gen();
-        }
+        let removed_s = MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
         POST_MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at as usize));
+        if let Some(s) = removed_s {
+            if s.top {
+                remake_shown(at);
+            } else {
+                bump_blas_gen();
+            }
+        }
         true
     }
 
-    fn find_block_offset(dest: u64) -> Option<(BufferId, u64, u64)> {
+    fn find_block_offset(dest: u64) -> Option<(OwnedBuffer, u64, u64)> {
         let in_arena = crate::bvh::in_arena(dest);
         let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
         let b = blocks();
@@ -5581,7 +5844,7 @@ mod linux {
         } else {
             0
         };
-        (avail > 0).then_some((block.buf, offset, avail))
+        (avail > 0).then(|| (block.buf.clone(), offset, avail))
     }
 
     pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
@@ -5636,7 +5899,8 @@ mod linux {
             created_new: bool,
         }
         crate::list::with_recording(list as crate::object::This, |l, state| {
-            let mut decoded_bufs: Vec<BufferId> = Vec::new();
+            let mut card_arena = BatchArena::new(false);
+            let mut upload_arena = BatchArena::new(true);
             let mut remake_titles: Vec<u64> = Vec::new();
             let mut pending: Vec<PendingBuild> = Vec::new();
             let mut scratch_len = 0u64;
@@ -5677,11 +5941,9 @@ mod linux {
                             }
                             continue;
                         };
-                        let Ok(inst_buf) = backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, u64::from(h.count) * 64, true, false) else {
+                        let Some((out_va, _)) = card_arena.alloc(backend, u64::from(h.count) * 64, 256) else {
                             continue;
                         };
-                        let out_va = backend.buffer_gpu_address(inst_buf);
-                        decoded_bufs.push(inst_buf);
                         let array_va = ready.pool_gpu + range.at;
                         l.hold(Box::new(range.clone()));
                         tlas_range = Some(range);
@@ -5730,13 +5992,11 @@ mod linux {
                                 if let (Some(hdr_va), Some(src_va)) = (
                                     crate::memory::host_address(l, vb_title.saturating_sub(32), 32, Ask::sized(Who::RtRange, 32)),
                                     crate::memory::host_address(l, vb_title, vlen, Ask::sized(Who::RtRange, vlen)),
-                                ) && let Ok(dst_buf) = backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, u64::from(geo.vertex_count) * 12, true, false)
+                                ) && let Some((dst_va, _)) = card_arena.alloc(backend, u64::from(geo.vertex_count) * 12, 256)
                                 {
-                                    let dst_va = backend.buffer_gpu_address(dst_buf);
                                     ensure_prep_barrier(l.list);
                                     backend.cmd_rt_decode_positions(l.list, geo.vertex_count, stride as u32, hdr_va, src_va, dst_va);
                                     ran_compute = true;
-                                    decoded_bufs.push(dst_buf);
                                     geo.vertex_buffer_va = dst_va;
                                 } else {
                                     ok = false;
@@ -5756,14 +6016,12 @@ mod linux {
                                 let tris = geo.index_count / 3;
                                 let packed_len = crate::bvh::packed_indices(ib_title).max(16);
                                 if let Some(src_va) = crate::memory::host_address(l, ib_title, packed_len, Ask::sized(Who::RtRange, packed_len))
-                                    && let Ok(dst_buf) = backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, u64::from(tris).next_multiple_of(2) * 6, true, false)
+                                    && let Some((dst_va, _)) = card_arena.alloc(backend, u64::from(tris).next_multiple_of(2) * 6, 256)
                                 {
-                                    let dst_va = backend.buffer_gpu_address(dst_buf);
                                     let bias = (src_va & 3) as u32;
                                     ensure_prep_barrier(l.list);
                                     backend.cmd_rt_decode_indices(l.list, tris, swap, bias, src_va - u64::from(bias), dst_va);
                                     ran_compute = true;
-                                    decoded_bufs.push(dst_buf);
                                     geo.index_buffer_va = dst_va;
                                 } else {
                                     ok = false;
@@ -5792,29 +6050,17 @@ mod linux {
                         geometries.push(geo);
                     }
                     if ok && !transforms.is_empty() {
-                        let tf_size = (transforms.len() as u64) * 48 + 16;
-                        match backend.create_buffer(MemoryKind::Upload, MemoryPool::RayTracing, tf_size, false, false) {
-                            Ok(tf_buf) => {
-                                if let Some(ptr) = backend.buffer_mapped_ptr(tf_buf) {
-                                    let raw_va = backend.buffer_gpu_address(tf_buf);
-                                    let aligned_va = raw_va.next_multiple_of(16);
-                                    let pad = (aligned_va - raw_va) as usize;
-                                    for (idx, (gi, bytes)) in transforms.into_iter().enumerate() {
-                                        let off = idx * 48;
-                                        unsafe {
-                                            std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<u8>(), ptr.add(pad + off), 48);
-                                        }
-                                        geometries[gi].transform_va = aligned_va + off as u64;
-                                    }
-                                    decoded_bufs.push(tf_buf);
-                                } else {
-                                    backend.destroy_buffer(tf_buf);
-                                    ok = false;
+                        let tf_size = (transforms.len() as u64) * 48;
+                        if let Some((aligned_va, ptr)) = upload_arena.alloc(backend, tf_size, 16) {
+                            for (idx, (gi, bytes)) in transforms.into_iter().enumerate() {
+                                let off = idx * 48;
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<u8>(), ptr.add(off), 48);
                                 }
+                                geometries[gi].transform_va = aligned_va + off as u64;
                             }
-                            Err(_) => {
-                                ok = false;
-                            }
+                        } else {
+                            ok = false;
                         }
                     }
                     if !ok {
@@ -5874,22 +6120,19 @@ mod linux {
                 let (owned, gpu, size, created_new) = if let Some(ref existing) = in_place {
                     (existing.owned.clone(), existing.gpu, existing.size, false)
                 } else {
-                    let (buf, offset, owned_buf) = match find_block_offset(dest) {
-                        Some((b, off, avail)) if avail >= result_size && off.is_multiple_of(256) => (b, off, false),
+                    let (backing, offset) = match find_block_offset(dest) {
+                        Some((b, off, avail)) if avail >= result_size && off.is_multiple_of(256) => (b, off),
                         _ => match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, result_size, true, true) {
-                            Ok(b) => (b, 0, true),
+                            Ok(b) => (OwnedBuffer::new(b), 0),
                             Err(_) => continue,
                         },
                     };
                     let level = if h.top { AccelStructLevel::TopLevel } else { AccelStructLevel::BottomLevel };
-                    let Ok(handle) = backend.create_accel_struct(level, buf, offset, result_size) else {
-                        if owned_buf {
-                            backend.destroy_buffer(buf);
-                        }
+                    let Ok(handle) = backend.create_accel_struct(level, backing.id(), offset, result_size) else {
                         continue;
                     };
                     let gpu = backend.accel_struct_gpu_address(handle);
-                    (Arc::new(AccelOwned { handle, buf, owned_buf }), gpu, result_size, true)
+                    (Arc::new(AccelOwned { handle, backing }), gpu, result_size, true)
                 };
                 let handle = owned.handle;
 
@@ -5972,10 +6215,8 @@ mod linux {
             }
 
             if !pending.is_empty() {
-                match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, scratch_len + 256, true, false) {
-                    Ok(scratch_buf) => {
-                        let scratch_base = backend.buffer_gpu_address(scratch_buf).next_multiple_of(256);
-                        decoded_bufs.push(scratch_buf);
+                match card_arena.alloc(backend, scratch_len.max(256), 256) {
+                    Some((scratch_base, _)) => {
                         emit_barrier(
                             backend,
                             l.list,
@@ -6097,7 +6338,7 @@ mod linux {
                                 | BarrierAccess::UNORDERED_ACCESS.0,
                         );
                     }
-                    Err(_) => {
+                    None => {
                         let mut m = MAP.lock().unwrap_or_else(|e| e.into_inner());
                         let mut removed_blas = false;
                         for job in &pending {
@@ -6119,22 +6360,11 @@ mod linux {
             if ran_compute {
                 state.host_compute_lost();
             }
-            if !decoded_bufs.is_empty() {
-                struct TempBufs(Vec<BufferId>);
-                impl Drop for TempBufs {
-                    fn drop(&mut self) {
-                        if let Some(h) = crate::host::host() {
-                            for &id in &self.0 {
-                                h.retire_buffer(id);
-                            }
-                        } else if let Some(b) = crate::backend::backend() {
-                            for &id in &self.0 {
-                                b.destroy_buffer(id);
-                            }
-                        }
-                    }
-                }
-                l.hold(Box::new(TempBufs(decoded_bufs)));
+            let mut held_bufs = Vec::new();
+            card_arena.drain_into(&mut held_bufs);
+            upload_arena.drain_into(&mut held_bufs);
+            if !held_bufs.is_empty() {
+                l.hold(Box::new(PooledTempBufs(held_bufs)));
             }
         });
     }
@@ -6150,18 +6380,15 @@ mod linux {
         };
         let copy_mode = if compact.is_some() { AccelStructCopyMode::Compact } else { AccelStructCopyMode::Clone };
         let size = compact.unwrap_or(src.size);
-        let (buf, offset, owned_buf) = match find_block_offset(dest) {
-            Some((b, off, avail)) if avail >= size && off.is_multiple_of(256) => (b, off, false),
+        let (backing, offset) = match find_block_offset(dest) {
+            Some((b, off, avail)) if avail >= size && off.is_multiple_of(256) => (b, off),
             _ => match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, size, true, true) {
-                Ok(b) => (b, 0, true),
+                Ok(b) => (OwnedBuffer::new(b), 0),
                 Err(_) => return,
             },
         };
         let level = if src.top { AccelStructLevel::TopLevel } else { AccelStructLevel::BottomLevel };
-        let Ok(dst_handle) = backend.create_accel_struct(level, buf, offset, size) else {
-            if owned_buf {
-                backend.destroy_buffer(buf);
-            }
+        let Ok(dst_handle) = backend.create_accel_struct(level, backing.id(), offset, size) else {
             return;
         };
         let gpu = backend.accel_struct_gpu_address(dst_handle);
@@ -6170,7 +6397,7 @@ mod linux {
             Some((r.at, new_r))
         });
         let dst = Arc::new(Structure {
-            owned: Arc::new(AccelOwned { handle: dst_handle, buf, owned_buf }),
+            owned: Arc::new(AccelOwned { handle: dst_handle, backing }),
             gpu,
             top: src.top,
             flags: if compact.is_some() { src.flags & !ALLOW_COMPACTION } else { src.flags },
@@ -6188,8 +6415,8 @@ mod linux {
             emit_barrier(
                 backend,
                 l.list,
-                BarrierSync::BUILD_RTAS.0 | BarrierSync::COPY_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
-                BarrierAccess::RTAS_WRITE.0 | BarrierAccess::UNORDERED_ACCESS.0,
+                BarrierSync::ALL.0,
+                BarrierAccess::COMMON.0,
                 BarrierSync::COPY_RTAS.0 | BarrierSync::COMPUTE_SHADING.0,
                 BarrierAccess::RTAS_READ.0
                     | BarrierAccess::RTAS_WRITE.0
@@ -6345,7 +6572,7 @@ mod linux {
             let m = MAP.lock().unwrap_or_else(|e| e.into_inner());
             m.get(&title)
                 .filter(|s| s.top)
-                .map_or((ready.empty, ready.empty_gpu, ready.empty_buf, false), |s| (s.owned.handle, s.gpu, s.owned.buf, true))
+                .map_or((ready.empty, ready.empty_gpu, ready.empty_buf, false), |s| (s.owned.handle, s.gpu, s.owned.backing.id(), true))
         };
         if handle != 0 {
             SHOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, (title, Some(accel)));
@@ -6363,7 +6590,7 @@ mod linux {
         let found = MAP.lock().unwrap_or_else(|e| e.into_inner()).get(&title).filter(|s| s.top).cloned();
         let (gpu, buf) = if let Some(s) = found {
             let gpu = s.gpu;
-            let buf = s.owned.buf;
+            let buf = s.owned.backing.id();
             list.hold(Box::new(s));
             note_live_tlas_bind();
             (gpu, buf)
@@ -6375,9 +6602,9 @@ mod linux {
     }
 
     pub(crate) fn heap_structures(list: &HostList, _hash: &str) -> bool {
-        if made().is_none() {
+        let Some(ready) = made() else {
             return false;
-        }
+        };
         let entries: Vec<(u64, u64, Option<AccelStructHandle>)> = {
             let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
             shown.iter().map(|(&h, &(t, a))| (h, t, a)).collect()
@@ -6392,8 +6619,8 @@ mod linux {
                     stale.push(h);
                     continue;
                 }
-                let live_handle = m.get(&title).filter(|s| s.top).map(|s| s.owned.handle);
-                if last_handle.is_none() || (live_handle.is_some() && last_handle != live_handle) {
+                let live_handle = m.get(&title).filter(|s| s.top).map(|s| s.owned.handle).or(Some(ready.empty));
+                if last_handle.is_none() || last_handle != live_handle {
                     unmade.push(h);
                 }
                 if !titles.contains(&title) {
@@ -6465,6 +6692,40 @@ mod linux {
             assert_eq!(entry, Some((title, None)));
             assert!(show(0, title, heap, 0).is_none());
             assert!(!SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&0));
+        }
+
+        #[test]
+        fn temp_sub_pool_respects_async_fence_and_best_fit() {
+            let mut sub = TempSubPool::new(8 << 20, 4);
+            let mut retire = Vec::new();
+            let b_small = PooledBuffer {
+                id: BufferId::from_parts(1, 1),
+                gpu: 0x1000,
+                ptr: 0,
+                cap: 2 << 20,
+                upload: false,
+            };
+            let b_large = PooledBuffer {
+                id: BufferId::from_parts(2, 1),
+                gpu: 0x2000,
+                ptr: 0,
+                cap: 4 << 20,
+                upload: false,
+            };
+            sub.release(b_large, 5, 4, &mut retire);
+            sub.release(b_small, 5, 4, &mut retire);
+            assert!(retire.is_empty());
+            assert!(sub.take_free(1 << 20).is_none());
+
+            sub.sweep(4, &mut retire);
+            assert!(sub.take_free(1 << 20).is_none());
+
+            sub.sweep(5, &mut retire);
+            let got = sub.take_free(1 << 20).unwrap();
+            assert_eq!(got.id, BufferId::from_parts(1, 1));
+            let got2 = sub.take_free(3 << 20).unwrap();
+            assert_eq!(got2.id, BufferId::from_parts(2, 1));
+            assert_eq!(sub.cached_bytes, 0);
         }
     }
 }
