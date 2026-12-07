@@ -1064,7 +1064,7 @@ fn vk_pipeline_cache_save_and_reload() {
         cache_key: 0xCACE_CAFE_0001,
     };
 
-    {
+    let uuid_hex = {
         let backend = create_backend();
         backend.pipeline_cache_set_dir(&dir);
         let p1 = backend
@@ -1076,11 +1076,12 @@ fn vk_pipeline_cache_save_and_reload() {
         backend.pipeline_cache_flush();
         backend.destroy_pipeline(p1);
         backend.destroy_pipeline(p2);
-    }
+        backend.pipeline_cache_uuid_hex().expect("uuid hex")
+    };
 
-    let cache_file = dir.join("vk-pipeline-cache.bin");
-    let meta = std::fs::metadata(&cache_file).expect("vk-pipeline-cache.bin missing");
-    assert!(meta.len() >= 32, "vk-pipeline-cache.bin too small: {}", meta.len());
+    let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
+    let meta = std::fs::metadata(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
+    assert!(meta.len() >= 32, "vk-pipeline-cache-<uuid>.bin too small: {}", meta.len());
 
     {
         let backend = create_backend();
@@ -1153,7 +1154,7 @@ fn vk_pipeline_cache_cross_device_hit_and_no_bloat() {
     };
 
     let t_cold = Instant::now();
-    {
+    let uuid_hex = {
         let backend = create_backend();
         backend.pipeline_cache_set_dir(&dir);
         let p = backend
@@ -1161,11 +1162,12 @@ fn vk_pipeline_cache_cross_device_hit_and_no_bloat() {
             .expect("cold create_compute_pipeline failed");
         backend.pipeline_cache_flush();
         backend.destroy_pipeline(p);
-    }
+        backend.pipeline_cache_uuid_hex().expect("uuid hex")
+    };
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
 
-    let cache_file = dir.join("vk-pipeline-cache.bin");
-    let blob_a = std::fs::read(&cache_file).expect("vk-pipeline-cache.bin missing");
+    let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
+    let blob_a = std::fs::read(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
     assert!(blob_a.len() >= 32, "cache blob too small: {}", blob_a.len());
 
     // Load into a completely fresh VkInstance + VkDevice + VkPipelineCache and verify strict hit.
@@ -1681,7 +1683,7 @@ fn vk_pipeline_cache_preserves_larger_file_on_shrink() {
         cache_key: 0xCACE_CAFE_0099,
     };
 
-    {
+    let uuid_hex = {
         let backend = create_backend();
         backend.pipeline_cache_set_dir(&dir);
         let p = backend
@@ -1689,10 +1691,11 @@ fn vk_pipeline_cache_preserves_larger_file_on_shrink() {
             .expect("create_compute_pipeline failed");
         backend.pipeline_cache_flush();
         backend.destroy_pipeline(p);
-    }
+        backend.pipeline_cache_uuid_hex().expect("uuid hex")
+    };
 
-    let cache_file = dir.join("vk-pipeline-cache.bin");
-    let mut blob = std::fs::read(&cache_file).expect("vk-pipeline-cache.bin missing");
+    let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
+    let mut blob = std::fs::read(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
     assert!(blob.len() >= 32, "cache blob too small: {}", blob.len());
     blob.resize(blob.len() + 65536, 0);
     let padded_len = blob.len() as u64;

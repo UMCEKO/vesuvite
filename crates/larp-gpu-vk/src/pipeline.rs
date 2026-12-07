@@ -651,18 +651,32 @@ impl PipelineManager {
             .cloned()
     }
 
+    pub fn pipeline_cache_uuid_hex(&self) -> String {
+        uuid_hex(&self.device.instance.pipeline_cache_uuid)
+    }
+
     pub fn pipeline_cache_set_dir(&self, dir: &Path) {
         if !use_in_memory_pipeline_cache() {
             return;
         }
         let _ = std::fs::create_dir_all(dir);
-        let path = dir.join("vk-pipeline-cache.bin");
+        let uuid_str = self.pipeline_cache_uuid_hex();
+        let path = dir.join(format!("vk-pipeline-cache-{uuid_str}.bin"));
+        let legacy_path = dir.join("vk-pipeline-cache.bin");
         let initial = read_valid_pipeline_cache(
             &path,
             self.device.instance.vendor_id,
             self.device.instance.device_id,
             &self.device.instance.pipeline_cache_uuid,
-        );
+        )
+        .or_else(|| {
+            read_valid_pipeline_cache(
+                &legacy_path,
+                self.device.instance.vendor_id,
+                self.device.instance.device_id,
+                &self.device.instance.pipeline_cache_uuid,
+            )
+        });
 
         let loaded_bytes = initial.as_ref().map_or(0, Vec::len);
         let create_info = match initial.as_deref() {
@@ -742,10 +756,11 @@ impl PipelineManager {
                     return;
                 }
                 let seq = self.flush_seq.fetch_add(1, Ordering::Relaxed);
-                let tmp_name = format!(
-                    "vk-pipeline-cache.bin.tmp.{}.{seq}",
-                    std::process::id()
-                );
+                let base_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("vk-pipeline-cache.bin");
+                let tmp_name = format!("{base_name}.tmp.{}.{seq}", std::process::id());
                 let tmp = path.with_file_name(tmp_name);
                 if let Err(e) = std::fs::write(&tmp, &data) {
                     self.cache_dirty.store(true, Ordering::Release);
@@ -1952,6 +1967,15 @@ fn read_valid_pipeline_cache(
     bytes.extend_from_slice(&header);
     file.read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+fn uuid_hex(uuid: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(32);
+    for &b in uuid {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
 }
 
 fn should_skip_cache_shrink(loaded_bytes: u64, disk_bytes: u64, new_bytes: u64) -> bool {

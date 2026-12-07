@@ -414,6 +414,10 @@ impl HostBackend for VulkanBackend {
         self.pipelines.pipeline_cache_flush();
     }
 
+    fn pipeline_cache_uuid_hex(&self) -> Option<String> {
+        Some(self.pipelines.pipeline_cache_uuid_hex())
+    }
+
     fn create_command_signature(
         &self,
         kind: IndirectKind,

@@ -283,6 +283,9 @@ pub trait HostBackend: Send + Sync + 'static {
     fn destroy_pipeline(&self, pipeline: PipelineId);
     fn pipeline_cache_set_dir(&self, dir: &std::path::Path);
     fn pipeline_cache_flush(&self);
+    fn pipeline_cache_uuid_hex(&self) -> Option<String> {
+        None
+    }
     fn create_command_signature(
         &self,
         kind: IndirectKind,

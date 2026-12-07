@@ -567,22 +567,66 @@ static LINUX_WARMED: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
 static LINUX_WARMED_DIRTY: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
-fn vk_cache_valid(dir: &Path) -> bool {
+fn vk_cache_uuid_hex() -> Option<String> {
+    crate::backend::backend().and_then(|b| b.pipeline_cache_uuid_hex())
+}
+
+#[cfg(target_os = "linux")]
+fn vk_cache_path(dir: &Path, uuid_hex: Option<&str>) -> PathBuf {
+    match uuid_hex {
+        Some(u) if !u.is_empty() => dir.join(format!("vk-pipeline-cache-{u}.bin")),
+        _ => dir.join(VK_CACHE_FILE),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn vk_warmed_path(dir: &Path, uuid_hex: Option<&str>) -> PathBuf {
+    match uuid_hex {
+        Some(u) if !u.is_empty() => dir.join(format!("vk-warmed-names-{u}.txt")),
+        _ => dir.join(VK_WARMED_FILE),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn vk_cache_file_matches(path: &Path, uuid_hex: Option<&str>) -> bool {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(dir.join(VK_CACHE_FILE)) else {
+    let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
     if file.metadata().is_err_and(|_| true) || file.metadata().is_ok_and(|m| m.len() <= 32) {
         return false;
     }
-    let mut hdr = [0u8; 8];
-    file.read_exact(&mut hdr).is_ok() && u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) == 1
+    let mut hdr = [0u8; 32];
+    if file.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) != 1 {
+        return false;
+    }
+    if let Some(expected) = uuid_hex.filter(|s| s.len() == 32) {
+        let mut got = String::with_capacity(32);
+        for &b in &hdr[16..32] {
+            use std::fmt::Write as _;
+            let _ = write!(got, "{b:02x}");
+        }
+        return got == expected;
+    }
+    true
 }
 
 #[cfg(target_os = "linux")]
-fn load_warmed_names_from(dir: &Path, expected_build: &str) -> HashSet<String> {
-    let path = dir.join(VK_WARMED_FILE);
-    if !vk_cache_valid(dir) {
+fn vk_cache_valid_for(dir: &Path, uuid_hex: Option<&str>) -> bool {
+    let primary = vk_cache_path(dir, uuid_hex);
+    if vk_cache_file_matches(&primary, uuid_hex) {
+        return true;
+    }
+    uuid_hex.is_some() && vk_cache_file_matches(&dir.join(VK_CACHE_FILE), uuid_hex)
+}
+
+#[cfg(target_os = "linux")]
+fn load_warmed_names_from_uuid(dir: &Path, expected_build: &str, uuid_hex: Option<&str>) -> HashSet<String> {
+    let path = vk_warmed_path(dir, uuid_hex);
+    if !vk_cache_valid_for(dir, uuid_hex) {
         let _ = std::fs::remove_file(&path);
         return HashSet::new();
     }
@@ -602,10 +646,15 @@ fn load_warmed_names_from(dir: &Path, expected_build: &str) -> HashSet<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn save_warmed_names_to(dir: &Path, build_hex: &str, names: &HashSet<String>) -> std::io::Result<()> {
+fn load_warmed_names_from(dir: &Path, expected_build: &str) -> HashSet<String> {
+    load_warmed_names_from_uuid(dir, expected_build, vk_cache_uuid_hex().as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn save_warmed_names_to_uuid(dir: &Path, build_hex: &str, names: &HashSet<String>, uuid_hex: Option<&str>) -> std::io::Result<()> {
     use std::io::Write;
-    let path = dir.join(VK_WARMED_FILE);
-    if !vk_cache_valid(dir) {
+    let path = vk_warmed_path(dir, uuid_hex);
+    if !vk_cache_valid_for(dir, uuid_hex) {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
@@ -628,6 +677,11 @@ fn save_warmed_names_to(dir: &Path, build_hex: &str, names: &HashSet<String>) ->
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+#[cfg(target_os = "linux")]
+fn save_warmed_names_to(dir: &Path, build_hex: &str, names: &HashSet<String>) -> std::io::Result<()> {
+    save_warmed_names_to_uuid(dir, build_hex, names, vk_cache_uuid_hex().as_deref())
 }
 
 #[cfg(target_os = "linux")]
