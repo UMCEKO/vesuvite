@@ -677,6 +677,38 @@ pub(super) fn depth_color_copy_bpp(
     }
 }
 
+pub(super) fn post_image_copy_barrier(
+    image: vk::Image,
+    subresource_range: vk::ImageSubresourceRange,
+    copy_queue: bool,
+) -> vk::ImageMemoryBarrier2<'static> {
+    let (dst_stage, dst_access) = mask_for_queue(
+        vk::PipelineStageFlags2::ALL_GRAPHICS
+            | vk::PipelineStageFlags2::COMPUTE_SHADER
+            | vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::SHADER_READ
+            | vk::AccessFlags2::SHADER_WRITE
+            | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | vk::AccessFlags2::TRANSFER_READ
+            | vk::AccessFlags2::TRANSFER_WRITE,
+        copy_queue,
+    );
+    vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource_range)
+}
+
 pub(super) fn should_enable_primitive_restart(slot: &CmdListSlot, strip_cut: IndexStripCut) -> bool {
     let ib_fmt = slot.index_buffer.map_or(DxgiFormat::UNKNOWN, |ib| ib.format);
     is_strip_topology(slot.topology)

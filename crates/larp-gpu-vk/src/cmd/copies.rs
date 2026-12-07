@@ -140,37 +140,17 @@ impl CmdManager {
             .size(vk::WHOLE_SIZE);
         let mid_dep = vk::DependencyInfo::default()
             .buffer_memory_barriers(std::slice::from_ref(&mid_barrier));
-        let (post_dst_stage, post_dst_access) = mask_for_queue(
-            vk::PipelineStageFlags2::ALL_GRAPHICS
-                | vk::PipelineStageFlags2::COMPUTE_SHADER
-                | vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::SHADER_READ
-                | vk::AccessFlags2::SHADER_WRITE
-                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags2::TRANSFER_READ
-                | vk::AccessFlags2::TRANSFER_WRITE,
-            slot.queue == QueueKind::Copy,
-        );
-        let post_barrier = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(post_dst_stage)
-            .dst_access_mask(post_dst_access)
-            .old_layout(vk::ImageLayout::GENERAL)
-            .new_layout(vk::ImageLayout::GENERAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(dst.image)
-            .subresource_range(vk::ImageSubresourceRange {
+        let post_barrier = post_image_copy_barrier(
+            dst.image,
+            vk::ImageSubresourceRange {
                 aspect_mask: dst.aspect,
                 base_mip_level: 0,
                 level_count: dst.mip_levels,
                 base_array_layer: 0,
                 layer_count: dst.array_layers,
-            });
+            },
+            slot.queue == QueueKind::Copy,
+        );
         let post_dep = vk::DependencyInfo::default()
             .image_memory_barriers(std::slice::from_ref(&post_barrier));
         unsafe {
@@ -287,23 +267,17 @@ impl CmdManager {
                         vk::ImageLayout::GENERAL,
                         &regions,
                     );
-                    let post = vk::ImageMemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                        .old_layout(vk::ImageLayout::GENERAL)
-                        .new_layout(vk::ImageLayout::GENERAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(d.image)
-                        .subresource_range(vk::ImageSubresourceRange {
+                    let post = post_image_copy_barrier(
+                        d.image,
+                        vk::ImageSubresourceRange {
                             aspect_mask: dst_aspect,
                             base_mip_level: 0,
                             level_count: mips,
                             base_array_layer: 0,
                             layer_count: layers,
-                        });
+                        },
+                        slot.queue == QueueKind::Copy,
+                    );
                     let dep = vk::DependencyInfo::default()
                         .image_memory_barriers(std::slice::from_ref(&post));
                     self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);
@@ -653,23 +627,17 @@ impl CmdManager {
                         std::slice::from_ref(&region),
                     );
                     if s_aspect != d_aspect || ds_fmt_mismatch {
-                        let post = vk::ImageMemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-                            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
-                            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
-                            .old_layout(vk::ImageLayout::GENERAL)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(d.image)
-                            .subresource_range(vk::ImageSubresourceRange {
+                        let post = post_image_copy_barrier(
+                            d.image,
+                            vk::ImageSubresourceRange {
                                 aspect_mask: d_aspect,
                                 base_mip_level: d_mip,
                                 level_count: 1,
                                 base_array_layer: d_layer,
                                 layer_count: 1,
-                            });
+                            },
+                            slot.queue == QueueKind::Copy,
+                        );
                         let dep = vk::DependencyInfo::default()
                             .image_memory_barriers(std::slice::from_ref(&post));
                         self.device.raw.cmd_pipeline_barrier2(slot.buf, &dep);

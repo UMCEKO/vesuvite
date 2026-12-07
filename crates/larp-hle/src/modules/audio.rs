@@ -60,7 +60,7 @@ mod xma_decoder;
 pub use coprocessor::*;
 pub use heap::*;
 pub use shape::*;
-use xma_decoder::*;
+pub(super) use xma_decoder::*;
 
 pub(crate) fn module() -> HleModule {
     HleModule {

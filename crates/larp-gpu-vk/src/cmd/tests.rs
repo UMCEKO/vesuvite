@@ -3,6 +3,7 @@ use larp_gpu_abi::{BarrierAccess, BarrierSync, ResourceState};
 
 use super::{
     legacy_state_to_vk, map_access, map_sync, mask_for_queue, parse_indirect_direct_env,
+    post_image_copy_barrier,
 };
 
 #[test]
@@ -81,4 +82,33 @@ fn parse_indirect_direct_env_respects_defaults_and_falsy_values() {
     assert!(!parse_indirect_direct_env(Some("Off")));
     assert!(!parse_indirect_direct_env(Some("no")));
     assert!(!parse_indirect_direct_env(Some(" NO ")));
+}
+
+#[test]
+fn post_image_copy_barrier_exposes_graphics_compute_and_depth_stencil() {
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::DEPTH,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let gfx = post_image_copy_barrier(vk::Image::null(), range, false);
+    assert_eq!(gfx.src_stage_mask, vk::PipelineStageFlags2::COPY);
+    assert_eq!(gfx.src_access_mask, vk::AccessFlags2::TRANSFER_WRITE);
+    assert!(gfx.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_GRAPHICS));
+    assert!(gfx.dst_stage_mask.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
+    assert!(gfx.dst_stage_mask.contains(vk::PipelineStageFlags2::TRANSFER));
+    assert!(gfx.dst_access_mask.contains(vk::AccessFlags2::SHADER_READ));
+    assert!(gfx.dst_access_mask.contains(vk::AccessFlags2::SHADER_WRITE));
+    assert!(gfx.dst_access_mask.contains(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE));
+    assert!(gfx.dst_access_mask.contains(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ));
+    assert!(gfx.dst_access_mask.contains(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE));
+
+    let copy = post_image_copy_barrier(vk::Image::null(), range, true);
+    assert_eq!(copy.dst_stage_mask, vk::PipelineStageFlags2::TRANSFER);
+    assert_eq!(
+        copy.dst_access_mask,
+        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE
+    );
 }
