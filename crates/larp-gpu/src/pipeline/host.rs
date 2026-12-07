@@ -1899,6 +1899,115 @@ fn build_stage_meta(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WarmPreRastKey {
+    pub(crate) stage0_hash: String,
+    pub(crate) is_mesh: bool,
+    pub(crate) is_rect_topo: bool,
+    pub(crate) rect_ps_hash: Option<String>,
+    pub(crate) rect_quad: bool,
+    pub(crate) fill_mode: u32,
+    pub(crate) depth_clip_enable: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WarmFragKey {
+    pub(crate) ps_hash: Option<String>,
+    pub(crate) ps_from_stage0: bool,
+    pub(crate) quad: bool,
+    pub(crate) dsv_format_raw: u32,
+    pub(crate) sample_count: u32,
+    pub(crate) sample_mask: u32,
+    pub(crate) alpha_to_coverage: bool,
+}
+
+#[cfg(target_os = "linux")]
+static WARMED_PRE_RAST: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<WarmPreRastKey>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static WARMED_FRAG: std::sync::OnceLock<std::sync::RwLock<std::collections::HashSet<WarmFragKey>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn warmed_pre_rast() -> &'static std::sync::RwLock<std::collections::HashSet<WarmPreRastKey>> {
+    WARMED_PRE_RAST.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn warmed_frag() -> &'static std::sync::RwLock<std::collections::HashSet<WarmFragKey>> {
+    WARMED_FRAG.get_or_init(|| std::sync::RwLock::new(std::collections::HashSet::new()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn warm_stage_keys(
+    shaders: &[Arc<Shader>],
+    g: &GraphicsState,
+    quad: bool,
+) -> Option<(WarmPreRastKey, WarmFragKey)> {
+    if shaders.iter().any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh")) {
+        return None;
+    }
+    let find = |stage| shaders.iter().find(|s| s.stage == stage);
+    let mesh = find("mesh");
+    let (first_shader, is_mesh) = match (mesh, find("vertex")) {
+        (Some(ms), _) => (ms, true),
+        (None, Some(vs)) => (vs, false),
+        (None, None) => return None,
+    };
+    let ps = find("pixel");
+    let is_rect_topo = !is_mesh && g.topology == RECTANGLES as u32;
+    let pre_rast = WarmPreRastKey {
+        stage0_hash: first_shader.hash.clone(),
+        is_mesh,
+        is_rect_topo,
+        rect_ps_hash: if is_rect_topo { ps.map(|s| s.hash.clone()) } else { None },
+        rect_quad: is_rect_topo && quad,
+        fill_mode: g.rasterizer.fill_mode,
+        depth_clip_enable: g.rasterizer.depth_clip_enable != 0,
+    };
+    let sample_count = g.samples.count.max(1);
+    let raw_mask = if quad { u32::MAX } else { g.sample_mask };
+    let mask_bits = if sample_count >= 32 { u32::MAX } else { (1u32 << sample_count) - 1 };
+    let (ps_hash, ps_from_stage0) = match ps {
+        Some(p) => (Some(p.hash.clone()), false),
+        None if quad => (Some(first_shader.hash.clone()), true),
+        None => (None, false),
+    };
+    let frag = WarmFragKey {
+        ps_hash,
+        ps_from_stage0,
+        quad,
+        dsv_format_raw: g.depth_format.0,
+        sample_count,
+        sample_mask: raw_mask & mask_bits,
+        alpha_to_coverage: g.blend.alpha_to_coverage_enable != 0,
+    };
+    Some((pre_rast, frag))
+}
+
+#[cfg(target_os = "linux")]
+fn stages_already_warmed(pre_rast: &WarmPreRastKey, frag: &WarmFragKey) -> bool {
+    let pre_ok = warmed_pre_rast().read().unwrap_or_else(|e| e.into_inner()).contains(pre_rast);
+    pre_ok && warmed_frag().read().unwrap_or_else(|e| e.into_inner()).contains(frag)
+}
+
+#[cfg(target_os = "linux")]
+fn record_warmed_stages(pre_rast: Option<WarmPreRastKey>, frag: WarmFragKey) {
+    if let Some(key) = pre_rast {
+        let set = warmed_pre_rast();
+        if !set.read().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            set.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+        }
+    }
+    let set = warmed_frag();
+    if !set.read().unwrap_or_else(|e| e.into_inner()).contains(&frag) {
+        set.write().unwrap_or_else(|e| e.into_inner()).insert(frag);
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl HostPipeline {
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
@@ -2161,6 +2270,12 @@ impl HostPipeline {
             return false;
         }
         let Some(g) = g else { return false };
+        let Some((pre_rast_key, frag_key)) = warm_stage_keys(shaders, g, quad) else {
+            return false;
+        };
+        if stages_already_warmed(&pre_rast_key, &frag_key) {
+            return true;
+        }
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let (first_shader, first_stage) = match (mesh, find("vertex")) {
             (Some(ms), _) => (ms, larp_gpu_abi::ShaderStage::Mesh),
@@ -2248,11 +2363,15 @@ impl HostPipeline {
             cache_key: 0,
         };
         if backend.warm_graphics_pipeline(&desc).is_ok() {
+            record_warmed_stages(Some(pre_rast_key), frag_key);
             return true;
         }
         if desc.gs.is_some() {
             desc.gs = None;
-            return backend.warm_graphics_pipeline(&desc).is_ok();
+            if backend.warm_graphics_pipeline(&desc).is_ok() {
+                record_warmed_stages(None, frag_key);
+                return true;
+            }
         }
         false
     }
@@ -2260,7 +2379,22 @@ impl HostPipeline {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::parse_spirv_local_size;
+    use std::sync::{Arc, OnceLock};
+
+    use super::{
+        GraphicsState, RECTANGLES, Shader, parse_spirv_local_size, record_warmed_stages,
+        stages_already_warmed, warm_stage_keys,
+    };
+
+    fn test_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
 
     fn words_to_bytes(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -2293,5 +2427,39 @@ mod tests {
         assert_eq!(parse_spirv_local_size(&words_to_bytes(&bad_magic)), None);
         let no_local_size = [0x0723_0203u32, 0x0001_0500, 0, 10, 0, (2u32 << 16) | 17, 1];
         assert_eq!(parse_spirv_local_size(&words_to_bytes(&no_local_size)), None);
+    }
+
+    #[test]
+    fn warm_stage_keys_distinguish_rect_and_quad_depth_only_variants() {
+        let vs1 = test_shader("vertex", "warm_key_vs_1");
+        let vs2 = test_shader("vertex", "warm_key_vs_2");
+        let ps1 = test_shader("pixel", "warm_key_ps_1");
+        let ps2 = test_shader("pixel", "warm_key_ps_2");
+
+        let mut rect_g = GraphicsState::default();
+        rect_g.topology = RECTANGLES as u32;
+        let (pre1, _) = warm_stage_keys(&[vs1.clone(), ps1.clone()], &rect_g, false).unwrap();
+        let (pre2, _) = warm_stage_keys(&[vs1.clone(), ps2.clone()], &rect_g, false).unwrap();
+        assert_ne!(pre1, pre2);
+
+        let g = GraphicsState::default();
+        let (_, frag_q1) = warm_stage_keys(&[vs1.clone()], &g, true).unwrap();
+        let (_, frag_q2) = warm_stage_keys(&[vs2.clone()], &g, true).unwrap();
+        assert_ne!(frag_q1, frag_q2);
+
+        let mut g_mask = GraphicsState::default();
+        g_mask.sample_mask = 1;
+        let (p_a, f_a) = warm_stage_keys(&[vs1.clone(), ps1.clone()], &g, false).unwrap();
+        let (p_b, f_b) = warm_stage_keys(&[vs1.clone(), ps1.clone()], &g_mask, false).unwrap();
+        assert_eq!(p_a, p_b);
+        assert_eq!(f_a, f_b);
+
+        assert!(!stages_already_warmed(&p_a, &f_a));
+        record_warmed_stages(Some(p_a.clone()), f_a.clone());
+        assert!(stages_already_warmed(&p_b, &f_b));
+
+        assert!(!stages_already_warmed(&pre1, &f_a));
+        record_warmed_stages(None, f_a.clone());
+        assert!(!stages_already_warmed(&pre1, &f_a));
     }
 }

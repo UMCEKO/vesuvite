@@ -494,6 +494,7 @@ fn emit_spirv_program(
         ctx.lds_dwords += wave_plan.lds_exchange_bytes.div_ceil(4);
         let small = wave_plan.host_threads.iter().product::<u32>() <= 32;
         ctx.exchange = Some((slot, small, wave_plan.all_lanes));
+        ctx.exchange_pairs = wave_plan.exchange_pairs.max(1);
     }
 
     let unsup = |offset, what| ShaderError::Unsupported { offset, what };
@@ -647,14 +648,49 @@ fn emit_spirv_program(
             ctx.cur_inst = i;
             let offset = p.blocks[ir_b].insts[i].machine.offset;
             if let Some(sec) = ctx.sections.get_mut(&ir_b).and_then(|s| s.remove(&i)) {
-                if lower_wave::lower_wave_section(&mut ctx, &sec)
+                let mut secs = vec![sec];
+                let mut end = secs[0].end;
+                let mut written: HashSet<Value> = secs[0].shapes.keys().copied().collect();
+                let mut m16 = ctx.mode16;
+                for k in i..end {
+                    m16 = crate::emit::lower::round16_after(&p.blocks[ir_b].insts[k], m16);
+                }
+                if !secs[0].shapes.is_empty()
+                    && lower_wave::is_split_exchange(&ctx)
+                    && ctx.exchange_pairs >= 2
+                {
+                    loop {
+                        let can_merge = ctx
+                            .sections
+                            .get(&ir_b)
+                            .and_then(|s| s.get(&end))
+                            .is_some_and(|next_sec| {
+                                !next_sec.shapes.is_empty()
+                                    && m16 == ctx.mode16
+                                    && lower_wave::section_independent_of(&ctx, next_sec, &written)
+                            });
+                        if !can_merge {
+                            break;
+                        }
+                        let next_sec = ctx
+                            .sections
+                            .get_mut(&ir_b)
+                            .and_then(|s| s.remove(&end))
+                            .expect("checked above");
+                        let next_start = end;
+                        end = next_sec.end;
+                        for k in next_start..end {
+                            m16 = crate::emit::lower::round16_after(&p.blocks[ir_b].insts[k], m16);
+                        }
+                        written.extend(next_sec.shapes.keys().copied());
+                        secs.push(next_sec);
+                    }
+                }
+                if lower_wave::lower_wave_sections(&mut ctx, &secs)
                     .map_err(|w| unsup(offset, w))?
                 {
-                    for k in i..sec.end {
-                        ctx.mode16 =
-                            crate::emit::lower::round16_after(&p.blocks[ir_b].insts[k], ctx.mode16);
-                    }
-                    i = sec.end;
+                    ctx.mode16 = m16;
+                    i = end;
                     continue;
                 }
             }
@@ -674,6 +710,7 @@ fn emit_spirv_program(
             .map_err(|w| unsup(end_off, w))?;
     }
 
+    ctx.cur_ir = usize::MAX;
     if !sm_edges.is_empty() {
         patch_dispatch_edges(
             &mut ctx,
@@ -969,19 +1006,54 @@ fn lower_mask_salu(ctx: &mut LowerCtx<'_>, inst: &Inst) {
     }
     if let Some(scc) = inst.write(Reg::Scc) {
         if let Some(cond) = tracked_mask {
-            let bit = ctx.eval_bool(cond);
-            if lower_wave::is_split_exchange(ctx) && !lower_wave::all_lanes(ctx, ctx.cur_ir) {
-                crate::emit::lower::need(ctx.cur_ir);
-                ctx.vals
-                    .insert(scc, SVal::Missing("SCC of a mask op where not every lane runs"));
-            } else {
-                let any = lower_wave::lower_wide_branch_cond(ctx, ctx.cur, bit, true);
-                ctx.vals.insert(scc, SVal::Bool(any));
-            }
-        } else {
-            ctx.vals.insert(scc, SVal::Missing("SCC of a mask op"));
+            ctx.mask_scc.insert(scc, cond);
+        }
+        ctx.vals.insert(scc, SVal::Missing("SCC of a mask op"));
+    }
+}
+
+fn compute_live_phis(ctx: &LowerCtx<'_>) -> HashSet<Value> {
+    let mut phi_args: HashMap<Value, &[Value]> = HashMap::new();
+    for blk in &ctx.p.blocks {
+        for phi in &blk.phis {
+            phi_args.insert(phi.value, &phi.args);
         }
     }
+    let mut live: HashSet<Value> = ctx.read_vals.clone();
+    let mut work: Vec<Value> = live.iter().copied().collect();
+    while let Some(v) = work.pop() {
+        if let Some(args) = phi_args.get(&v) {
+            for &a in *args {
+                if live.insert(a) {
+                    work.push(a);
+                }
+            }
+        }
+        let lo = ctx.st.highs.get(&v).copied().unwrap_or(v);
+        if let Some(&m) = ctx.st.masks.get(&lo) {
+            for atom in ctx.st.bools.support(m) {
+                if !matches!(atom, Atom::Phi(_) | Atom::QuadLive(_) | Atom::Constant(_)) {
+                    for dep in atom.values() {
+                        if live.insert(dep) {
+                            work.push(dep);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(&cond) = ctx.mask_scc.get(&v) {
+            for atom in ctx.st.bools.support(cond) {
+                if !matches!(atom, Atom::Phi(_) | Atom::QuadLive(_) | Atom::Constant(_)) {
+                    for dep in atom.values() {
+                        if live.insert(dep) {
+                            work.push(dep);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    live
 }
 
 fn patch_phis(
@@ -1018,44 +1090,6 @@ fn patch_phis(
         Some(tail_q)
     };
 
-    for &(phi_id, ir_b, pi, is_bool) in data_phis {
-        let spv_b = cfg.ir_block(ir_b).expect("reachable");
-        let phi = &ctx.p.blocks[ir_b].phis[pi];
-        let mut by_pred: HashMap<BlockId, SpvId> = HashMap::new();
-        for (n, &q) in ctx.p.blocks[ir_b].preds.iter().enumerate() {
-            let Some(pred_blk) = imm_pred_for(ctx, q, ir_b, spv_b) else {
-                continue;
-            };
-            let arg = phi.args[n];
-            let saved = ctx.cur;
-            if let Some(tail_q) = ctx.tail_map.get(q).copied().flatten() {
-                ctx.cur = tail_q;
-            }
-            let val = if is_bool {
-                ctx.bool_of(arg).unwrap_or_else(|_| ctx.b.const_bool(false))
-            } else {
-                ctx.u32_of(arg).unwrap_or_else(|_| ctx.b.const_u32(0))
-            };
-            ctx.cur = saved;
-            by_pred.entry(pred_blk).or_insert(val);
-        }
-        let actual_preds = spv_preds.get(&spv_b).cloned().unwrap_or_default();
-        let incoming: Vec<(SpvId, BlockId)> = actual_preds
-            .into_iter()
-            .map(|p_blk| {
-                let val = by_pred.get(&p_blk).copied().unwrap_or_else(|| {
-                    if is_bool {
-                        ctx.b.const_bool(false)
-                    } else {
-                        ctx.b.const_u32(0)
-                    }
-                });
-                (val, p_blk)
-            })
-            .collect();
-        ctx.b.set_phi_operands(spv_b, phi_id, &incoming);
-    }
-
     for &(phi_id, ir_b, pi) in mask_phi_list {
         let spv_b = cfg.ir_block(ir_b).expect("reachable");
         let phi = &ctx.p.blocks[ir_b].phis[pi];
@@ -1088,6 +1122,74 @@ fn patch_phis(
             .collect();
         ctx.b.set_phi_operands(spv_b, phi_id, &incoming);
     }
+
+    let live_phis = compute_live_phis(ctx);
+    let mut pending_masks: Vec<Value> = Vec::new();
+    for &(_, ir_b, pi, is_bool) in data_phis {
+        if is_bool {
+            continue;
+        }
+        let spv_b = cfg.ir_block(ir_b).expect("reachable");
+        let phi = &ctx.p.blocks[ir_b].phis[pi];
+        if !live_phis.contains(&phi.value) {
+            continue;
+        }
+        for (n, &q) in ctx.p.blocks[ir_b].preds.iter().enumerate() {
+            if imm_pred_for(ctx, q, ir_b, spv_b).is_none() {
+                continue;
+            }
+            let arg = phi.args[n];
+            if matches!(ctx.get(arg), SVal::Missing(_)) {
+                pending_masks.push(arg);
+            }
+        }
+    }
+    ctx.prebatch_mask_dwords(&pending_masks);
+
+    for &(phi_id, ir_b, pi, is_bool) in data_phis {
+        let spv_b = cfg.ir_block(ir_b).expect("reachable");
+        let phi = &ctx.p.blocks[ir_b].phis[pi];
+        let phi_live = live_phis.contains(&phi.value);
+        let mut by_pred: HashMap<BlockId, SpvId> = HashMap::new();
+        for (n, &q) in ctx.p.blocks[ir_b].preds.iter().enumerate() {
+            let Some(pred_blk) = imm_pred_for(ctx, q, ir_b, spv_b) else {
+                continue;
+            };
+            let arg = phi.args[n];
+            let saved = ctx.cur;
+            if let Some(tail_q) = ctx.tail_map.get(q).copied().flatten() {
+                ctx.cur = tail_q;
+            }
+            let val = if !phi_live && matches!(ctx.get(arg), SVal::Missing(_)) {
+                if is_bool {
+                    ctx.b.const_bool(false)
+                } else {
+                    ctx.b.const_u32(0)
+                }
+            } else if is_bool {
+                ctx.bool_of(arg).unwrap_or_else(|_| ctx.b.const_bool(false))
+            } else {
+                ctx.u32_of(arg).unwrap_or_else(|_| ctx.b.const_u32(0))
+            };
+            ctx.cur = saved;
+            by_pred.entry(pred_blk).or_insert(val);
+        }
+        let actual_preds = spv_preds.get(&spv_b).cloned().unwrap_or_default();
+        let incoming: Vec<(SpvId, BlockId)> = actual_preds
+            .into_iter()
+            .map(|p_blk| {
+                let val = by_pred.get(&p_blk).copied().unwrap_or_else(|| {
+                    if is_bool {
+                        ctx.b.const_bool(false)
+                    } else {
+                        ctx.b.const_u32(0)
+                    }
+                });
+                (val, p_blk)
+            })
+            .collect();
+        ctx.b.set_phi_operands(spv_b, phi_id, &incoming);
+    }
 }
 
 fn patch_dispatch_edges(
@@ -1104,32 +1206,83 @@ fn patch_dispatch_edges(
             .iter()
             .position(|&p| p == edge.from_ir);
         let mut stores: Vec<(SpvId, SpvId)> = Vec::new();
-        if let Some(n) = pred_idx {
-            if let Some(dphis) = sm_data_phis.get(&edge.to_ir) {
-                for &(var, pi, is_bool) in dphis {
-                    let arg = ctx.p.blocks[edge.to_ir].phis[pi].args[n];
-                    let val = if is_bool {
-                        ctx.bool_of(arg).unwrap_or_else(|_| ctx.b.const_bool(false))
-                    } else {
-                        ctx.u32_of(arg).unwrap_or_else(|_| ctx.b.const_u32(0))
-                    };
-                    stores.push((var, val));
+        if let Some(n) = pred_idx
+            && let Some(mphis) = sm_mask_phis.get(&edge.to_ir)
+        {
+            for &(var, pi) in mphis {
+                let phi_val = ctx.p.blocks[edge.to_ir].phis[pi].value;
+                let bit = match ctx
+                    .st
+                    .phi_masks
+                    .get(&phi_val)
+                    .and_then(|args| args.get(n).copied())
+                {
+                    Some(b) => ctx.eval_bool(b),
+                    None => ctx.b.const_bool(false),
+                };
+                stores.push((var, bit));
+            }
+        }
+        for (var, val) in stores {
+            ctx.b.emit(ctx.cur, op::STORE, &[var, val]);
+        }
+    }
+
+    let live_phis = compute_live_phis(ctx);
+    let mut pending_masks: Vec<Value> = Vec::new();
+    for edge in edges {
+        let Some(n) = ctx.p.blocks[edge.to_ir]
+            .preds
+            .iter()
+            .position(|&p| p == edge.from_ir)
+        else {
+            continue;
+        };
+        if let Some(dphis) = sm_data_phis.get(&edge.to_ir) {
+            for &(_, pi, is_bool) in dphis {
+                if is_bool {
+                    continue;
+                }
+                let phi = &ctx.p.blocks[edge.to_ir].phis[pi];
+                if !live_phis.contains(&phi.value) {
+                    continue;
+                }
+                let arg = phi.args[n];
+                if matches!(ctx.get(arg), SVal::Missing(_)) {
+                    pending_masks.push(arg);
                 }
             }
-            if let Some(mphis) = sm_mask_phis.get(&edge.to_ir) {
-                for &(var, pi) in mphis {
-                    let phi_val = ctx.p.blocks[edge.to_ir].phis[pi].value;
-                    let bit = match ctx
-                        .st
-                        .phi_masks
-                        .get(&phi_val)
-                        .and_then(|args| args.get(n).copied())
-                    {
-                        Some(b) => ctx.eval_bool(b),
-                        None => ctx.b.const_bool(false),
-                    };
-                    stores.push((var, bit));
-                }
+        }
+    }
+    ctx.prebatch_mask_dwords(&pending_masks);
+
+    for edge in edges {
+        ctx.set_cur(edge.edge_block);
+        let pred_idx = ctx.p.blocks[edge.to_ir]
+            .preds
+            .iter()
+            .position(|&p| p == edge.from_ir);
+        let mut stores: Vec<(SpvId, SpvId)> = Vec::new();
+        if let Some(n) = pred_idx
+            && let Some(dphis) = sm_data_phis.get(&edge.to_ir)
+        {
+            for &(var, pi, is_bool) in dphis {
+                let phi = &ctx.p.blocks[edge.to_ir].phis[pi];
+                let arg = phi.args[n];
+                let val = if !live_phis.contains(&phi.value)
+                    && matches!(ctx.get(arg), SVal::Missing(_))
+                {
+                    if is_bool {
+                        ctx.b.const_bool(false)
+                    } else {
+                        ctx.b.const_u32(0)
+                    }
+                } else if is_bool {
+                    ctx.bool_of(arg).unwrap_or_else(|_| ctx.b.const_bool(false))
+                } else {
+                    ctx.u32_of(arg).unwrap_or_else(|_| ctx.b.const_u32(0))
+                };
+                stores.push((var, val));
             }
         }
         for (var, val) in stores {
@@ -1356,6 +1509,13 @@ pub(super) struct LowerCtx<'a> {
     pub lds_meet: Option<(Vec<bool>, Vec<crate::emit::lower::Meetings>)>,
     pub lds_meetings: [u32; 2],
     pub exchange: Option<(u32, bool, Vec<bool>)>,
+    pub exchange_pairs: u32,
+    pub lane_batch: HashMap<(usize, usize), SpvId>,
+    pub mask_scc: HashMap<Value, Bool>,
+    pub scc_evaling: HashSet<Value>,
+    pub read_vals: HashSet<Value>,
+    pub in_guard: u32,
+    pub pre_guard_block: Option<BlockId>,
     pub clane: Option<SpvId>,
     pub pair: Option<SpvId>,
     pub no_barrier: HashSet<usize>,
@@ -1570,6 +1730,13 @@ impl<'a> LowerCtx<'a> {
             lds_meet: None,
             lds_meetings: [0; 2],
             exchange: None,
+            exchange_pairs: 1,
+            lane_batch: HashMap::new(),
+            mask_scc: HashMap::new(),
+            scc_evaling: HashSet::new(),
+            read_vals: HashSet::new(),
+            in_guard: 0,
+            pre_guard_block: None,
             clane: None,
             pair: None,
             no_barrier,
@@ -1605,6 +1772,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub fn u32_of(&mut self, v: Value) -> Result<SpvId, &'static str> {
+        self.read_vals.insert(v);
         match self.get(v) {
             SVal::U32(id) => Ok(id),
             SVal::Bool(id) => {
@@ -1619,12 +1787,22 @@ impl<'a> LowerCtx<'a> {
                 if self.st.masks.contains_key(&v) || self.st.highs.contains_key(&v) {
                     return self.mask_dword(v);
                 }
+                if self.mask_scc.contains_key(&v) {
+                    let b = self.mask_scc_bool(v)?;
+                    let u32_ty = self.b.ty_u32();
+                    let one = self.b.const_u32(1);
+                    let zero = self.b.const_u32(0);
+                    return Ok(self
+                        .b
+                        .emit_res(self.cur, op::SELECT, u32_ty, &[b, one, zero]));
+                }
                 Err(why)
             }
         }
     }
 
     pub fn bool_of(&mut self, v: Value) -> Result<SpvId, &'static str> {
+        self.read_vals.insert(v);
         match self.get(v) {
             SVal::Bool(id) => Ok(id),
             SVal::U32(id) => {
@@ -1643,7 +1821,140 @@ impl<'a> LowerCtx<'a> {
                         .b
                         .emit_res(self.cur, op::I_NOT_EQUAL, bool_ty, &[w, zero]));
                 }
+                if self.mask_scc.contains_key(&v) {
+                    return self.mask_scc_bool(v);
+                }
                 Err(why)
+            }
+        }
+    }
+
+    fn mask_scc_bool(&mut self, v: Value) -> Result<SpvId, &'static str> {
+        let &cond = self.mask_scc.get(&v).ok_or("SCC of a mask op")?;
+        let made = self.def_block.get(&v).copied();
+        if lower_wave::is_split_exchange(self)
+            && !made.is_none_or(|b| lower_wave::all_lanes(self, b))
+        {
+            crate::emit::lower::need(made.unwrap_or(0));
+            return Err("SCC of a mask op where not every lane runs");
+        }
+        if !self.scc_evaling.insert(v) {
+            return Err("SCC of a mask op depending on itself");
+        }
+        let at = match made {
+            None => self.entry,
+            Some(b) if b == self.cur_ir => {
+                if self.in_guard > 0 {
+                    self.pre_guard_block.unwrap_or(self.cur)
+                } else {
+                    self.cur
+                }
+            }
+            Some(b) => match self.tail_map.get(b).copied().flatten() {
+                Some(t) => t,
+                None => {
+                    self.scc_evaling.remove(&v);
+                    return Err("SCC of an unlowered mask op");
+                }
+            },
+        };
+        let was_cur = at == self.cur;
+        let saved = self.cur;
+        self.cur = at;
+        let bit = self.eval_bool(cond);
+        let at = if was_cur { self.cur } else { at };
+        if !was_cur {
+            self.cur = saved;
+        }
+        self.scc_evaling.remove(&v);
+        let any = lower_wave::lower_wide_branch_cond(self, at, bit, true);
+        self.vals.insert(v, SVal::Bool(any));
+        Ok(any)
+    }
+
+    pub fn prebatch_mask_dwords(&mut self, values: &[Value]) {
+        if !lower_wave::is_split_exchange(self) || self.exchange_pairs < 2 {
+            return;
+        }
+        let mut by_block: BTreeMap<BlockId, Vec<Value>> = BTreeMap::new();
+        let mut seen: HashSet<Value> = HashSet::new();
+        for &v in values {
+            let lo = self.st.highs.get(&v).copied().unwrap_or(v);
+            if !seen.insert(lo) || self.ballots.contains_key(&lo) {
+                continue;
+            }
+            if !self.st.masks.contains_key(&lo) {
+                continue;
+            }
+            let made = self.def_block.get(&lo).copied();
+            let whole = self.exchange.is_some()
+                && made.is_none_or(|b| lower_wave::all_lanes(self, b));
+            if !self.st.active.contains(&lo) && !whole {
+                continue;
+            }
+            if let Some((_, false, ref all)) = self.exchange {
+                let ok = made.is_none_or(|b| all.get(b).copied().unwrap_or(false));
+                if !ok {
+                    continue;
+                }
+            }
+            let Some(at) = (match made {
+                None => Some(self.entry),
+                Some(b) if b == self.cur_ir => Some(if self.in_guard > 0 {
+                    self.pre_guard_block.unwrap_or(self.cur)
+                } else {
+                    self.cur
+                }),
+                Some(b) => self.tail_map.get(b).copied().flatten(),
+            }) else {
+                continue;
+            };
+            by_block.entry(at).or_default().push(lo);
+        }
+        for (at, los) in by_block {
+            if los.len() < 2 {
+                continue;
+            }
+            self.b.require_cap(cap::GROUP_NON_UNIFORM);
+            self.b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
+            let u32_ty = self.b.ty_u32();
+            let v4_u32 = self.b.ty_vec(ScalarTy::U32, 4);
+            let sg = self.b.const_u32(scope::SUBGROUP);
+            let mut ready: Vec<(Value, SpvId)> = Vec::with_capacity(los.len());
+            for lo in los {
+                if self.ballots.contains_key(&lo) {
+                    continue;
+                }
+                let Some(&m) = self.st.masks.get(&lo) else {
+                    continue;
+                };
+                if !self.balloting.insert(lo) {
+                    continue;
+                }
+                let saved = self.cur;
+                self.cur = at;
+                let bit = self.eval_bool(m);
+                self.cur = saved;
+                self.balloting.remove(&lo);
+                if self.ballots.contains_key(&lo) {
+                    continue;
+                }
+                let ballot = self
+                    .b
+                    .emit_res(at, op::GROUP_NON_UNIFORM_BALLOT, v4_u32, &[sg, bit]);
+                let lo_half = self
+                    .b
+                    .emit_res(at, op::COMPOSITE_EXTRACT, u32_ty, &[ballot, 0]);
+                ready.push((lo, lo_half));
+            }
+            if ready.is_empty() {
+                continue;
+            }
+            let mines: Vec<SpvId> = ready.iter().map(|&(_, h)| h).collect();
+            let mut at_mut = at;
+            let ex = lower_wave::exchange_halves_batch(self, &mut at_mut, &mines);
+            for ((lo, _), xy) in ready.into_iter().zip(ex) {
+                self.ballots.insert(lo, xy);
             }
         }
     }
@@ -1668,16 +1979,26 @@ impl<'a> LowerCtx<'a> {
             None => {
                 let at = match self.def_block.get(&lo) {
                     None => self.entry,
-                    Some(&b) if b == self.cur_ir => self.cur,
+                    Some(&b) if b == self.cur_ir => {
+                        if self.in_guard > 0 {
+                            self.pre_guard_block.unwrap_or(self.cur)
+                        } else {
+                            self.cur
+                        }
+                    }
                     Some(&b) => self.tail_map.get(b).copied().flatten().unwrap_or(self.cur),
                 };
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
+                let was_cur = at == self.cur;
                 let saved = self.cur;
                 self.cur = at;
                 let bit = self.eval_bool(m);
-                self.cur = saved;
+                let at = if was_cur { self.cur } else { at };
+                if !was_cur {
+                    self.cur = saved;
+                }
                 self.balloting.remove(&lo);
 
                 self.b.require_cap(cap::GROUP_NON_UNIFORM);
@@ -1963,6 +2284,10 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub fn begin_guarded(&mut self, guard: SpvId) -> (BlockId, BlockId) {
+        if self.in_guard == 0 {
+            self.pre_guard_block = Some(self.cur);
+        }
+        self.in_guard += 1;
         let then_blk = self.b.new_block();
         let merge_blk = self.b.new_block();
         self.b
@@ -1976,6 +2301,10 @@ impl<'a> LowerCtx<'a> {
             self.b.terminate_branch(self.cur, merge);
         }
         self.cur = merge;
+        self.in_guard = self.in_guard.saturating_sub(1);
+        if self.in_guard == 0 {
+            self.pre_guard_block = None;
+        }
     }
 
     pub fn ensure_pc_var(&mut self) -> SpvId {

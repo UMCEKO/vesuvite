@@ -721,7 +721,7 @@ pub(crate) fn linux_note_warmed(name: &str) {
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_note_key_warmed(key: &str) {
     linux_note_warmed(key);
-    if MADE.fetch_add(1, Relaxed) & 255 == 0 {
+    if MADE.fetch_add(1, Relaxed) & 1023 == 0 {
         save_soon();
     }
 }
@@ -877,33 +877,50 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     }
 }
 
+static SAVE_LAST: AtomicU64 = AtomicU64::new(0);
+static SAVE_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
 /// Called once a second by the host's sweep: at most
 /// every 20 s, when the title created pipelines the list lacks or
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
 pub(crate) fn save_soon() {
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    static WRITTEN: AtomicU64 = AtomicU64::new(0);
     #[cfg(windows)]
-    const INTERVAL_MS: u64 = 20_000;
+    let interval_ms: u64 = 20_000;
     #[cfg(target_os = "linux")]
-    const INTERVAL_MS: u64 = Duration::from_secs(60).as_millis() as u64;
+    let interval_ms: u64 = {
+        const INTERVAL_MS: u64 = 60_000;
+        const BULK_WARM_INTERVAL_MS: u64 = 300_000;
+        if super::make::is_bulk_warming() {
+            BULK_WARM_INTERVAL_MS
+        } else {
+            INTERVAL_MS
+        }
+    };
     let now = crate::host::now_ms();
-    let prev = LAST.load(Relaxed);
-    if now < prev + INTERVAL_MS {
+    let prev = SAVE_LAST.load(Relaxed);
+    if now < prev + interval_ms {
         return;
     }
     #[cfg(windows)]
     let written = COUNTS.written.load(Relaxed);
     #[cfg(target_os = "linux")]
     let written = MADE.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && SAVE_WRITTEN.load(Relaxed) == written {
         return;
     }
-    if LAST.compare_exchange(prev, now, Relaxed, Relaxed).is_err() {
+    if SAVE_LAST.compare_exchange(prev, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    WRITTEN.store(written, Relaxed);
+    SAVE_WRITTEN.store(written, Relaxed);
+    send(Job::Created);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn flush_now_async() {
+    let now = crate::host::now_ms();
+    SAVE_LAST.store(now, Relaxed);
+    SAVE_WRITTEN.store(MADE.load(Relaxed), Relaxed);
     send(Job::Created);
 }
 

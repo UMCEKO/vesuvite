@@ -353,6 +353,11 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn is_bulk_warming() -> bool {
+    WAITING.load(Ordering::Relaxed) > 64
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -884,6 +889,156 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
+#[cfg(target_os = "linux")]
+fn interleave_bucket(items: Vec<(String, String, Arc<Pending>)>) -> Vec<Arc<Pending>> {
+    let mut group_idx: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<VecDeque<(String, Arc<Pending>)>> = Vec::new();
+    for (primary, secondary, p) in items {
+        let idx = match group_idx.get(&primary) {
+            Some(&i) => i,
+            None => {
+                let i = groups.len();
+                group_idx.insert(primary, i);
+                groups.push(VecDeque::new());
+                i
+            }
+        };
+        groups[idx].push_back((secondary, p));
+    }
+
+    let mut sec_idx: HashMap<String, usize> = HashMap::new();
+    let mut by_sec: Vec<VecDeque<usize>> = Vec::new();
+    for (gi, group) in groups.iter().enumerate() {
+        let sec = group.front().map(|(s, _)| s.as_str()).unwrap_or("");
+        let si = match sec_idx.get(sec) {
+            Some(&i) => i,
+            None => {
+                let i = by_sec.len();
+                sec_idx.insert(sec.to_owned(), i);
+                by_sec.push(VecDeque::new());
+                i
+            }
+        };
+        by_sec[si].push_back(gi);
+    }
+
+    let mut active_groups: Vec<usize> = Vec::with_capacity(groups.len());
+    let mut sec_active: Vec<usize> = (0..by_sec.len()).collect();
+    while !sec_active.is_empty() {
+        let mut next_sec = Vec::with_capacity(sec_active.len());
+        for si in sec_active {
+            if let Some(gi) = by_sec[si].pop_front() {
+                active_groups.push(gi);
+                if !by_sec[si].is_empty() {
+                    next_sec.push(si);
+                }
+            }
+        }
+        sec_active = next_sec;
+    }
+
+    let total: usize = groups.iter().map(VecDeque::len).sum();
+    let mut out = Vec::with_capacity(total);
+    while !active_groups.is_empty() {
+        let mut next_groups = Vec::with_capacity(active_groups.len());
+        for gi in active_groups {
+            if let Some((_, p)) = groups[gi].pop_front() {
+                out.push(p);
+                if !groups[gi].is_empty() {
+                    next_groups.push(gi);
+                }
+            }
+        }
+        active_groups = next_groups;
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn order_listed_for_warm(jobs: Vec<Arc<Pending>>) -> (Vec<Arc<Pending>>, usize) {
+    use super::host::{WarmFragKey, WarmPreRastKey, warm_stage_keys};
+    let mut seen_cs: HashSet<String> = HashSet::new();
+    let mut seen_pre_rast: HashSet<WarmPreRastKey> = HashSet::new();
+    let mut seen_frag: HashSet<WarmFragKey> = HashSet::new();
+    let mut unique: Vec<(String, String, Arc<Pending>)> = Vec::new();
+    let mut dupes: Vec<Arc<Pending>> = Vec::new();
+    for p in jobs {
+        if p.computes() {
+            let cs_hash = p.shaders[0].hash.clone();
+            if seen_cs.insert(cs_hash.clone()) {
+                let tag = format!("cs:{cs_hash}");
+                unique.push((tag.clone(), tag, p));
+            } else {
+                dupes.push(p);
+            }
+            continue;
+        }
+        let graphics = match &p.base {
+            None => p.graphics.as_deref(),
+            Some(base) => base.graphics.as_deref(),
+        };
+        let keys = graphics.and_then(|g| warm_stage_keys(&p.shaders, g, p.base.is_some()));
+        if let Some((pre_key, frag_key)) = keys {
+            let primary = pre_key.stage0_hash.clone();
+            let secondary = frag_key.ps_hash.clone().unwrap_or_default();
+            let new_pre = seen_pre_rast.insert(pre_key);
+            let new_frag = seen_frag.insert(frag_key);
+            if new_pre || new_frag {
+                unique.push((primary, secondary, p));
+            } else {
+                dupes.push(p);
+            }
+        } else {
+            dupes.push(p);
+        }
+    }
+    let mut ordered = interleave_bucket(unique);
+    let unique_len = ordered.len();
+    ordered.extend(dupes);
+    (ordered, unique_len)
+}
+
+#[cfg(target_os = "linux")]
+fn queue_batch(items: &[Arc<Pending>]) {
+    let eligible: Vec<&Arc<Pending>> = items
+        .iter()
+        .filter(|p| {
+            !p.warmed.load(Ordering::Relaxed)
+                && super::skipped_shader(&p.shaders).is_none()
+                && !p.shaders.is_empty()
+                && p.queue_state.load(Ordering::Relaxed) < QUEUED
+        })
+        .collect();
+    if eligible.is_empty() {
+        return;
+    }
+    if !workers() {
+        for p in eligible {
+            if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+                p.make();
+            }
+        }
+        return;
+    }
+    let mut added = 0u64;
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    for p in eligible {
+        if p.warmed.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Some(new) = queue.push(p, QUEUED)
+            && new
+        {
+            added += 1;
+        }
+    }
+    if added > 0 {
+        let prev = WAITING.fetch_add(added, Ordering::Relaxed);
+        PEAK.fetch_max(prev + added, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -914,35 +1069,77 @@ fn listed() {
             .filter_map(|listed| Some(listed.graphics()?.target_set()))
             .collect();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| stored.resolve(stage, hash))
-                .collect();
-            let Some(shaders) = shaders else {
-                without_shader += 1;
-                continue;
-            };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
-            queued += 1;
-            if variant {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
+        #[cfg(windows)]
+        {
+            for listed in &list {
+                let shaders: Option<Vec<Arc<Shader>>> = listed
+                    .shaders
+                    .iter()
+                    .map(|(stage, hash)| stored.resolve(stage, hash))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    without_shader += 1;
+                    continue;
+                };
+                let graphics = listed.graphics();
+                let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                let p = shared(Pending::new(shaders, graphics));
+                queue(&p);
+                queued += 1;
+                if variant {
+                    queue(&shared(Pending::quad_of(&p)));
+                    variants += 1;
+                }
             }
+            tracing::info!(
+                listed = list.len(),
+                queued,
+                quad_mask_variants = variants,
+                their_target_sets = target_sets.len(),
+                without_a_stored_shader = without_shader,
+                ms = began.elapsed().as_millis() as u64,
+                "pipelines: those of the title's creations in earlier runs are queued"
+            );
         }
-        tracing::info!(
-            listed = list.len(),
-            queued,
-            quad_mask_variants = variants,
-            their_target_sets = target_sets.len(),
-            without_a_stored_shader = without_shader,
-            ms = began.elapsed().as_millis() as u64,
-            "pipelines: those of the title's creations in earlier runs are queued"
-        );
+        #[cfg(target_os = "linux")]
+        {
+            let mut jobs: Vec<Arc<Pending>> = Vec::with_capacity(list.len());
+            for listed in &list {
+                let shaders: Option<Vec<Arc<Shader>>> = listed
+                    .shaders
+                    .iter()
+                    .map(|(stage, hash)| stored.resolve(stage, hash))
+                    .collect();
+                let Some(shaders) = shaders else {
+                    without_shader += 1;
+                    continue;
+                };
+                let graphics = listed.graphics();
+                let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+                let p = shared(Pending::new(shaders, graphics));
+                queued += 1;
+                if variant {
+                    let q = shared(Pending::quad_of(&p));
+                    jobs.push(p);
+                    jobs.push(q);
+                    variants += 1;
+                } else {
+                    jobs.push(p);
+                }
+            }
+            let (ordered, unique_stage_jobs) = order_listed_for_warm(jobs);
+            queue_batch(&ordered);
+            tracing::info!(
+                listed = list.len(),
+                queued,
+                unique_stage_jobs,
+                quad_mask_variants = variants,
+                their_target_sets = target_sets.len(),
+                without_a_stored_shader = without_shader,
+                ms = began.elapsed().as_millis() as u64,
+                "pipelines: those of the title's creations in earlier runs are queued"
+            );
+        }
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1346,6 +1543,8 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+        #[cfg(target_os = "linux")]
+        super::blobs::flush_now_async();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -1425,5 +1624,119 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_gfx(vs: &Arc<Shader>, ps: Option<&Arc<Shader>>, num_rts: u32, topology: u32) -> Arc<Pending> {
+        let mut shaders = vec![vs.clone()];
+        if let Some(p) = ps {
+            shaders.push(p.clone());
+        }
+        let mut g = GraphicsState::default();
+        g.targets.num_render_targets = num_rts;
+        g.topology = topology;
+        Arc::new(Pending::new(shaders, Some(Box::new(g))))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn order_listed_for_warm_partitions_and_preserves_all_jobs() {
+        let vs1 = test_shader("vertex", "vs_01");
+        let vs2 = test_shader("vertex", "vs_02");
+        let ps1 = test_shader("pixel", "ps_01");
+        let ps2 = test_shader("pixel", "ps_02");
+        let cs1 = test_shader("compute", "cs_01");
+
+        let g1 = test_gfx(&vs1, Some(&ps1), 1, 3);
+        let g1_dup = test_gfx(&vs1, Some(&ps1), 2, 3);
+        let g1_quad = Arc::new(Pending::quad_of(&g1));
+        let g1_dup_quad = Arc::new(Pending::quad_of(&g1_dup));
+        let g2 = test_gfx(&vs2, Some(&ps2), 1, 3);
+        let g3_cross_dup = test_gfx(&vs1, Some(&ps2), 1, 3);
+        let rect1 = test_gfx(&vs1, Some(&ps1), 1, 19);
+        let rect2 = test_gfx(&vs1, Some(&ps2), 1, 19);
+        let c1 = Arc::new(Pending::new(vec![cs1.clone()], None));
+        let c1_dup = Arc::new(Pending::new(vec![cs1], None));
+
+        let input = vec![
+            g1.clone(),
+            g1_dup.clone(),
+            g1_quad.clone(),
+            g1_dup_quad.clone(),
+            g2.clone(),
+            g3_cross_dup.clone(),
+            rect1.clone(),
+            rect2.clone(),
+            c1.clone(),
+            c1_dup.clone(),
+        ];
+        let mut expected_keys: Vec<String> = input.iter().map(|p| p.key().to_owned()).collect();
+        expected_keys.sort();
+
+        let (ordered, unique_len) = order_listed_for_warm(input);
+        assert_eq!(ordered.len(), expected_keys.len());
+        let mut actual_keys: Vec<String> = ordered.iter().map(|p| p.key().to_owned()).collect();
+        actual_keys.sort();
+        assert_eq!(actual_keys, expected_keys);
+
+        assert_eq!(unique_len, 6);
+        let bucket1_keys: HashSet<&str> = ordered[..unique_len].iter().map(|p| p.key()).collect();
+        assert!(bucket1_keys.contains(g1.key()));
+        assert!(bucket1_keys.contains(g1_quad.key()));
+        assert!(bucket1_keys.contains(g2.key()));
+        assert!(bucket1_keys.contains(rect1.key()));
+        assert!(bucket1_keys.contains(rect2.key()));
+        assert!(bucket1_keys.contains(c1.key()));
+
+        let bucket2_keys: HashSet<&str> = ordered[unique_len..].iter().map(|p| p.key()).collect();
+        assert!(bucket2_keys.contains(g1_dup.key()));
+        assert!(bucket2_keys.contains(g1_dup_quad.key()));
+        assert!(bucket2_keys.contains(g3_cross_dup.key()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn order_listed_for_warm_interleaves_to_avoid_adjacent_shader_convoys() {
+        let vs1 = test_shader("vertex", "vs_a");
+        let vs2 = test_shader("vertex", "vs_b");
+        let vs3 = test_shader("vertex", "vs_c");
+        let vs4 = test_shader("vertex", "vs_d");
+        let ps1 = test_shader("pixel", "ps_1");
+        let ps2 = test_shader("pixel", "ps_2");
+        let ps3 = test_shader("pixel", "ps_3");
+        let ps4 = test_shader("pixel", "ps_4");
+        let ps5 = test_shader("pixel", "ps_5");
+        let ps6 = test_shader("pixel", "ps_6");
+
+        let input = vec![
+            test_gfx(&vs1, Some(&ps1), 1, 3),
+            test_gfx(&vs1, Some(&ps2), 1, 3),
+            test_gfx(&vs1, Some(&ps3), 1, 3),
+            test_gfx(&vs2, Some(&ps1), 1, 3),
+            test_gfx(&vs2, Some(&ps4), 1, 3),
+            test_gfx(&vs3, Some(&ps5), 1, 3),
+            test_gfx(&vs4, Some(&ps6), 1, 3),
+        ];
+        let (ordered, unique_len) = order_listed_for_warm(input);
+        assert_eq!(unique_len, 7);
+
+        for pair in ordered.windows(2) {
+            assert_ne!(pair[0].shaders[0].hash.as_str(), pair[1].shaders[0].hash.as_str());
+            assert_ne!(
+                pair[0].shaders.get(1).map(|s| s.hash.as_str()),
+                pair[1].shaders.get(1).map(|s| s.hash.as_str()),
+            );
+        }
     }
 }

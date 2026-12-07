@@ -703,6 +703,15 @@ pub(super) fn lower_export(
                 return Ok(());
             };
             let cols = ctx.outputs[id].cols;
+            if (2..=4).contains(&cols)
+                && exp.values[..usize::from(cols)].iter().all(Option::is_some)
+            {
+                let mut bits = Vec::with_capacity(usize::from(cols));
+                for &val in &exp.values[..usize::from(cols)] {
+                    bits.push(ctx.u32_of(val.expect("checked"))?);
+                }
+                return store_output_vector(ctx, id, &bits);
+            }
             for ch in 0..4u8 {
                 let Some(val) = exp.values[usize::from(ch)] else {
                     continue;
@@ -743,6 +752,15 @@ pub(super) fn lower_export(
                 return Ok(());
             };
             // Negative viewport height in Vulkan handles Y flip; NDC Z [0, 1] is unchanged.
+            if let [Some(v0), Some(v1), Some(v2), Some(v3)] = exp.values {
+                let bits = [
+                    ctx.u32_of(v0)?,
+                    ctx.u32_of(v1)?,
+                    ctx.u32_of(v2)?,
+                    ctx.u32_of(v3)?,
+                ];
+                return store_output_vector(ctx, id, &bits);
+            }
             for ch in 0..4u8 {
                 let Some(val) = exp.values[usize::from(ch)] else {
                     continue;
@@ -829,6 +847,7 @@ pub(super) fn lower_export(
                 return Ok(());
             }
 
+            let mut writes: Vec<(usize, u8, crate::ir::Value)> = Vec::new();
             for ch in 0..4u8 {
                 let Some(val) = exp.values[usize::from(ch)] else {
                     continue;
@@ -856,8 +875,29 @@ pub(super) fn lower_export(
                     return Err("a 16-bit output the stage data does not mark");
                 }
                 let col = ch - ctx.outputs[id].col;
+                writes.push((id, col, val));
+            }
+            let mut i = 0;
+            while i < writes.len() {
+                let (id, col, val) = writes[i];
+                let cols = ctx.outputs[id].cols;
+                if ctx.outputs[id].kind == 0 && (2..=4).contains(&cols) {
+                    let n = usize::from(cols);
+                    if i + n <= writes.len()
+                        && (0..n).all(|k| writes[i + k].0 == id && writes[i + k].1 == k as u8)
+                    {
+                        let mut bits = Vec::with_capacity(n);
+                        for &(_, _, v) in &writes[i..i + n] {
+                            bits.push(ctx.u32_of(v)?);
+                        }
+                        store_output_vector(ctx, id, &bits)?;
+                        i += n;
+                        continue;
+                    }
+                }
                 let bits = ctx.u32_of(val)?;
                 store_output_channel(ctx, id, col, bits)?;
+                i += 1;
             }
             Ok(())
         }
@@ -1874,6 +1914,37 @@ fn merge_low_half(ctx: &mut LowerCtx<'_>, inst: &Inst, reg: u8, lo: SpvId) -> Sp
         .emit_res(ctx.cur, op::BITWISE_AND, u32_ty, &[lo, lo_mask]);
     ctx.b
         .emit_res(ctx.cur, op::BITWISE_OR, u32_ty, &[old_hi, lo_clamped])
+}
+
+fn store_output_vector(
+    ctx: &mut LowerCtx<'_>,
+    id: usize,
+    bits: &[SpvId],
+) -> Result<(), &'static str> {
+    let &var = ctx
+        .io_output_vars
+        .get(&id)
+        .ok_or("an undeclared output variable")?;
+    let e = &ctx.outputs[id];
+    let scalar = if e.kind == 3 {
+        ScalarTy::F32
+    } else {
+        sig_scalar_ty(e.comp)
+    };
+    let typed: Vec<SpvId> = bits
+        .iter()
+        .map(|&b| match scalar {
+            ScalarTy::F32 => ctx.as_f32(b),
+            ScalarTy::I32 => ctx.as_i32(b),
+            _ => b,
+        })
+        .collect();
+    let vec_ty = ctx.b.ty_vec(scalar, bits.len() as u8);
+    let vec_val = ctx
+        .b
+        .emit_res(ctx.cur, op::COMPOSITE_CONSTRUCT, vec_ty, &typed);
+    ctx.b.emit(ctx.cur, op::STORE, &[var, vec_val]);
+    Ok(())
 }
 
 fn store_output_channel(

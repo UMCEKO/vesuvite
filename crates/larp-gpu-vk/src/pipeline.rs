@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use ash::vk;
 use ash::vk::Handle as _;
@@ -738,8 +739,10 @@ impl PipelineManager {
         if cache == vk::PipelineCache::null() {
             return;
         }
+        let began = Instant::now();
         match unsafe { self.device.raw.get_pipeline_cache_data(cache) } {
             Ok(data) if !data.is_empty() => {
+                let get_ms = began.elapsed().as_millis() as u64;
                 let floor = self.loaded_cache_bytes.load(Ordering::Relaxed);
                 let new_bytes = data.len() as u64;
                 if disk_bytes > 0 && floor > 0 && new_bytes == floor {
@@ -776,6 +779,8 @@ impl PipelineManager {
                     tracing::info!(
                         path = %path.display(),
                         bytes = data.len(),
+                        get_ms,
+                        ms = began.elapsed().as_millis() as u64,
                         "flushed Vulkan pipeline cache"
                     );
                 }

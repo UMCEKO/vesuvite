@@ -2,11 +2,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use super::builder::{SpvBuilder, for_each_id_operand, is_void_op};
-use super::types::{BlockId, SpvId, dec, glsl_op, op, storage};
+use super::types::{BlockId, SpvId, builtin, dec, glsl_op, mem_op, op, storage};
+
+const SSA_MAX_PHIS_PER_VAR: usize = 12;
+const SSA_MAX_TOTAL_PHIS: usize = 2000;
 
 pub(super) fn opt_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_SHADER_OPT").is_none_or(|v| v != "0"))
+}
+
+fn opt_ssa_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SHADER_OPT_SSA").is_some_and(|v| v == "1"))
 }
 
 fn resolve(alias: &mut [SpvId], mut id: SpvId) -> SpvId {
@@ -415,12 +423,22 @@ fn is_gvn_commutative(opc: u16, glsl_ext: Option<SpvId>, inst: &[u32]) -> bool {
     }
 }
 
+fn is_safe_load_mem_ops(inst: &[u32]) -> bool {
+    if inst.len() <= 4 {
+        return true;
+    }
+    let mask = inst[4];
+    (mask & (mem_op::VOLATILE | mem_op::MAKE_POINTER_VISIBLE | mem_op::NON_PRIVATE_POINTER)) == 0
+}
+
 fn is_gvn_eligible(
     opc: u16,
     inst: &[u32],
     glsl_ext: Option<SpvId>,
     bda_ro_fn: Option<SpvId>,
     imm_ptr: &[bool],
+    imm_load_ptr: &[bool],
+    has_other_dec: &[bool],
 ) -> bool {
     match opc {
         op::BITCAST
@@ -497,10 +515,18 @@ fn is_gvn_eligible(
         | op::VECTOR_INSERT_DYNAMIC
         | op::CONVERT_U_TO_PTR
         | op::CONVERT_PTR_TO_U => true,
-        op::ACCESS_CHAIN => {
+        op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN => {
             inst.len() >= 4
                 && (inst[3] as usize) < imm_ptr.len()
                 && imm_ptr[inst[3] as usize]
+        }
+        op::LOAD => {
+            inst.len() >= 4
+                && (inst[2] as usize) < has_other_dec.len()
+                && !has_other_dec[inst[2] as usize]
+                && (inst[3] as usize) < imm_load_ptr.len()
+                && imm_load_ptr[inst[3] as usize]
+                && is_safe_load_mem_ops(inst)
         }
         op::EXT_INST => {
             inst.len() >= 5
@@ -510,6 +536,662 @@ fn is_gvn_eligible(
         op::FUNCTION_CALL => inst.len() >= 4 && bda_ro_fn == Some(inst[3]),
         _ => false,
     }
+}
+
+fn resolve_all_uses(b: &mut SpvBuilder, active_blocks: &[BlockId], t: &mut OptTables) {
+    for &blk_id in active_blocks {
+        let Some(blk) = b.blocks.get_mut(&blk_id) else {
+            continue;
+        };
+        for phi in &mut blk.phis {
+            for (val, _) in &mut phi.incoming {
+                *val = resolve(&mut t.alias, *val);
+            }
+        }
+        let mut p = 0usize;
+        while p < blk.insts.len() {
+            let len = (blk.insts[p] >> 16) as usize;
+            let opc = (blk.insts[p] & 0xFFFF) as u16;
+            if len == 0 || p + len > blk.insts.len() {
+                break;
+            }
+            for_each_id_operand(opc, len, |k| {
+                blk.insts[p + k] = resolve(&mut t.alias, blk.insts[p + k]);
+            });
+            p += len;
+        }
+        if let Some(ref mut term) = blk.term
+            && term.len() > 1
+        {
+            let opc = (term[0] & 0xFFFF) as u16;
+            if matches!(opc, op::BRANCH_CONDITIONAL | op::SWITCH | op::RETURN_VALUE) {
+                term[1] = resolve(&mut t.alias, term[1]);
+            }
+        }
+    }
+}
+
+fn merge_structured_blocks(
+    b: &mut SpvBuilder,
+    entry: BlockId,
+    active_blocks: &mut Vec<BlockId>,
+    t: &mut OptTables,
+) -> bool {
+    let mut any_merged = false;
+    let mut any_phi_aliased = false;
+    loop {
+        let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::with_capacity(active_blocks.len());
+        let mut protected: HashSet<BlockId> = HashSet::new();
+        let mut cont_targets: HashSet<BlockId> = HashSet::new();
+        protected.insert(entry);
+        for &blk_id in active_blocks.iter() {
+            let Some(blk) = b.blocks.get(&blk_id) else {
+                continue;
+            };
+            if let Some(ref merge) = blk.merge
+                && !merge.is_empty()
+            {
+                let mopc = (merge[0] & 0xFFFF) as u16;
+                if mopc == op::SELECTION_MERGE && merge.len() >= 2 {
+                    protected.insert(merge[1]);
+                } else if mopc == op::LOOP_MERGE && merge.len() >= 3 {
+                    protected.insert(merge[1]);
+                    protected.insert(merge[2]);
+                    cont_targets.insert(merge[2]);
+                }
+            }
+            if let Some(ref term) = blk.term {
+                for s in term_succs(term) {
+                    let ps = preds.entry(s).or_default();
+                    if !ps.contains(&blk_id) {
+                        ps.push(blk_id);
+                    }
+                }
+            }
+        }
+
+        let mut merged_away: HashSet<BlockId> = HashSet::new();
+        let mut sweep_merged = false;
+        for idx in 0..active_blocks.len() {
+            let a_id = active_blocks[idx];
+            if merged_away.contains(&a_id) {
+                continue;
+            }
+            loop {
+                let b_id = match b.blocks.get(&a_id) {
+                    Some(a_blk) if a_blk.merge.is_none() => match a_blk.term.as_deref() {
+                        Some(term)
+                            if term.len() >= 2 && (term[0] & 0xFFFF) as u16 == op::BRANCH =>
+                        {
+                            term[1]
+                        }
+                        _ => break,
+                    },
+                    _ => break,
+                };
+                if b_id == a_id
+                    || protected.contains(&b_id)
+                    || merged_away.contains(&b_id)
+                    || !preds
+                        .get(&b_id)
+                        .is_some_and(|ps| ps.len() == 1 && ps[0] == a_id)
+                {
+                    break;
+                }
+                let mut phi_repls: Vec<(SpvId, SpvId)> = Vec::new();
+                let can_merge = match b.blocks.get(&b_id) {
+                    Some(b_blk) => {
+                        let b_is_loop = b_blk.merge.as_ref().is_some_and(|m| {
+                            !m.is_empty() && (m[0] & 0xFFFF) as u16 == op::LOOP_MERGE
+                        });
+                        if b_is_loop || (cont_targets.contains(&a_id) && b_blk.merge.is_some()) {
+                            false
+                        } else {
+                            let mut phis_ok = true;
+                            for phi in &b_blk.phis {
+                                if (phi.id as usize) >= t.val_ty.len()
+                                    || t.is_decorated[phi.id as usize]
+                                    || phi.incoming.is_empty()
+                                {
+                                    phis_ok = false;
+                                    break;
+                                }
+                                let mut first_val: Option<SpvId> = None;
+                                for &(val, pred) in &phi.incoming {
+                                    if pred != a_id {
+                                        phis_ok = false;
+                                        break;
+                                    }
+                                    let rv = resolve(&mut t.alias, val);
+                                    if rv == phi.id {
+                                        phis_ok = false;
+                                        break;
+                                    }
+                                    match first_val {
+                                        None => first_val = Some(rv),
+                                        Some(prev) if prev == rv => {}
+                                        Some(_) => {
+                                            phis_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !phis_ok {
+                                    break;
+                                }
+                                let Some(v0) = first_val else {
+                                    phis_ok = false;
+                                    break;
+                                };
+                                if (v0 as usize) >= t.val_ty.len()
+                                    || t.val_ty[v0 as usize] != phi.res_ty
+                                {
+                                    phis_ok = false;
+                                    break;
+                                }
+                                phi_repls.push((phi.id, v0));
+                            }
+                            phis_ok
+                        }
+                    }
+                    None => false,
+                };
+                if !can_merge {
+                    break;
+                }
+
+                let Some(b_blk) = b.blocks.remove(&b_id) else {
+                    break;
+                };
+                merged_away.insert(b_id);
+                for (pid, v0) in phi_repls {
+                    t.alias[pid as usize] = v0;
+                    t.removed[pid as usize] = true;
+                    any_phi_aliased = true;
+                }
+                let b_succs = b_blk
+                    .term
+                    .as_deref()
+                    .map(term_succs)
+                    .unwrap_or_default();
+                if let Some(a_blk) = b.blocks.get_mut(&a_id) {
+                    a_blk.insts.extend_from_slice(&b_blk.insts);
+                    a_blk.merge = b_blk.merge;
+                    a_blk.term = b_blk.term;
+                    a_blk.succs = b_blk.succs;
+                }
+                for s in b_succs {
+                    if let Some(s_blk) = b.blocks.get_mut(&s) {
+                        for phi in &mut s_blk.phis {
+                            for (_, pred) in &mut phi.incoming {
+                                if *pred == b_id {
+                                    *pred = a_id;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ps) = preds.get_mut(&s) {
+                        for p in ps.iter_mut() {
+                            if *p == b_id {
+                                *p = a_id;
+                            }
+                        }
+                    }
+                }
+                any_merged = true;
+                sweep_merged = true;
+            }
+        }
+        if !merged_away.is_empty() {
+            active_blocks.retain(|id| !merged_away.contains(id));
+        }
+        if !sweep_merged {
+            break;
+        }
+    }
+    if any_phi_aliased {
+        resolve_all_uses(b, active_blocks, t);
+    }
+    any_merged
+}
+
+fn promote_scalar_locals_ssa(
+    b: &mut SpvBuilder,
+    entry: BlockId,
+    active_blocks: &[BlockId],
+    t: &mut OptTables,
+) -> bool {
+    if b.local_vars.is_empty() {
+        return false;
+    }
+    let dom = DomTree::build(b, entry);
+    let m = dom.rpo.len();
+    if m == 0 {
+        return false;
+    }
+
+    let n_ids = t.val_ty.len();
+    let mut is_scalar_ty = vec![false; n_ids];
+    let mut fn_ptr_pointee = vec![0u32; n_ids];
+    let mut g = 0usize;
+    while g < b.globals.len() {
+        let len = (b.globals[g] >> 16) as usize;
+        let opc = (b.globals[g] & 0xFFFF) as u16;
+        if len == 0 || g + len > b.globals.len() {
+            break;
+        }
+        match opc {
+            op::TYPE_BOOL if len >= 2 => {
+                let id = b.globals[g + 1] as usize;
+                if id < n_ids {
+                    is_scalar_ty[id] = true;
+                }
+            }
+            op::TYPE_INT if len >= 4 => {
+                let id = b.globals[g + 1] as usize;
+                let width = b.globals[g + 2];
+                let signed = b.globals[g + 3];
+                if id < n_ids && ((width == 32 && signed <= 1) || (width == 64 && signed == 0)) {
+                    is_scalar_ty[id] = true;
+                }
+            }
+            op::TYPE_FLOAT if len >= 3 => {
+                let id = b.globals[g + 1] as usize;
+                let width = b.globals[g + 2];
+                if id < n_ids && width == 32 {
+                    is_scalar_ty[id] = true;
+                }
+            }
+            op::TYPE_POINTER if len >= 4 => {
+                let id = b.globals[g + 1] as usize;
+                let sc = b.globals[g + 2];
+                let pointee = b.globals[g + 3];
+                if sc == storage::FUNCTION && id < n_ids {
+                    fn_ptr_pointee[id] = pointee;
+                }
+            }
+            _ => {}
+        }
+        g += len;
+    }
+
+    let mut var_scalar_ty = vec![0u32; n_ids];
+    let mut var_cands: Vec<SpvId> = Vec::new();
+    let mut lv = 0usize;
+    while lv < b.local_vars.len() {
+        let len = (b.local_vars[lv] >> 16) as usize;
+        let opc = (b.local_vars[lv] & 0xFFFF) as u16;
+        if len == 0 || lv + len > b.local_vars.len() {
+            break;
+        }
+        if opc == op::VARIABLE && len == 4 && b.local_vars[lv + 3] == storage::FUNCTION {
+            let ptr_ty = b.local_vars[lv + 1] as usize;
+            let var_id = b.local_vars[lv + 2];
+            if (var_id as usize) < n_ids
+                && !t.is_decorated[var_id as usize]
+                && ptr_ty < n_ids
+            {
+                let pointee = fn_ptr_pointee[ptr_ty];
+                if (pointee as usize) < n_ids && is_scalar_ty[pointee as usize] {
+                    var_scalar_ty[var_id as usize] = pointee;
+                    var_cands.push(var_id);
+                }
+            }
+        }
+        lv += len;
+    }
+    if var_cands.is_empty() {
+        return false;
+    }
+
+    let nc = var_cands.len();
+    let mut cand_idx = vec![u32::MAX; n_ids];
+    for (ci, &vid) in var_cands.iter().enumerate() {
+        cand_idx[vid as usize] = ci as u32;
+    }
+    let mut escaped = vec![false; nc];
+    let mut loads = vec![0u32; nc];
+    let mut stores = vec![0u32; nc];
+    let mut def_blks: Vec<Vec<usize>> = vec![Vec::new(); nc];
+    let mut use_before_def: Vec<Vec<usize>> = vec![Vec::new(); nc];
+    let mut killed: Vec<HashSet<usize>> = vec![HashSet::new(); nc];
+
+    for &blk_id in active_blocks {
+        let rpo_opt = dom.pos.get(&blk_id).copied();
+        let Some(blk) = b.blocks.get(&blk_id) else {
+            continue;
+        };
+        for phi in &blk.phis {
+            for &(val, _) in &phi.incoming {
+                let rv = resolve(&mut t.alias, val) as usize;
+                if rv < n_ids && cand_idx[rv] != u32::MAX {
+                    escaped[cand_idx[rv] as usize] = true;
+                }
+            }
+        }
+        if let Some(ref term) = blk.term
+            && term.len() > 1
+        {
+            let opc = (term[0] & 0xFFFF) as u16;
+            if matches!(opc, op::BRANCH_CONDITIONAL | op::SWITCH | op::RETURN_VALUE) {
+                let rv = resolve(&mut t.alias, term[1]) as usize;
+                if rv < n_ids && cand_idx[rv] != u32::MAX {
+                    escaped[cand_idx[rv] as usize] = true;
+                }
+            }
+        }
+        let mut seen_def: HashSet<usize> = HashSet::new();
+        let mut seen_ubd: HashSet<usize> = HashSet::new();
+        let mut p = 0usize;
+        while p < blk.insts.len() {
+            let len = (blk.insts[p] >> 16) as usize;
+            let opc = (blk.insts[p] & 0xFFFF) as u16;
+            if len == 0 || p + len > blk.insts.len() {
+                break;
+            }
+            if opc == op::STORE && len == 3 {
+                let ptr = resolve(&mut t.alias, blk.insts[p + 1]) as usize;
+                let val = resolve(&mut t.alias, blk.insts[p + 2]) as usize;
+                if val < n_ids && cand_idx[val] != u32::MAX {
+                    escaped[cand_idx[val] as usize] = true;
+                }
+                if ptr < n_ids && cand_idx[ptr] != u32::MAX {
+                    let ci = cand_idx[ptr] as usize;
+                    let expected_ty = var_scalar_ty[ptr];
+                    if let Some(ri) = rpo_opt
+                        && val < t.val_ty.len()
+                        && t.val_ty[val] == expected_ty
+                    {
+                        stores[ci] = stores[ci].saturating_add(1);
+                        if seen_def.insert(ci) {
+                            def_blks[ci].push(ri);
+                            killed[ci].insert(ri);
+                        }
+                    } else {
+                        escaped[ci] = true;
+                    }
+                }
+            } else if opc == op::LOAD && len == 4 {
+                let ty = blk.insts[p + 1];
+                let id = blk.insts[p + 2] as usize;
+                let ptr = resolve(&mut t.alias, blk.insts[p + 3]) as usize;
+                if ptr < n_ids && cand_idx[ptr] != u32::MAX {
+                    let ci = cand_idx[ptr] as usize;
+                    let expected_ty = var_scalar_ty[ptr];
+                    if let Some(ri) = rpo_opt
+                        && ty == expected_ty
+                        && id < t.is_decorated.len()
+                        && !t.is_decorated[id]
+                    {
+                        loads[ci] = loads[ci].saturating_add(1);
+                        if !seen_def.contains(&ci) && seen_ubd.insert(ci) {
+                            use_before_def[ci].push(ri);
+                        }
+                    } else {
+                        escaped[ci] = true;
+                    }
+                }
+            } else {
+                for_each_id_operand(opc, len, |k| {
+                    let op_id = resolve(&mut t.alias, blk.insts[p + k]) as usize;
+                    if op_id < n_ids && cand_idx[op_id] != u32::MAX {
+                        escaped[cand_idx[op_id] as usize] = true;
+                    }
+                });
+            }
+            p += len;
+        }
+    }
+
+    let mut df: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for b_idx in 1..m {
+        if dom.preds[b_idx].len() < 2 {
+            continue;
+        }
+        let Some(idom_b) = dom.idom[b_idx] else {
+            continue;
+        };
+        for &p_idx in &dom.preds[b_idx] {
+            let mut runner = p_idx;
+            while runner != idom_b {
+                if !df[runner].contains(&b_idx) {
+                    df[runner].push(b_idx);
+                }
+                let Some(next) = dom.idom[runner] else {
+                    break;
+                };
+                if next == runner {
+                    break;
+                }
+                runner = next;
+            }
+        }
+    }
+
+    let mut eligible: Vec<(usize, Vec<usize>, u32)> = Vec::new();
+    for ci in 0..nc {
+        if escaped[ci] || loads[ci] == 0 || stores[ci] == 0 {
+            continue;
+        }
+        let mut live_in = vec![false; m];
+        let mut q: VecDeque<usize> = VecDeque::new();
+        for &u in &use_before_def[ci] {
+            if !live_in[u] {
+                live_in[u] = true;
+                q.push_back(u);
+            }
+        }
+        while let Some(u) = q.pop_front() {
+            for &p_idx in &dom.preds[u] {
+                if !killed[ci].contains(&p_idx) && !live_in[p_idx] {
+                    live_in[p_idx] = true;
+                    q.push_back(p_idx);
+                }
+            }
+        }
+        let mut in_idf = vec![false; m];
+        let mut in_work = vec![false; m];
+        let mut work: VecDeque<usize> = VecDeque::new();
+        for &d in &def_blks[ci] {
+            if !in_work[d] {
+                in_work[d] = true;
+                work.push_back(d);
+            }
+        }
+        let mut idf_blocks: Vec<usize> = Vec::new();
+        let mut over_budget = false;
+        while let Some(x) = work.pop_front() {
+            for &y in &df[x] {
+                if live_in[y] && !in_idf[y] {
+                    in_idf[y] = true;
+                    idf_blocks.push(y);
+                    if idf_blocks.len() > SSA_MAX_PHIS_PER_VAR {
+                        over_budget = true;
+                        break;
+                    }
+                    if !in_work[y] {
+                        in_work[y] = true;
+                        work.push_back(y);
+                    }
+                }
+            }
+            if over_budget {
+                break;
+            }
+        }
+        if over_budget {
+            continue;
+        }
+        idf_blocks.sort_unstable();
+        eligible.push((ci, idf_blocks, loads[ci].saturating_add(stores[ci])));
+    }
+    if eligible.is_empty() {
+        return false;
+    }
+
+    eligible.sort_by(|a, b| {
+        let lhs = u64::from(a.2) * (b.1.len().max(1) as u64);
+        let rhs = u64::from(b.2) * (a.1.len().max(1) as u64);
+        rhs.cmp(&lhs).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut total_phis = 0usize;
+    let mut prom_idx = vec![u32::MAX; n_ids];
+    let mut prom_ty: Vec<SpvId> = Vec::new();
+    let mut inserted_phis: Vec<Vec<(usize, SpvId)>> = vec![Vec::new(); m];
+    for (ci, idf_blocks, _) in eligible {
+        if total_phis + idf_blocks.len() > SSA_MAX_TOTAL_PHIS {
+            continue;
+        }
+        let vid = var_cands[ci];
+        let scalar_ty = var_scalar_ty[vid as usize];
+        let p_idx = prom_ty.len();
+        prom_idx[vid as usize] = p_idx as u32;
+        prom_ty.push(scalar_ty);
+        total_phis += idf_blocks.len();
+        for b_rpo in idf_blocks {
+            let phi_id = b.emit_phi(dom.rpo[b_rpo], scalar_ty);
+            t.ensure_len(b.next_id as usize);
+            t.val_ty[phi_id as usize] = scalar_ty;
+            inserted_phis[b_rpo].push((p_idx, phi_id));
+        }
+    }
+    let num_promoted = prom_ty.len();
+    if num_promoted == 0 {
+        return false;
+    }
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for (i, &blk_id) in dom.rpo.iter().enumerate() {
+        if let Some(term) = b.blocks.get(&blk_id).and_then(|bd| bd.term.as_deref()) {
+            for s in term_succs(term) {
+                if let Some(&si) = dom.pos.get(&s)
+                    && !succs[i].contains(&si)
+                {
+                    succs[i].push(si);
+                }
+            }
+        }
+    }
+
+    let mut stacks: Vec<Vec<SpvId>> = vec![Vec::new(); num_promoted];
+    let mut phi_incoming: HashMap<SpvId, Vec<(SpvId, BlockId)>> = HashMap::new();
+    let mut dfs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+
+    let enter_block = |u: usize,
+                       b: &mut SpvBuilder,
+                       t: &mut OptTables,
+                       stacks: &mut [Vec<SpvId>],
+                       phi_incoming: &mut HashMap<SpvId, Vec<(SpvId, BlockId)>>|
+     -> Vec<usize> {
+        let blk_id = dom.rpo[u];
+        let mut pushed: Vec<usize> = Vec::new();
+        for &(p_idx, phi_id) in &inserted_phis[u] {
+            stacks[p_idx].push(phi_id);
+            pushed.push(p_idx);
+        }
+        let raw = b
+            .blocks
+            .get_mut(&blk_id)
+            .map(|blk| std::mem::take(&mut blk.insts))
+            .unwrap_or_default();
+        let mut kept = Vec::with_capacity(raw.len());
+        let mut p = 0usize;
+        while p < raw.len() {
+            let len = (raw[p] >> 16) as usize;
+            let opc = (raw[p] & 0xFFFF) as u16;
+            if len == 0 || p + len > raw.len() {
+                break;
+            }
+            if opc == op::STORE && len == 3 {
+                let ptr = resolve(&mut t.alias, raw[p + 1]) as usize;
+                if ptr < prom_idx.len() && prom_idx[ptr] != u32::MAX {
+                    let p_idx = prom_idx[ptr] as usize;
+                    let val = resolve(&mut t.alias, raw[p + 2]);
+                    stacks[p_idx].push(val);
+                    pushed.push(p_idx);
+                    p += len;
+                    continue;
+                }
+            } else if opc == op::LOAD && len == 4 {
+                let ptr = resolve(&mut t.alias, raw[p + 3]) as usize;
+                if ptr < prom_idx.len() && prom_idx[ptr] != u32::MAX {
+                    let p_idx = prom_idx[ptr] as usize;
+                    let id = raw[p + 2] as usize;
+                    let val = if let Some(&v) = stacks[p_idx].last() {
+                        resolve(&mut t.alias, v)
+                    } else {
+                        let u_id = b.undef(prom_ty[p_idx]);
+                        t.ensure_len(b.next_id as usize);
+                        t.val_ty[u_id as usize] = prom_ty[p_idx];
+                        u_id
+                    };
+                    t.alias[id] = val;
+                    t.removed[id] = true;
+                    p += len;
+                    continue;
+                }
+            }
+            kept.extend_from_slice(&raw[p..p + len]);
+            p += len;
+        }
+        if let Some(blk) = b.blocks.get_mut(&blk_id) {
+            blk.insts = kept;
+        }
+        for &s_rpo in &succs[u] {
+            for &(p_idx, phi_id) in &inserted_phis[s_rpo] {
+                let val = if let Some(&v) = stacks[p_idx].last() {
+                    resolve(&mut t.alias, v)
+                } else {
+                    let u_id = b.undef(prom_ty[p_idx]);
+                    t.ensure_len(b.next_id as usize);
+                    t.val_ty[u_id as usize] = prom_ty[p_idx];
+                    u_id
+                };
+                phi_incoming.entry(phi_id).or_default().push((val, blk_id));
+            }
+        }
+        pushed
+    };
+
+    let root_pushed = enter_block(0, b, t, &mut stacks, &mut phi_incoming);
+    dfs.push((0, 0, root_pushed));
+    while !dfs.is_empty() {
+        let next_child = {
+            let (u, child_idx, _) = dfs.last_mut().unwrap();
+            let u_val = *u;
+            if *child_idx < dom.children[u_val].len() {
+                let c = dom.children[u_val][*child_idx];
+                *child_idx += 1;
+                Some(c)
+            } else {
+                None
+            }
+        };
+        if let Some(c) = next_child {
+            let c_pushed = enter_block(c, b, t, &mut stacks, &mut phi_incoming);
+            dfs.push((c, 0, c_pushed));
+        } else {
+            let (_, _, pushed) = dfs.pop().unwrap();
+            for p_idx in pushed.into_iter().rev() {
+                stacks[p_idx].pop();
+            }
+        }
+    }
+
+    for (b_rpo, phis) in inserted_phis.iter().enumerate() {
+        if phis.is_empty() {
+            continue;
+        }
+        let blk_id = dom.rpo[b_rpo];
+        for &(_, phi_id) in phis {
+            if let Some(incoming) = phi_incoming.remove(&phi_id) {
+                b.set_phi_operands(blk_id, phi_id, &incoming);
+            }
+        }
+    }
+    resolve_all_uses(b, active_blocks, t);
+    true
 }
 
 fn prune_unreachable(
@@ -736,8 +1418,13 @@ struct DomWalkCtx<'a> {
     dom: &'a DomTree,
     glsl_ext: Option<SpvId>,
     bda_ro_fn: Option<SpvId>,
+    bda_rw_fn: Option<SpvId>,
     is_non_uniform: Vec<bool>,
+    has_other_dec: Vec<bool>,
     imm_ptr: Vec<bool>,
+    imm_load_ptr: Vec<bool>,
+    sb_load_ptr: Vec<bool>,
+    ptr_root: Vec<SpvId>,
     def_and: Vec<(SpvId, SpvId)>,
     def_or: Vec<(SpvId, SpvId)>,
     gvn: HashMap<GvnKey, SpvId>,
@@ -749,6 +1436,30 @@ struct DomWalkCtx<'a> {
 }
 
 impl DomWalkCtx<'_> {
+    fn inst_clobbers_sb_loads(&self, opc: u16, inst: &[u32]) -> bool {
+        match opc {
+            op::STORE if inst.len() >= 2 => {
+                let ptr = inst[1] as usize;
+                let root = if ptr < self.ptr_root.len() && self.ptr_root[ptr] != 0 {
+                    self.ptr_root[ptr] as usize
+                } else {
+                    ptr
+                };
+                !(root < self.t.is_local_var.len() && self.t.is_local_var[root])
+            }
+            op::COPY_MEMORY
+            | op::CONTROL_BARRIER
+            | op::MEMORY_BARRIER
+            | op::ATOMIC_STORE
+            | op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR => true,
+            op::FUNCTION_CALL if inst.len() >= 4 => {
+                let callee = inst[3];
+                self.bda_ro_fn != Some(callee) && self.bda_rw_fn != Some(callee)
+            }
+            _ => false,
+        }
+    }
+
     fn record_fact(&mut self, cond: SpvId, val: bool) {
         let cond = resolve(&mut self.t.alias, cond);
         if self.facts.get(&cond) == Some(&val) {
@@ -787,6 +1498,7 @@ impl DomWalkCtx<'_> {
             }
             let raw = std::mem::take(&mut blk.insts);
             let mut kept = Vec::with_capacity(raw.len());
+            let mut blk_sb_loads: HashMap<GvnKey, SpvId> = HashMap::new();
             let mut p = 0usize;
             while p < raw.len() {
                 let len = (raw[p] >> 16) as usize;
@@ -799,6 +1511,10 @@ impl DomWalkCtx<'_> {
                 for_each_id_operand(opc, len, |k| {
                     inst[k] = resolve(&mut self.t.alias, inst[k]);
                 });
+
+                if self.inst_clobbers_sb_loads(opc, &inst) {
+                    blk_sb_loads.clear();
+                }
 
                 if is_void_op(opc) || len < 3 {
                     kept.extend_from_slice(&inst);
@@ -852,7 +1568,15 @@ impl DomWalkCtx<'_> {
                 }
 
                 if repl.is_none()
-                    && is_gvn_eligible(opc, &inst, self.glsl_ext, self.bda_ro_fn, &self.imm_ptr)
+                    && is_gvn_eligible(
+                        opc,
+                        &inst,
+                        self.glsl_ext,
+                        self.bda_ro_fn,
+                        &self.imm_ptr,
+                        &self.imm_load_ptr,
+                        &self.has_other_dec,
+                    )
                 {
                     let mut args = inst[3..].to_vec();
                     if is_gvn_commutative(opc, self.glsl_ext, &inst) {
@@ -875,9 +1599,54 @@ impl DomWalkCtx<'_> {
                     } else {
                         let prev = self.gvn.insert(key.clone(), id);
                         self.gvn_undo.push((key, prev));
-                        if opc == op::ACCESS_CHAIN && (id as usize) < self.imm_ptr.len() {
-                            self.imm_ptr[id as usize] = true;
+                        if matches!(
+                            opc,
+                            op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN | op::COPY_OBJECT
+                        ) && inst.len() >= 4
+                        {
+                            let base = inst[3] as usize;
+                            let id_u = id as usize;
+                            if base < self.imm_ptr.len()
+                                && self.imm_ptr[base]
+                                && id_u < self.imm_ptr.len()
+                            {
+                                self.imm_ptr[id_u] = true;
+                            }
+                            if base < self.imm_load_ptr.len()
+                                && self.imm_load_ptr[base]
+                                && id_u < self.imm_load_ptr.len()
+                            {
+                                self.imm_load_ptr[id_u] = true;
+                            }
+                            if base < self.sb_load_ptr.len()
+                                && self.sb_load_ptr[base]
+                                && id_u < self.sb_load_ptr.len()
+                            {
+                                self.sb_load_ptr[id_u] = true;
+                            }
                         }
+                    }
+                } else if repl.is_none()
+                    && opc == op::LOAD
+                    && inst.len() >= 4
+                    && (id as usize) < self.has_other_dec.len()
+                    && !self.has_other_dec[id as usize]
+                    && (inst[3] as usize) < self.sb_load_ptr.len()
+                    && self.sb_load_ptr[inst[3] as usize]
+                    && is_safe_load_mem_ops(&inst)
+                {
+                    let non_uniform = (id as usize) < self.is_non_uniform.len()
+                        && self.is_non_uniform[id as usize];
+                    let key = GvnKey {
+                        opc,
+                        ty,
+                        non_uniform,
+                        args: inst[3..].to_vec(),
+                    };
+                    if let Some(&existing) = blk_sb_loads.get(&key) {
+                        repl = Some(existing);
+                    } else {
+                        blk_sb_loads.insert(key, id);
                     }
                 }
 
@@ -974,15 +1743,20 @@ fn run_domtree_gvn_facts(
     entry: BlockId,
     active_blocks: &mut Vec<BlockId>,
     t: &mut OptTables,
-) -> bool {
+) -> (bool, Vec<bool>) {
     let dom = DomTree::build(b, entry);
     if dom.rpo.is_empty() {
-        return false;
+        return (false, Vec::new());
     }
     let changed = forward_single_store_vars(b, &dom, active_blocks, t);
 
     let n_ids = t.val_ty.len();
     let mut is_non_uniform = vec![false; n_ids];
+    let mut has_other_dec = vec![false; n_ids];
+    let mut is_non_writable = vec![false; n_ids];
+    let mut is_vol_coh = vec![false; n_ids];
+    let mut is_helper_invocation = vec![false; n_ids];
+    let mut type_vol_coh = vec![false; n_ids];
     let mut p = 0usize;
     while p < b.annotations.len() {
         let len = (b.annotations[p] >> 16) as usize;
@@ -990,16 +1764,48 @@ fn run_domtree_gvn_facts(
         if len == 0 || p + len > b.annotations.len() {
             break;
         }
-        if opc == op::DECORATE && len >= 3 && b.annotations[p + 2] == dec::NON_UNIFORM {
+        if opc == op::DECORATE && len >= 3 {
             let target = b.annotations[p + 1] as usize;
+            let decoration = b.annotations[p + 2];
             if target < n_ids {
-                is_non_uniform[target] = true;
+                if decoration == dec::NON_UNIFORM {
+                    is_non_uniform[target] = true;
+                } else {
+                    has_other_dec[target] = true;
+                    if decoration == dec::NON_WRITABLE {
+                        is_non_writable[target] = true;
+                    } else if matches!(decoration, dec::VOLATILE | dec::COHERENT) {
+                        is_vol_coh[target] = true;
+                    } else if decoration == dec::BUILTIN
+                        && len >= 4
+                        && b.annotations[p + 3] == builtin::HELPER_INVOCATION
+                    {
+                        is_helper_invocation[target] = true;
+                    }
+                }
+            }
+        } else if opc == op::MEMBER_DECORATE && len >= 4 {
+            let struct_ty = b.annotations[p + 1] as usize;
+            let decoration = b.annotations[p + 3];
+            if struct_ty < n_ids && matches!(decoration, dec::VOLATILE | dec::COHERENT) {
+                type_vol_coh[struct_ty] = true;
             }
         }
         p += len;
     }
 
-    let mut imm_ptr = vec![false; n_ids];
+    let mut is_runtime_array_ty = vec![false; n_ids];
+    let mut ptr_pointee = vec![0u32; n_ids];
+    let mut global_var_sc = vec![u32::MAX; n_ids];
+    let mut is_runtime_array_var = vec![false; n_ids];
+    let mut var_vol_coh = vec![false; n_ids];
+    let mut ptr_root = vec![0u32; n_ids];
+    for (id, &is_loc) in t.is_local_var.iter().enumerate() {
+        if is_loc && id < n_ids {
+            ptr_root[id] = id as u32;
+        }
+    }
+
     let mut g = 0usize;
     while g < b.globals.len() {
         let len = (b.globals[g] >> 16) as usize;
@@ -1007,34 +1813,235 @@ fn run_domtree_gvn_facts(
         if len == 0 || g + len > b.globals.len() {
             break;
         }
-        if opc == op::VARIABLE && len >= 4 {
-            let sc = b.globals[g + 3];
-            if matches!(
-                sc,
-                storage::UNIFORM_CONSTANT
-                    | storage::STORAGE_BUFFER
-                    | storage::PUSH_CONSTANT
-                    | storage::WORKGROUP
-            ) {
-                let id = b.globals[g + 2] as usize;
+        match opc {
+            op::TYPE_RUNTIME_ARRAY if len >= 3 => {
+                let id = b.globals[g + 1] as usize;
+                let elem = b.globals[g + 2] as usize;
                 if id < n_ids {
-                    imm_ptr[id] = true;
+                    is_runtime_array_ty[id] = true;
+                    if elem < n_ids && type_vol_coh[elem] {
+                        type_vol_coh[id] = true;
+                    }
                 }
             }
+            op::TYPE_ARRAY if len >= 4 => {
+                let id = b.globals[g + 1] as usize;
+                let elem = b.globals[g + 2] as usize;
+                if id < n_ids && elem < n_ids && type_vol_coh[elem] {
+                    type_vol_coh[id] = true;
+                }
+            }
+            op::TYPE_STRUCT if len >= 2 => {
+                let id = b.globals[g + 1] as usize;
+                if id < n_ids {
+                    for k in 2..len {
+                        let f = b.globals[g + k] as usize;
+                        if f < n_ids && type_vol_coh[f] {
+                            type_vol_coh[id] = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            op::TYPE_POINTER if len >= 4 => {
+                let id = b.globals[g + 1] as usize;
+                if id < n_ids {
+                    ptr_pointee[id] = b.globals[g + 3];
+                }
+            }
+            op::VARIABLE if len >= 4 => {
+                let ptr_ty = b.globals[g + 1] as usize;
+                let id = b.globals[g + 2] as usize;
+                let sc = b.globals[g + 3];
+                if id < n_ids {
+                    global_var_sc[id] = sc;
+                    ptr_root[id] = id as u32;
+                    let pointee = if ptr_ty < n_ids {
+                        ptr_pointee[ptr_ty] as usize
+                    } else {
+                        0
+                    };
+                    if pointee < n_ids && is_runtime_array_ty[pointee] {
+                        is_runtime_array_var[id] = true;
+                    }
+                    if is_vol_coh[id] || (pointee < n_ids && type_vol_coh[pointee]) {
+                        var_vol_coh[id] = true;
+                    }
+                }
+            }
+            _ => {}
         }
         g += len;
     }
 
+    let mut helper_writes_mem: HashSet<SpvId> = HashSet::new();
+    let mut h = 0usize;
+    let mut cur_helper: Option<SpvId> = None;
+    while h < b.helper_funcs.len() {
+        let len = (b.helper_funcs[h] >> 16) as usize;
+        let opc = (b.helper_funcs[h] & 0xFFFF) as u16;
+        if len == 0 || h + len > b.helper_funcs.len() {
+            break;
+        }
+        match opc {
+            op::FUNCTION if len >= 3 => cur_helper = Some(b.helper_funcs[h + 2]),
+            op::FUNCTION_END => cur_helper = None,
+            op::STORE
+            | op::COPY_MEMORY
+            | op::ATOMIC_STORE
+            | op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR => {
+                if let Some(fid) = cur_helper {
+                    helper_writes_mem.insert(fid);
+                }
+            }
+            _ => {}
+        }
+        h += len;
+    }
+
+    let mut var_written = vec![false; n_ids];
+    let mut has_sb_or_psb_write = false;
+    for &blk_id in &dom.rpo {
+        let Some(blk) = b.blocks.get(&blk_id) else {
+            continue;
+        };
+        let mut off = 0usize;
+        while off < blk.insts.len() {
+            let len = (blk.insts[off] >> 16) as usize;
+            let opc = (blk.insts[off] & 0xFFFF) as u16;
+            if len == 0 || off + len > blk.insts.len() {
+                break;
+            }
+            match opc {
+                op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN | op::COPY_OBJECT | op::BITCAST
+                    if len >= 4 =>
+                {
+                    let id = blk.insts[off + 2] as usize;
+                    let base = resolve(&mut t.alias, blk.insts[off + 3]) as usize;
+                    if id < n_ids && base < n_ids && ptr_root[base] != 0 {
+                        ptr_root[id] = ptr_root[base];
+                    }
+                }
+                op::STORE | op::COPY_MEMORY if len >= 3 => {
+                    let ptr = resolve(&mut t.alias, blk.insts[off + 1]) as usize;
+                    let root = if ptr < n_ids { ptr_root[ptr] as usize } else { 0 };
+                    if root == 0 {
+                        has_sb_or_psb_write = true;
+                    } else if !t.is_local_var[root] {
+                        var_written[root] = true;
+                        let sc = global_var_sc[root];
+                        if sc == storage::STORAGE_BUFFER || sc == storage::PHYSICAL_STORAGE_BUFFER {
+                            has_sb_or_psb_write = true;
+                        }
+                    }
+                }
+                op::ATOMIC_STORE if len >= 2 => {
+                    let ptr = resolve(&mut t.alias, blk.insts[off + 1]) as usize;
+                    let root = if ptr < n_ids { ptr_root[ptr] as usize } else { 0 };
+                    if root == 0 {
+                        has_sb_or_psb_write = true;
+                    } else if !t.is_local_var[root] {
+                        var_written[root] = true;
+                        let sc = global_var_sc[root];
+                        if sc == storage::STORAGE_BUFFER || sc == storage::PHYSICAL_STORAGE_BUFFER {
+                            has_sb_or_psb_write = true;
+                        }
+                    }
+                }
+                op::ATOMIC_EXCHANGE..=op::ATOMIC_XOR if len >= 4 => {
+                    let ptr = resolve(&mut t.alias, blk.insts[off + 3]) as usize;
+                    let root = if ptr < n_ids { ptr_root[ptr] as usize } else { 0 };
+                    if root == 0 {
+                        has_sb_or_psb_write = true;
+                    } else if !t.is_local_var[root] {
+                        var_written[root] = true;
+                        let sc = global_var_sc[root];
+                        if sc == storage::STORAGE_BUFFER || sc == storage::PHYSICAL_STORAGE_BUFFER {
+                            has_sb_or_psb_write = true;
+                        }
+                    }
+                }
+                op::FUNCTION_CALL if len >= 4 => {
+                    let callee = blk.insts[off + 3];
+                    if helper_writes_mem.contains(&callee) || b.fn_bda_store_u32 == Some(callee) {
+                        has_sb_or_psb_write = true;
+                    }
+                    for k in 4..len {
+                        let arg = resolve(&mut t.alias, blk.insts[off + k]) as usize;
+                        if arg < n_ids && ptr_root[arg] != 0 {
+                            let root = ptr_root[arg] as usize;
+                            if !t.is_local_var[root] {
+                                var_written[root] = true;
+                                let sc = global_var_sc[root];
+                                if sc == storage::STORAGE_BUFFER
+                                    || sc == storage::PHYSICAL_STORAGE_BUFFER
+                                {
+                                    has_sb_or_psb_write = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            off += len;
+        }
+    }
+
+    let mut imm_ptr = vec![false; n_ids];
+    let mut imm_load_ptr = vec![false; n_ids];
+    let mut sb_load_ptr = vec![false; n_ids];
+    for id in 0..n_ids {
+        let sc = global_var_sc[id];
+        if sc == u32::MAX {
+            continue;
+        }
+        if matches!(
+            sc,
+            storage::UNIFORM_CONSTANT
+                | storage::UNIFORM
+                | storage::STORAGE_BUFFER
+                | storage::PUSH_CONSTANT
+                | storage::INPUT
+                | storage::WORKGROUP
+        ) {
+            imm_ptr[id] = true;
+        }
+        let is_imm_load = match sc {
+            storage::PUSH_CONSTANT | storage::UNIFORM_CONSTANT => !var_vol_coh[id],
+            storage::UNIFORM => !var_written[id] && !var_vol_coh[id],
+            storage::INPUT => !var_vol_coh[id] && !is_helper_invocation[id],
+            storage::STORAGE_BUFFER => {
+                !var_written[id]
+                    && !var_vol_coh[id]
+                    && (!has_sb_or_psb_write
+                        || (is_non_writable[id] && !is_runtime_array_var[id]))
+            }
+            _ => false,
+        };
+        if is_imm_load {
+            imm_load_ptr[id] = true;
+        } else if sc == storage::STORAGE_BUFFER && !var_vol_coh[id] {
+            sb_load_ptr[id] = true;
+        }
+    }
+
     let glsl_ext = b.glsl_ext_id;
     let bda_ro_fn = b.fn_bda_load_ro_u32;
+    let bda_rw_fn = b.fn_bda_load_rw_u32;
     let mut ctx = DomWalkCtx {
         b,
         t,
         dom: &dom,
         glsl_ext,
         bda_ro_fn,
+        bda_rw_fn,
         is_non_uniform,
+        has_other_dec,
         imm_ptr,
+        imm_load_ptr,
+        sb_load_ptr,
+        ptr_root,
         def_and: vec![(0, 0); n_ids],
         def_or: vec![(0, 0); n_ids],
         gvn: HashMap::new(),
@@ -1047,14 +2054,23 @@ fn run_domtree_gvn_facts(
     ctx.walk(0);
     let walk_changed = ctx.changed;
     let walk_branch_folded = ctx.branch_folded;
+    let final_imm_load_ptr = ctx.imm_load_ptr;
     if walk_branch_folded {
         prune_unreachable(b, entry, active_blocks, t);
+        merge_structured_blocks(b, entry, active_blocks, t);
     }
-    changed || walk_changed
+    (changed || walk_changed, final_imm_load_ptr)
 }
 
 pub(super) fn optimize(b: &mut SpvBuilder, block_order: &[BlockId]) {
     if !opt_enabled() || block_order.is_empty() {
+        return;
+    }
+    optimize_with_ssa(b, block_order, opt_ssa_enabled());
+}
+
+fn optimize_with_ssa(b: &mut SpvBuilder, block_order: &[BlockId], ssa_enabled: bool) {
+    if block_order.is_empty() {
         return;
     }
     let mut t = OptTables::new(b.next_id as usize);
@@ -1188,7 +2204,13 @@ pub(super) fn optimize(b: &mut SpvBuilder, block_order: &[BlockId]) {
     }
 
     let mut active_blocks: Vec<BlockId> = block_order.to_vec();
+    let entry = active_blocks[0];
+    prune_unreachable(b, entry, &mut active_blocks, &mut t);
+    merge_structured_blocks(b, entry, &mut active_blocks, &mut t);
+
     let mut def_construct: HashMap<SpvId, Vec<SpvId>> = HashMap::new();
+    let mut last_imm_load_ptr: Vec<bool> = Vec::new();
+    let mut ssa_promoted = false;
 
     for pass in 0..2 {
         let mut changed = false;
@@ -1666,12 +2688,17 @@ pub(super) fn optimize(b: &mut SpvBuilder, block_order: &[BlockId]) {
             b.blocks.insert(blk_id, blk);
         }
 
-        let entry = active_blocks[0];
         if branch_folded {
             prune_unreachable(b, entry, &mut active_blocks, &mut t);
+            if merge_structured_blocks(b, entry, &mut active_blocks, &mut t) {
+                changed = true;
+            }
         }
 
-        if run_domtree_gvn_facts(b, entry, &mut active_blocks, &mut t) {
+        let (dom_changed, imm_load_ptr) =
+            run_domtree_gvn_facts(b, entry, &mut active_blocks, &mut t);
+        last_imm_load_ptr = imm_load_ptr;
+        if dom_changed {
             changed = true;
         }
 
@@ -1684,6 +2711,15 @@ pub(super) fn optimize(b: &mut SpvBuilder, block_order: &[BlockId]) {
                 }
             }
         }
+
+        if ssa_enabled
+            && !ssa_promoted
+            && promote_scalar_locals_ssa(b, entry, &active_blocks, &mut t)
+        {
+            ssa_promoted = true;
+            changed = true;
+        }
+
         if !changed || pass == 1 {
             break;
         }
@@ -1787,17 +2823,20 @@ pub(super) fn optimize(b: &mut SpvBuilder, block_order: &[BlockId]) {
                         continue;
                     }
                     let id = blk.insts[s + 2] as usize;
-                    let ptr_is_local = opc == op::LOAD
-                        && len == 4
+                    let ptr_is_pure_load = opc == op::LOAD
+                        && len >= 4
                         && (blk.insts[s + 3] as usize) < n_ids
-                        && t.is_local_var[blk.insts[s + 3] as usize];
+                        && ((len == 4 && t.is_local_var[blk.insts[s + 3] as usize])
+                            || ((blk.insts[s + 3] as usize) < last_imm_load_ptr.len()
+                                && last_imm_load_ptr[blk.insts[s + 3] as usize]
+                                && is_safe_load_mem_ops(&blk.insts[s..s + len])));
                     let is_bda_load = opc == op::FUNCTION_CALL
                         && len >= 4
                         && (bda_ro_fn == Some(blk.insts[s + 3])
                             || bda_rw_fn == Some(blk.insts[s + 3]));
                     if id < n_ids
                         && use_count[id] == 0
-                        && is_pure_op(opc, ptr_is_local, is_bda_load)
+                        && is_pure_op(opc, ptr_is_pure_load, is_bda_load)
                     {
                         drop_idx[idx] = true;
                         blk_drop = true;
@@ -1897,8 +2936,22 @@ fn strip_dead_meta(words: &mut Vec<u32>, removed: &[bool]) {
 #[cfg(test)]
 mod tests {
     use super::super::builder::SpvBuilder;
-    use super::super::types::{ScalarTy, exec_mode, op, storage};
+    use super::super::types::{ScalarTy, TypeKey, builtin, cap, dec, exec_mode, op, storage};
     use super::super::validate::validate_spirv;
+
+    fn count_fn_vars(spv: &[u32]) -> usize {
+        let mut n = 0;
+        let mut i = 5usize;
+        while i < spv.len() {
+            let wc = (spv[i] >> 16) as usize;
+            let opc = (spv[i] & 0xffff) as u16;
+            if opc == op::VARIABLE && wc >= 4 && spv[i + 3] == storage::FUNCTION {
+                n += 1;
+            }
+            i += wc;
+        }
+        n
+    }
 
     fn count_op(spv: &[u32], target: u16) -> usize {
         let mut n = 0;
@@ -2000,7 +3053,7 @@ mod tests {
         assert_eq!(count_op(&spv, op::U_GREATER_THAN_EQUAL), 0);
         assert_eq!(count_op(&spv, op::BRANCH_CONDITIONAL), 0);
         assert_eq!(count_op(&spv, op::SELECTION_MERGE), 0);
-        assert_eq!(count_op(&spv, op::LABEL), 3);
+        assert_eq!(count_op(&spv, op::LABEL), 1);
         validate_spirv(&spv).expect("self-validate const-branch pruned spirv");
     }
 
@@ -2079,6 +3132,295 @@ mod tests {
         assert_eq!(count_op(&spv, op::SELECTION_MERGE), 1);
         assert_eq!(count_op(&spv, op::BRANCH_CONDITIONAL), 1);
         validate_spirv(&spv).expect("self-validate domtree facts spirv");
+    }
+
+    #[test]
+    fn merges_unconditional_chains_and_preserves_structured_targets() {
+        let mut b = SpvBuilder::new_logical(5);
+        b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        let u32_ty = b.ty_u32();
+        let bool_ty = b.ty_bool();
+        let wg_ptr = b.ty_ptr(storage::WORKGROUP, u32_ty);
+        let wg = b.add_global_var(wg_ptr, storage::WORKGROUP);
+
+        let entry = b.new_block();
+        let mid1 = b.new_block();
+        let mid2 = b.new_block();
+        let sel_hdr = b.new_block();
+        let then_blk = b.new_block();
+        let then_tail = b.new_block();
+        let else_blk = b.new_block();
+        let merge = b.new_block();
+        let loop_hdr = b.new_block();
+        let loop_body = b.new_block();
+        let loop_cont = b.new_block();
+        let loop_exit = b.new_block();
+
+        let c0 = b.const_u32(0);
+        let c1 = b.const_u32(1);
+        let c2 = b.const_u32(2);
+        let c10 = b.const_u32(10);
+
+        let x = b.emit_res(entry, op::LOAD, u32_ty, &[wg]);
+        b.terminate_branch(entry, mid1);
+
+        let y = b.emit_res(mid1, op::I_ADD, u32_ty, &[x, c1]);
+        b.terminate_branch(mid1, mid2);
+
+        let z = b.emit_res(mid2, op::I_ADD, u32_ty, &[y, c2]);
+        b.terminate_branch(mid2, sel_hdr);
+
+        let cond = b.emit_res(sel_hdr, op::I_NOT_EQUAL, bool_ty, &[z, c0]);
+        b.terminate_selection(sel_hdr, cond, then_blk, else_blk, merge);
+
+        let t1 = b.emit_res(then_blk, op::I_ADD, u32_ty, &[z, c1]);
+        b.terminate_branch(then_blk, then_tail);
+
+        let t2 = b.emit_res(then_tail, op::I_ADD, u32_ty, &[t1, c2]);
+        b.terminate_branch(then_tail, merge);
+
+        let e1 = b.emit_res(else_blk, op::I_ADD, u32_ty, &[z, c2]);
+        b.terminate_branch(else_blk, merge);
+
+        let phi = b.emit_phi(merge, u32_ty);
+        b.set_phi_operands(merge, phi, &[(t2, then_tail), (e1, else_blk)]);
+        b.terminate_branch(merge, loop_hdr);
+
+        let i_phi = b.emit_phi(loop_hdr, u32_ty);
+        let lp_cond = b.emit_res(loop_hdr, op::U_LESS_THAN, bool_ty, &[i_phi, c10]);
+        b.terminate_loop_branch(
+            loop_hdr,
+            loop_exit,
+            loop_cont,
+            Some((lp_cond, loop_body, loop_exit)),
+            None,
+        );
+
+        b.emit(loop_body, op::STORE, &[wg, i_phi]);
+        b.terminate_branch(loop_body, loop_cont);
+
+        let i_next = b.emit_res(loop_cont, op::I_ADD, u32_ty, &[i_phi, c1]);
+        b.terminate_branch(loop_cont, loop_hdr);
+        b.set_phi_operands(loop_hdr, i_phi, &[(phi, merge), (i_next, loop_cont)]);
+
+        b.terminate_return(loop_exit);
+
+        let order = [
+            entry, mid1, mid2, sel_hdr, then_blk, then_tail, else_blk, merge, loop_hdr, loop_body,
+            loop_cont, loop_exit,
+        ];
+        let (spv, _) = b.finish(&order);
+        assert_eq!(count_op(&spv, op::LABEL), 8);
+        assert_eq!(count_op(&spv, op::SELECTION_MERGE), 1);
+        assert_eq!(count_op(&spv, op::LOOP_MERGE), 1);
+        assert_eq!(count_op(&spv, op::PHI), 2);
+        validate_spirv(&spv).expect("self-validate merged structured cfg spirv");
+    }
+
+    #[test]
+    fn reuses_dominating_immutable_ssbo_and_push_constant_loads() {
+        let mut b = SpvBuilder::new_logical(5);
+        b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        b.require_cap(cap::RUNTIME_DESCRIPTOR_ARRAY);
+        b.require_cap(cap::STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING);
+
+        let u32_ty = b.ty_u32();
+        let bool_ty = b.ty_bool();
+        let c0 = b.const_u32(0);
+
+        let pc_struct = b.ty(TypeKey::Struct {
+            fields: vec![u32_ty],
+            block: true,
+            offsets: vec![0],
+        });
+        let pc_ptr_ty = b.ty_ptr(storage::PUSH_CONSTANT, pc_struct);
+        let pc_u32_ptr = b.ty_ptr(storage::PUSH_CONSTANT, u32_ty);
+        let pc_var = b.add_global_var(pc_ptr_ty, storage::PUSH_CONSTANT);
+
+        let rt_u32 = b.ty(TypeKey::RuntimeArray {
+            elem: u32_ty,
+            stride: Some(4),
+        });
+        let sb_blk = b.ty(TypeKey::Struct {
+            fields: vec![rt_u32],
+            block: true,
+            offsets: vec![0],
+        });
+        let sb_arr = b.ty(TypeKey::RuntimeArray {
+            elem: sb_blk,
+            stride: None,
+        });
+        let sb_arr_ptr = b.ty_ptr(storage::STORAGE_BUFFER, sb_arr);
+        let sb_blk_ptr = b.ty_ptr(storage::STORAGE_BUFFER, sb_blk);
+        let sb_u32_ptr = b.ty_ptr(storage::STORAGE_BUFFER, u32_ty);
+        let sb_var = b.add_global_var(sb_arr_ptr, storage::STORAGE_BUFFER);
+        b.decorate(sb_var, dec::DESCRIPTOR_SET, &[0]);
+        b.decorate(sb_var, dec::BINDING, &[2]);
+        b.decorate(sb_var, dec::NON_WRITABLE, &[]);
+
+        let in_u32_ptr = b.ty_ptr(storage::INPUT, u32_ty);
+        let lid_var = b.add_global_var(in_u32_ptr, storage::INPUT);
+        b.decorate(lid_var, dec::BUILTIN, &[builtin::LOCAL_INVOCATION_INDEX]);
+
+        let wg_ptr = b.ty_ptr(storage::WORKGROUP, u32_ty);
+        let wg_out = b.add_global_var(wg_ptr, storage::WORKGROUP);
+
+        let entry = b.new_block();
+        let then_blk = b.new_block();
+        let merge = b.new_block();
+
+        let pc_p1 = b.emit_res(entry, op::ACCESS_CHAIN, pc_u32_ptr, &[pc_var, c0]);
+        let pc1 = b.emit_res(entry, op::LOAD, u32_ty, &[pc_p1]);
+        let pc_p2 = b.emit_res(entry, op::ACCESS_CHAIN, pc_u32_ptr, &[pc_var, c0]);
+        let pc2 = b.emit_res(entry, op::LOAD, u32_ty, &[pc_p2]);
+        let lid1 = b.emit_res(entry, op::LOAD, u32_ty, &[lid_var]);
+        let buf1 = b.emit_res(entry, op::ACCESS_CHAIN, sb_blk_ptr, &[sb_var, c0]);
+        let el1 = b.emit_res(entry, op::ACCESS_CHAIN, sb_u32_ptr, &[buf1, c0, lid1]);
+        let sb1 = b.emit_res(entry, op::LOAD, u32_ty, &[el1]);
+        let buf2 = b.emit_res(entry, op::ACCESS_CHAIN, sb_blk_ptr, &[sb_var, c0]);
+        let el2 = b.emit_res(entry, op::ACCESS_CHAIN, sb_u32_ptr, &[buf2, c0, lid1]);
+        let sb2 = b.emit_res(entry, op::LOAD, u32_ty, &[el2]);
+        let cond = b.emit_res(entry, op::I_NOT_EQUAL, bool_ty, &[pc1, c0]);
+        b.terminate_selection(entry, cond, then_blk, merge, merge);
+
+        let pc_p3 = b.emit_res(then_blk, op::ACCESS_CHAIN, pc_u32_ptr, &[pc_var, c0]);
+        let pc3 = b.emit_res(then_blk, op::LOAD, u32_ty, &[pc_p3]);
+        let lid2 = b.emit_res(then_blk, op::LOAD, u32_ty, &[lid_var]);
+        let buf3 = b.emit_res(then_blk, op::ACCESS_CHAIN, sb_blk_ptr, &[sb_var, c0]);
+        let el3 = b.emit_res(then_blk, op::ACCESS_CHAIN, sb_u32_ptr, &[buf3, c0, lid2]);
+        let sb3 = b.emit_res(then_blk, op::LOAD, u32_ty, &[el3]);
+        let s1 = b.emit_res(then_blk, op::I_ADD, u32_ty, &[pc1, pc2]);
+        let s2 = b.emit_res(then_blk, op::I_ADD, u32_ty, &[s1, pc3]);
+        let s3 = b.emit_res(then_blk, op::I_ADD, u32_ty, &[s2, sb1]);
+        let s4 = b.emit_res(then_blk, op::I_ADD, u32_ty, &[s3, sb2]);
+        let s5 = b.emit_res(then_blk, op::I_ADD, u32_ty, &[s4, sb3]);
+        b.emit(then_blk, op::STORE, &[wg_out, s5]);
+        b.terminate_branch(then_blk, merge);
+        b.terminate_return(merge);
+
+        let (spv, _) = b.finish(&[entry, then_blk, merge]);
+        assert_eq!(count_op(&spv, op::LOAD), 3);
+        validate_spirv(&spv).expect("self-validate immutable load reuse spirv");
+    }
+
+    #[test]
+    fn preserves_ssbo_loads_across_writes_and_reuses_within_block() {
+        let mut b = SpvBuilder::new_logical(5);
+        b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        b.require_cap(cap::RUNTIME_DESCRIPTOR_ARRAY);
+        b.require_cap(cap::STORAGE_BUFFER_ARRAY_DYNAMIC_INDEXING);
+
+        let u32_ty = b.ty_u32();
+        let c0 = b.const_u32(0);
+
+        let pc_struct = b.ty(TypeKey::Struct {
+            fields: vec![u32_ty],
+            block: true,
+            offsets: vec![0],
+        });
+        let pc_ptr_ty = b.ty_ptr(storage::PUSH_CONSTANT, pc_struct);
+        let pc_u32_ptr = b.ty_ptr(storage::PUSH_CONSTANT, u32_ty);
+        let pc_var = b.add_global_var(pc_ptr_ty, storage::PUSH_CONSTANT);
+
+        let rt_u32 = b.ty(TypeKey::RuntimeArray {
+            elem: u32_ty,
+            stride: Some(4),
+        });
+        let sb_blk = b.ty(TypeKey::Struct {
+            fields: vec![rt_u32],
+            block: true,
+            offsets: vec![0],
+        });
+        let sb_arr = b.ty(TypeKey::RuntimeArray {
+            elem: sb_blk,
+            stride: None,
+        });
+        let sb_arr_ptr = b.ty_ptr(storage::STORAGE_BUFFER, sb_arr);
+        let sb_blk_ptr = b.ty_ptr(storage::STORAGE_BUFFER, sb_blk);
+        let sb_u32_ptr = b.ty_ptr(storage::STORAGE_BUFFER, u32_ty);
+        let sb_var = b.add_global_var(sb_arr_ptr, storage::STORAGE_BUFFER);
+        b.decorate(sb_var, dec::DESCRIPTOR_SET, &[0]);
+        b.decorate(sb_var, dec::BINDING, &[2]);
+
+        let entry = b.new_block();
+        let pc_p1 = b.emit_res(entry, op::ACCESS_CHAIN, pc_u32_ptr, &[pc_var, c0]);
+        let pc1 = b.emit_res(entry, op::LOAD, u32_ty, &[pc_p1]);
+        let buf = b.emit_res(entry, op::ACCESS_CHAIN, sb_blk_ptr, &[sb_var, c0]);
+        let el = b.emit_res(entry, op::ACCESS_CHAIN, sb_u32_ptr, &[buf, c0, c0]);
+        let a1 = b.emit_res(entry, op::LOAD, u32_ty, &[el]);
+        let a2 = b.emit_res(entry, op::LOAD, u32_ty, &[el]);
+        let sum_pre = b.emit_res(entry, op::I_ADD, u32_ty, &[a1, a2]);
+        b.emit(entry, op::STORE, &[el, sum_pre]);
+        let pc_p2 = b.emit_res(entry, op::ACCESS_CHAIN, pc_u32_ptr, &[pc_var, c0]);
+        let pc2 = b.emit_res(entry, op::LOAD, u32_ty, &[pc_p2]);
+        let b1 = b.emit_res(entry, op::LOAD, u32_ty, &[el]);
+        let b2 = b.emit_res(entry, op::LOAD, u32_ty, &[el]);
+        let s1 = b.emit_res(entry, op::I_ADD, u32_ty, &[b1, b2]);
+        let s2 = b.emit_res(entry, op::I_ADD, u32_ty, &[s1, pc1]);
+        let s3 = b.emit_res(entry, op::I_ADD, u32_ty, &[s2, pc2]);
+        b.emit(entry, op::STORE, &[el, s3]);
+        b.terminate_return(entry);
+
+        let (spv, _) = b.finish(&[entry]);
+        assert_eq!(count_op(&spv, op::LOAD), 3);
+        assert_eq!(count_op(&spv, op::STORE), 2);
+        validate_spirv(&spv).expect("self-validate store-invalidated ssbo load reuse spirv");
+    }
+
+    #[test]
+    fn promotes_multi_store_scalar_locals_with_pruned_ssa_and_respects_phi_budget() {
+        let mut b = SpvBuilder::new_logical(5);
+        b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        let u32_ty = b.ty_u32();
+        let bool_ty = b.ty_bool();
+        let fn_ptr_u32 = b.ty_ptr(storage::FUNCTION, u32_ty);
+        let wg_ptr_u32 = b.ty_ptr(storage::WORKGROUP, u32_ty);
+        let wg = b.add_global_var(wg_ptr_u32, storage::WORKGROUP);
+
+        let v_ok = b.add_local_var(fn_ptr_u32);
+        let v_big = b.add_local_var(fn_ptr_u32);
+        let c1 = b.const_u32(1);
+
+        let entry = b.new_block();
+        let x = b.emit_res(entry, op::LOAD, u32_ty, &[wg]);
+        b.emit(entry, op::STORE, &[v_ok, x]);
+        b.emit(entry, op::STORE, &[v_big, x]);
+
+        let mut order = vec![entry];
+        let mut cur = entry;
+        for i in 0..14u32 {
+            let then_blk = b.new_block();
+            let merge_blk = b.new_block();
+            order.push(then_blk);
+            order.push(merge_blk);
+
+            let ci = b.const_u32(i + 1);
+            let cond = b.emit_res(cur, op::I_NOT_EQUAL, bool_ty, &[x, ci]);
+            b.terminate_selection(cur, cond, then_blk, merge_blk, merge_blk);
+
+            if i == 0 {
+                let cur_ok = b.emit_res(then_blk, op::LOAD, u32_ty, &[v_ok]);
+                let next_ok = b.emit_res(then_blk, op::I_ADD, u32_ty, &[cur_ok, c1]);
+                b.emit(then_blk, op::STORE, &[v_ok, next_ok]);
+            }
+            let cur_big = b.emit_res(then_blk, op::LOAD, u32_ty, &[v_big]);
+            let next_big = b.emit_res(then_blk, op::I_ADD, u32_ty, &[cur_big, ci]);
+            b.emit(then_blk, op::STORE, &[v_big, next_big]);
+            b.terminate_branch(then_blk, merge_blk);
+            cur = merge_blk;
+        }
+
+        let res_ok = b.emit_res(cur, op::LOAD, u32_ty, &[v_ok]);
+        let res_big = b.emit_res(cur, op::LOAD, u32_ty, &[v_big]);
+        let total = b.emit_res(cur, op::I_ADD, u32_ty, &[res_ok, res_big]);
+        b.emit(cur, op::STORE, &[wg, total]);
+        b.terminate_return(cur);
+
+        super::optimize_with_ssa(&mut b, &order, true);
+        let (spv, _) = b.finish(&order);
+        assert_eq!(count_fn_vars(&spv), 1);
+        assert_eq!(count_op(&spv, op::PHI), 1);
+        validate_spirv(&spv).expect("self-validate budgeted pruned ssa spirv");
     }
 
     #[test]

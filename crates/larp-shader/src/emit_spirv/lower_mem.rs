@@ -41,6 +41,12 @@ enum RawTarget {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum PreparedRawRead {
+    Bda { addr: SpvId, size: SpvId, read_only: bool },
+    Set0 { buf_ptr: SpvId, non_uniform: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
 enum AtomicKind {
     Add,
     Sub,
@@ -108,20 +114,24 @@ pub(super) fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, Wh
     }
     if matches!(src, Source::Built { address, .. } if address.param == CODE) {
         for k in 0..count {
-            let off = ctx.b.const_u32(4 * k);
-            let a = emit_u32_bin(ctx, op::I_ADD, addr, off);
+            let a = if k == 0 {
+                addr
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
+            };
             let x = code_dword(ctx, a)?;
             ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
         }
         return Ok(true);
     }
     let picked = match kind {
-        None => slot_stride(ctx, src)?,
+        None => slot_stride_with_index(ctx, src)?,
         Some(_) => None,
     };
-    if let Some(stride) = picked {
-        let shift = view_shift(ctx, src)?;
-        let target = resolve_raw_target(ctx, src, false, false)?;
+    if let Some((raw_idx, stride)) = picked {
+        let (target, shift) =
+            resolve_raw_target_and_shift(ctx, src, false, false, Some(raw_idx))?;
+        let prepared = prepare_raw_read(ctx, target, false);
         let zero = ctx.b.const_u32(0);
         let bool_ty = ctx.b.ty_bool();
         let u32_ty = ctx.b.ty_u32();
@@ -129,8 +139,11 @@ pub(super) fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, Wh
             .b
             .emit_res(ctx.cur, op::I_NOT_EQUAL, bool_ty, &[stride, zero]);
         for k in 0..count {
-            let off = ctx.b.const_u32(4 * k);
-            let raw_a = emit_u32_bin(ctx, op::I_ADD, addr, off);
+            let raw_a = if k == 0 {
+                addr
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
+            };
             let shifted_a = match shift {
                 Some(sh) => shifted_offset(ctx, raw_a, sh),
                 None => raw_a,
@@ -142,22 +155,25 @@ pub(super) fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, Wh
                 u32_ty,
                 &[is_buf, shifted_a, aligned_cbv],
             );
-            let x = load_raw_u32(ctx, target, eff_a, false);
+            let x = load_prepared_raw_u32(ctx, prepared, eff_a);
             ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
         }
         return Ok(true);
     }
     if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
-        let target = resolve_raw_target(ctx, src, false, false)?;
-        let shift = view_shift(ctx, src)?;
+        let (target, shift) = resolve_raw_target_and_shift(ctx, src, false, false, None)?;
+        let prepared = prepare_raw_read(ctx, target, false);
         for k in 0..count {
-            let off = ctx.b.const_u32(4 * k);
-            let a = emit_u32_bin(ctx, op::I_ADD, addr, off);
+            let a = if k == 0 {
+                addr
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
+            };
             let a = match shift {
                 Some(sh) => shifted_offset(ctx, a, sh),
                 None => a,
             };
-            let x = load_raw_u32(ctx, target, a, false);
+            let x = load_prepared_raw_u32(ctx, prepared, a);
             ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
         }
         return Ok(true);
@@ -165,23 +181,30 @@ pub(super) fn lower_smem(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, Wh
     if let Some((slot, non_uniform, at)) = table_constants(ctx, src)? {
         let end = is_const.then(|| eff_off.saturating_add(4 * count));
         note_constants(ctx, src, end);
-        let target = RawTarget::Set0 { slot, non_uniform };
+        let prepared = prepare_raw_read(ctx, RawTarget::Set0 { slot, non_uniform }, false);
         for k in 0..count {
-            let off = ctx.b.const_u32(4 * k);
-            let a = emit_u32_bin(ctx, op::I_ADD, addr, off);
+            let a = if k == 0 {
+                addr
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
+            };
             let a = emit_u32_bin_c(ctx, op::BITWISE_AND, a, !3);
             let byte = emit_u32_bin(ctx, op::I_ADD, at, a);
-            let x = load_raw_u32(ctx, target, byte, false);
+            let x = load_prepared_raw_u32(ctx, prepared, byte);
             ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
         }
         return Ok(true);
     }
     let target = resolve_raw_target(ctx, src, false, true)?;
+    let prepared = prepare_raw_read(ctx, target, false);
     for k in 0..count {
-        let off = ctx.b.const_u32(4 * k);
-        let a = emit_u32_bin(ctx, op::I_ADD, addr, off);
+        let a = if k == 0 {
+            addr
+        } else {
+            emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
+        };
         let a = emit_u32_bin_c(ctx, op::BITWISE_AND, a, !3);
-        let x = load_raw_u32(ctx, target, a, false);
+        let x = load_prepared_raw_u32(ctx, prepared, a);
         ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
     }
     Ok(true)
@@ -287,14 +310,17 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
         off = emit_u32_bin(ctx, op::I_ADD, off, x);
         off_dynamic = true;
     }
-    if let Some(stride) = slot_stride(ctx, src)?
-        && let Some(element) = index
-        && !typed
-        && used.is_none()
-    {
-        let at = emit_u32_bin(ctx, op::I_MUL, element, stride);
-        off = emit_u32_bin(ctx, op::I_ADD, at, off);
-        index = None;
+    let mut cached_raw = None;
+    if let Some((raw_idx, stride)) = slot_stride_with_index(ctx, src)? {
+        cached_raw = Some(raw_idx);
+        if let Some(element) = index
+            && !typed
+            && used.is_none()
+        {
+            let at = emit_u32_bin(ctx, op::I_MUL, element, stride);
+            off = emit_u32_bin(ctx, op::I_ADD, at, off);
+            index = None;
+        }
     }
     if let (Some(element), Some(u)) = (index, used)
         && !typed
@@ -326,14 +352,19 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
             }
             None => (resolve_raw_target(ctx, src, false, true)?, None),
         };
+        let prepared = prepare_raw_read(ctx, target, false);
         for k in 0..count {
-            let a = emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * k);
+            let a = if k == 0 {
+                byte
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * k)
+            };
             let a = emit_u32_bin_c(ctx, op::BITWISE_AND, a, !3);
             let a = match base_at {
                 Some(at) => emit_u32_bin(ctx, op::I_ADD, at, a),
                 None => a,
             };
-            let x = load_raw_u32(ctx, target, a, false);
+            let x = load_prepared_raw_u32(ctx, prepared, a);
             ctx.write_guarded(inst, Reg::V(reg + k as u8), x, guard);
         }
         return Ok(true);
@@ -349,17 +380,27 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
         off = emit_u32_bin(ctx, op::I_ADD, element, off);
         index = None;
     }
-    if (!typed || format.is_some())
-        && index.is_none()
-        && let Some(shift) = view_shift(ctx, src)?
-    {
-        off = shifted_offset(ctx, off, shift);
+    let mut pre_target = None;
+    if (!typed || format.is_some()) && index.is_none() {
+        if !store && atomic.is_none() {
+            let (target, shift) =
+                resolve_raw_target_and_shift(ctx, src, uav, false, cached_raw)?;
+            if let Some(sh) = shift {
+                off = shifted_offset(ctx, off, sh);
+            }
+            pre_target = Some(target);
+        } else if let Some(shift) = view_shift(ctx, src)? {
+            off = shifted_offset(ctx, off, shift);
+        }
     }
     if let Some((bits, signed)) = narrow {
         if index.is_some() {
             return Err("a byte or 16-bit buffer access by index");
         }
-        let target = resolve_raw_target(ctx, src, uav, false)?;
+        let target = match pre_target {
+            Some(t) => t,
+            None => resolve_raw_target(ctx, src, uav, false)?,
+        };
         lower_buffer_narrow(
             ctx, inst, target, off, bits, signed, store, uav, data, guard,
         )?;
@@ -454,7 +495,10 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
         if index.is_some() {
             return Err("a typed-format load by index");
         }
-        let target = resolve_raw_target(ctx, src, uav, false)?;
+        let target = match pre_target {
+            Some(t) => t,
+            None => resolve_raw_target(ctx, src, uav, false)?,
+        };
         let Some(Operand::Vector { reg, .. }) = *data else {
             return Err("a buffer result");
         };
@@ -514,12 +558,20 @@ pub(super) fn lower_buffer(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<bool, 
         if index.is_some() {
             return Err("a structured buffer of unknown stride");
         }
-        let target = resolve_raw_target(ctx, src, uav, false)?;
+        let target = match pre_target {
+            Some(t) => t,
+            None => resolve_raw_target(ctx, src, uav, false)?,
+        };
         let rov = begin_rov(ctx, uav);
+        let prepared = prepare_raw_read(ctx, target, uav);
         let xs: Vec<SpvId> = (0..count)
             .map(|k| {
-                let at = emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k);
-                load_raw_u32(ctx, target, at, uav)
+                let at = if k == 0 {
+                    off
+                } else {
+                    emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k)
+                };
+                load_prepared_raw_u32(ctx, prepared, at)
             })
             .collect();
         end_rov(ctx, rov);
@@ -896,20 +948,25 @@ pub(super) fn lower_flat_memory(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<b
         };
         Some(resolve_raw_target(ctx, &src, false, false)?)
     };
+    let prepared = target.map(|t| prepare_raw_read(ctx, t, false));
     for k in 0..n {
         let x = match sub {
             None => {
-                let at = emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k);
-                match target {
+                let at = if k == 0 {
+                    off
+                } else {
+                    emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k)
+                };
+                match prepared {
                     None => code_dword(ctx, at)?,
-                    Some(t) => load_raw_u32(ctx, t, at, false),
+                    Some(p) => load_prepared_raw_u32(ctx, p, at),
                 }
             }
             Some((width, signed)) => {
                 let aligned = emit_u32_bin_c(ctx, op::BITWISE_AND, off, !3);
-                let w = match target {
+                let w = match prepared {
                     None => code_dword(ctx, aligned)?,
-                    Some(t) => load_raw_u32(ctx, t, aligned, false),
+                    Some(p) => load_prepared_raw_u32(ctx, p, aligned),
                 };
                 let byte = emit_u32_bin_c(ctx, op::BITWISE_AND, off, 3);
                 let sh = emit_u32_bin_c(ctx, op::SHIFT_LEFT_LOGICAL, byte, 3);
@@ -1231,6 +1288,23 @@ fn smem_dword_count(rest: &str) -> Result<u32, Why> {
 }
 
 fn emit_u32_bin(ctx: &mut LowerCtx<'_>, opc: u16, a: SpvId, b: SpvId) -> SpvId {
+    if let (Some(av), Some(bv)) = (ctx.b.const_u32_value(a), ctx.b.const_u32_value(b)) {
+        let folded = match opc {
+            op::I_ADD => Some(av.wrapping_add(bv)),
+            op::I_SUB => Some(av.wrapping_sub(bv)),
+            op::I_MUL => Some(av.wrapping_mul(bv)),
+            op::BITWISE_AND => Some(av & bv),
+            op::BITWISE_OR => Some(av | bv),
+            op::BITWISE_XOR => Some(av ^ bv),
+            op::SHIFT_LEFT_LOGICAL if bv < 32 => Some(av << bv),
+            op::SHIFT_RIGHT_LOGICAL if bv < 32 => Some(av >> bv),
+            op::SHIFT_RIGHT_ARITHMETIC if bv < 32 => Some(((av as i32) >> bv) as u32),
+            _ => None,
+        };
+        if let Some(v) = folded {
+            return ctx.b.const_u32(v);
+        }
+    }
     let u32_ty = ctx.b.ty_u32();
     ctx.b.emit_res(ctx.cur, opc, u32_ty, &[a, b])
 }
@@ -1241,6 +1315,9 @@ fn emit_u32_bin_c(ctx: &mut LowerCtx<'_>, opc: u16, a: SpvId, c: u32) -> SpvId {
 }
 
 fn emit_umin_u32(ctx: &mut LowerCtx<'_>, a: SpvId, b: SpvId) -> SpvId {
+    if let (Some(av), Some(bv)) = (ctx.b.const_u32_value(a), ctx.b.const_u32_value(b)) {
+        return ctx.b.const_u32(av.min(bv));
+    }
     let u32_ty = ctx.b.ty_u32();
     ctx.b.emit_glsl(ctx.cur, glsl_op::U_MIN, u32_ty, &[a, b])
 }
@@ -1428,19 +1505,40 @@ fn set0_storage_buf_ptr(
     buf_ptr
 }
 
-fn load_raw_u32(
+fn prepare_raw_read(ctx: &mut LowerCtx<'_>, target: RawTarget, writable: bool) -> PreparedRawRead {
+    match target {
+        RawTarget::Bda {
+            addr,
+            size,
+            read_only,
+        } => PreparedRawRead::Bda {
+            addr,
+            size,
+            read_only: read_only && !writable,
+        },
+        RawTarget::Set0 { slot, non_uniform } => PreparedRawRead::Set0 {
+            buf_ptr: set0_storage_buf_ptr(ctx, slot, non_uniform, writable),
+            non_uniform,
+        },
+    }
+}
+
+fn load_prepared_raw_u32(
     ctx: &mut LowerCtx<'_>,
-    target: RawTarget,
+    prepared: PreparedRawRead,
     byte_off: SpvId,
-    writable: bool,
 ) -> SpvId {
     let clamped = emit_umin_u32_c(ctx, byte_off, RAW_OFFSET_CLAMP);
-    match target {
-        RawTarget::Bda { addr, size, read_only } => {
-            ctx.load_bda_u32_checked(addr, size, clamped, read_only && !writable)
-        }
-        RawTarget::Set0 { slot, non_uniform } => {
-            let buf_ptr = set0_storage_buf_ptr(ctx, slot, non_uniform, writable);
+    match prepared {
+        PreparedRawRead::Bda {
+            addr,
+            size,
+            read_only,
+        } => ctx.load_bda_u32_checked(addr, size, clamped, read_only),
+        PreparedRawRead::Set0 {
+            buf_ptr,
+            non_uniform,
+        } => {
             let u32_ty = ctx.b.ty_u32();
             let dword_idx = emit_u32_bin_c(ctx, op::SHIFT_RIGHT_LOGICAL, clamped, 2);
             let ptr_u32 = ctx.b.ty_ptr(storage::STORAGE_BUFFER, u32_ty);
@@ -1457,6 +1555,16 @@ fn load_raw_u32(
             ctx.b.emit_res(ctx.cur, op::LOAD, u32_ty, &[elem_ptr])
         }
     }
+}
+
+fn load_raw_u32(
+    ctx: &mut LowerCtx<'_>,
+    target: RawTarget,
+    byte_off: SpvId,
+    writable: bool,
+) -> SpvId {
+    let prepared = prepare_raw_read(ctx, target, writable);
+    load_prepared_raw_u32(ctx, prepared, byte_off)
 }
 
 fn store_raw_u32(ctx: &mut LowerCtx<'_>, target: RawTarget, byte_off: SpvId, val: SpvId) {
@@ -1897,6 +2005,59 @@ fn resolve_raw_target(
     Ok(RawTarget::Set0 { slot, non_uniform })
 }
 
+fn source_raw_index(ctx: &mut LowerCtx<'_>, src: &Source, sampler: bool) -> Result<SpvId, Why> {
+    match src {
+        Source::Loaded { load, first } => heap_index(ctx, *load, *first, sampler),
+        Source::Phi { block, args } => descriptor_phi(ctx, *block, args, sampler, 8),
+        Source::Select { scc, args } => select_index(ctx, *scc, args, sampler),
+        Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+            lane_heap_index(ctx, src, sampler)
+        }
+        Source::Constant(_) => Err("a constant resource descriptor"),
+        Source::Built { .. } => Err("a typed root view"),
+    }
+}
+
+fn resolve_raw_target_and_shift(
+    ctx: &mut LowerCtx<'_>,
+    src: &Source,
+    uav: bool,
+    is_cbv: bool,
+    cached_raw: Option<SpvId>,
+) -> Result<(RawTarget, Option<SpvId>), Why> {
+    if matches!(src, Source::Built { .. }) {
+        let target = resolve_raw_target(ctx, src, uav, is_cbv)?;
+        return Ok((target, None));
+    }
+    let non_uniform = is_source_non_uniform(ctx, src);
+    let raw = match cached_raw {
+        Some(id) => id,
+        None => source_raw_index(ctx, src, false)?,
+    };
+    let note_as_slot = uav || is_cbv;
+    let (slot, shift) = if through_tables(ctx, src, false) {
+        let (is_in, heap_slot, offset) = in_heap(ctx, raw);
+        let sh = shift_at(ctx, raw);
+        let u32_ty = ctx.b.ty_u32();
+        let shift = ctx
+            .b
+            .emit_res(ctx.cur, op::SELECT, u32_ty, &[is_in, offset, sh]);
+        let slot = if note_as_slot {
+            note_slot(ctx, src);
+            raw
+        } else {
+            heap_slot
+        };
+        (slot, shift)
+    } else {
+        if note_as_slot {
+            note_slot(ctx, src);
+        }
+        (raw, shift_at(ctx, raw))
+    };
+    Ok((RawTarget::Set0 { slot, non_uniform }, Some(shift)))
+}
+
 fn resolve_slot(
     ctx: &mut LowerCtx<'_>,
     src: &Source,
@@ -1904,16 +2065,7 @@ fn resolve_slot(
     note_as_slot: bool,
 ) -> Result<(SpvId, bool), Why> {
     let non_uniform = is_source_non_uniform(ctx, src);
-    let raw = match src {
-        Source::Loaded { load, first } => heap_index(ctx, *load, *first, sampler)?,
-        Source::Phi { block, args } => descriptor_phi(ctx, *block, args, sampler, 8)?,
-        Source::Select { scc, args } => select_index(ctx, *scc, args, sampler)?,
-        Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
-            lane_heap_index(ctx, src, sampler)?
-        }
-        Source::Constant(_) => return Err("a constant resource descriptor"),
-        Source::Built { .. } => return Err("a typed root view"),
-    };
+    let raw = source_raw_index(ctx, src, sampler)?;
     let slot = if sampler {
         raw
     } else if note_as_slot {
@@ -2331,7 +2483,10 @@ fn lane_phi_addr(
     Ok((root, val))
 }
 
-fn slot_stride(ctx: &mut LowerCtx<'_>, src: &Source) -> Result<Option<SpvId>, Why> {
+fn slot_stride_with_index(
+    ctx: &mut LowerCtx<'_>,
+    src: &Source,
+) -> Result<Option<(SpvId, SpvId)>, Why> {
     let Source::Loaded { load, first } = src else {
         return Ok(None);
     };
@@ -2348,7 +2503,7 @@ fn slot_stride(ctx: &mut LowerCtx<'_>, src: &Source) -> Result<Option<SpvId>, Wh
     let clamped = emit_umin_u32_c(ctx, slot, SLOT_STRIDES_COUNT - 1);
     let byte = emit_u32_bin_c(ctx, op::SHIFT_LEFT_LOGICAL, clamped, 2);
     let (addr, size) = ctx.bda_global(GLOBAL_OFF_STRIDES);
-    Ok(Some(ctx.load_bda_u32_checked(addr, size, byte, true)))
+    Ok(Some((slot, ctx.load_bda_u32_checked(addr, size, byte, true))))
 }
 
 fn view_shift(ctx: &mut LowerCtx<'_>, src: &Source) -> Result<Option<SpvId>, Why> {
@@ -2469,38 +2624,71 @@ fn used_kind<'a>(ctx: &LowerCtx<'a>, src: &Source) -> Option<&'a UsedResource> {
         .max_by_key(|u| u.table_offset_dwords)
 }
 
+fn code_table_bounds(ctx: &LowerCtx<'_>) -> Result<(u32, u32), Why> {
+    let first = ctx
+        .res
+        .scalar
+        .iter()
+        .map(|s| s.1)
+        .chain(ctx.res.descriptors.iter().flat_map(|d| {
+            d.source.leaves().into_iter().filter_map(|l| match l {
+                Source::Built { address, .. } => Some(*address),
+                _ => None,
+            })
+        }))
+        .filter(|a| a.param == CODE)
+        .map(|a| a.offset & !3)
+        .min()
+        .ok_or("a code table")?;
+    let code_end = ctx
+        .p
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .map(|i| i.machine.offset + 4 * i.machine.words.len())
+        .max()
+        .unwrap_or(0) as u32;
+    let first = if (code_end as usize) < ctx.native.code.len() {
+        first.max(code_end & !3)
+    } else {
+        first
+    };
+    let tail = ctx
+        .native
+        .code
+        .get(first as usize..)
+        .ok_or("a code table past the code")?;
+    let len = tail.len().div_ceil(4) as u32;
+    if len == 0 {
+        return Err("a code table past the code");
+    }
+    Ok((first, len))
+}
+
+fn code_table_word(code: &[u8], first: u32, idx: u32) -> u32 {
+    let start = first as usize + (idx as usize) * 4;
+    let end = (start + 4).min(code.len());
+    let mut w = [0u8; 4];
+    let slice = &code[start..end];
+    w[..slice.len()].copy_from_slice(slice);
+    u32::from_le_bytes(w)
+}
+
 fn code_dword(ctx: &mut LowerCtx<'_>, byte: SpvId) -> Result<SpvId, Why> {
+    if let Some(byte_val) = ctx.b.const_u32_value(byte) {
+        let (base, len) = match ctx.code_table {
+            Some((_, base, len)) => (base, len),
+            None => code_table_bounds(ctx)?,
+        };
+        let rel = byte_val.wrapping_sub(base);
+        let idx = (rel >> 2).min(len - 1);
+        let word = code_table_word(&ctx.native.code, base, idx);
+        return Ok(ctx.b.const_u32(word));
+    }
     let (var, base, len) = match ctx.code_table {
         Some(t) => t,
         None => {
-            let first = ctx
-                .res
-                .scalar
-                .iter()
-                .map(|s| s.1)
-                .chain(ctx.res.descriptors.iter().flat_map(|d| {
-                    d.source.leaves().into_iter().filter_map(|l| match l {
-                        Source::Built { address, .. } => Some(*address),
-                        _ => None,
-                    })
-                }))
-                .filter(|a| a.param == CODE)
-                .map(|a| a.offset & !3)
-                .min()
-                .ok_or("a code table")?;
-            let code_end = ctx
-                .p
-                .blocks
-                .iter()
-                .flat_map(|b| b.insts.iter())
-                .map(|i| i.machine.offset + 4 * i.machine.words.len())
-                .max()
-                .unwrap_or(0) as u32;
-            let first = if (code_end as usize) < ctx.native.code.len() {
-                first.max(code_end & !3)
-            } else {
-                first
-            };
+            let (first, len) = code_table_bounds(ctx)?;
             let words: Vec<u32> = ctx
                 .native
                 .code
@@ -2513,17 +2701,13 @@ fn code_dword(ctx: &mut LowerCtx<'_>, byte: SpvId) -> Result<SpvId, Why> {
                     u32::from_le_bytes(w)
                 })
                 .collect();
-            if words.is_empty() {
-                return Err("a code table past the code");
-            }
             let u32_ty = ctx.b.ty_u32();
-            let arr_ty = ctx.b.ty(TypeKey::Array(u32_ty, words.len() as u32));
+            let arr_ty = ctx.b.ty(TypeKey::Array(u32_ty, len));
             let elems: Vec<SpvId> = words.iter().map(|&w| ctx.b.const_u32(w)).collect();
             let init = ctx.b.const_composite(arr_ty, &elems);
-            let ptr_arr = ctx.b.ty_ptr(storage::FUNCTION, arr_ty);
-            let local = ctx.b.add_local_var(ptr_arr);
-            ctx.b.emit(ctx.entry, op::STORE, &[local, init]);
-            let t = (local, first, words.len() as u32);
+            let ptr_arr = ctx.b.ty_ptr(storage::PRIVATE, arr_ty);
+            let var = ctx.b.add_private_var_init(ptr_arr, init);
+            let t = (var, first, len);
             ctx.code_table = Some(t);
             t
         }
@@ -2532,7 +2716,7 @@ fn code_dword(ctx: &mut LowerCtx<'_>, byte: SpvId) -> Result<SpvId, Why> {
     let idx = emit_u32_bin_c(ctx, op::SHIFT_RIGHT_LOGICAL, rel, 2);
     let clamped = emit_umin_u32_c(ctx, idx, len - 1);
     let u32_ty = ctx.b.ty_u32();
-    let ptr_u32 = ctx.b.ty_ptr(storage::FUNCTION, u32_ty);
+    let ptr_u32 = ctx.b.ty_ptr(storage::PRIVATE, u32_ty);
     let elem_ptr = ctx
         .b
         .emit_res(ctx.cur, op::ACCESS_CHAIN, ptr_u32, &[var, clamped]);
@@ -2570,7 +2754,11 @@ fn code_smem(ctx: &mut LowerCtx<'_>, inst: &Inst, a: Address) -> Result<(), Why>
         addr = emit_u32_bin(ctx, op::I_ADD, addr, d);
     }
     for k in 0..count {
-        let at = emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k);
+        let at = if k == 0 {
+            addr
+        } else {
+            emit_u32_bin_c(ctx, op::I_ADD, addr, 4 * k)
+        };
         let x = code_dword(ctx, at)?;
         ctx.write(inst, Reg::S(code + k as u8), SVal::U32(x));
     }
@@ -2689,9 +2877,14 @@ fn memory_smem(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), Why> {
         let n = (count - first).min(4);
         let (alo, ahi) = address_plus(ctx, lo, hi, offset + 4 * first as i32);
         let (target, byte) = memory_lookup(ctx, alo, ahi, None);
+        let prepared = prepare_raw_read(ctx, target, true);
         for k in 0..n {
-            let at = emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * k);
-            let val = load_raw_u32(ctx, target, at, true);
+            let at = if k == 0 {
+                byte
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * k)
+            };
+            let val = load_prepared_raw_u32(ctx, prepared, at);
             ctx.write(inst, Reg::S(code + (first + k) as u8), SVal::U32(val));
         }
     }
@@ -2730,9 +2923,14 @@ fn memory_flat(
             return Err("a global load result");
         };
         let (target, byte) = memory_lookup(ctx, lo, hi, guard);
+        let prepared = prepare_raw_read(ctx, target, true);
         for k in 0..n {
-            let at = emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * u32::from(k));
-            let val = load_raw_u32(ctx, target, at, true);
+            let at = if k == 0 {
+                byte
+            } else {
+                emit_u32_bin_c(ctx, op::I_ADD, byte, 4 * u32::from(k))
+            };
+            let val = load_prepared_raw_u32(ctx, prepared, at);
             ctx.write_guarded(inst, Reg::V(reg + k), val, guard);
         }
         return Ok(());
@@ -3001,7 +3199,11 @@ fn descriptor_data(ctx: &mut LowerCtx<'_>, inst: &Inst, site: Site) -> Result<()
                 ctx.b
                     .emit_res(ctx.cur, op::IMAGE_QUERY_SIZE, u32_ty, &[img])
             } else {
-                let (slot, non_uniform) = resolve_slot(ctx, &src, false, true)?;
+                let (target, shift) =
+                    resolve_raw_target_and_shift(ctx, &src, true, false, None)?;
+                let RawTarget::Set0 { slot, non_uniform } = target else {
+                    return Err("a typed root view");
+                };
                 let buf_ptr = set0_storage_buf_ptr(ctx, slot, non_uniform, uav);
                 let u32_ty = ctx.b.ty_u32();
                 let dwords = ctx
@@ -3009,7 +3211,7 @@ fn descriptor_data(ctx: &mut LowerCtx<'_>, inst: &Inst, site: Site) -> Result<()
                     .emit_res(ctx.cur, op::ARRAY_LENGTH, u32_ty, &[buf_ptr, 0]);
                 let mut bytes =
                     emit_u32_bin_c(ctx, op::SHIFT_LEFT_LOGICAL, dwords, 2);
-                if let Some(sh) = view_shift(ctx, &src)? {
+                if let Some(sh) = shift {
                     let most = emit_umax_u32(ctx, bytes, sh);
                     bytes = emit_u32_bin(ctx, op::I_SUB, most, sh);
                 }
@@ -3153,10 +3355,11 @@ fn lower_buffer_narrow(
     let straddles = ctx.b.emit_res(ctx.cur, op::I_EQUAL, bool_ty, &[within, k3]);
     if !store {
         let rov = begin_rov(ctx, uav);
-        let low = load_raw_u32(ctx, target, aligned, uav);
+        let prepared = prepare_raw_read(ctx, target, uav);
+        let low = load_prepared_raw_u32(ctx, prepared, aligned);
         let mut x = emit_u32_bin(ctx, op::SHIFT_RIGHT_LOGICAL, low, shift);
         if bits == 16 {
-            let high = load_raw_u32(ctx, target, next, uav);
+            let high = load_prepared_raw_u32(ctx, prepared, next);
             let high_sh = emit_u32_bin(ctx, op::SHIFT_LEFT_LOGICAL, high, k8);
             let u32_ty = ctx.b.ty_u32();
             let z0 = ctx.b.const_u32(0);
@@ -3359,15 +3562,16 @@ fn format_load(
 ) -> Result<Vec<SpvId>, Why> {
     let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
     let total: u32 = bits.iter().sum();
+    let prepared = prepare_raw_read(ctx, target, uav);
     let words: Vec<SpvId> = if total < 32 {
         let aligned = emit_u32_bin_c(ctx, op::BITWISE_AND, off, !3);
-        let w = load_raw_u32(ctx, target, aligned, uav);
+        let w = load_prepared_raw_u32(ctx, prepared, aligned);
         let byte = emit_u32_bin_c(ctx, op::BITWISE_AND, off, 3);
         let sh = emit_u32_bin_c(ctx, op::SHIFT_LEFT_LOGICAL, byte, 3);
         let mut val = emit_u32_bin(ctx, op::SHIFT_RIGHT_LOGICAL, w, sh);
         if total > 8 {
             let next = emit_u32_bin_c(ctx, op::I_ADD, aligned, 4);
-            let high = load_raw_u32(ctx, target, next, uav);
+            let high = load_prepared_raw_u32(ctx, prepared, next);
             let k32 = ctx.b.const_u32(32);
             let rsh = emit_u32_bin(ctx, op::I_SUB, k32, sh);
             let rsh = emit_u32_bin_c(ctx, op::BITWISE_AND, rsh, 31);
@@ -3387,8 +3591,12 @@ fn format_load(
     } else {
         (0..total / 32)
             .map(|k| {
-                let at = emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k);
-                load_raw_u32(ctx, target, at, uav)
+                let at = if k == 0 {
+                    off
+                } else {
+                    emit_u32_bin_c(ctx, op::I_ADD, off, 4 * k)
+                };
+                load_prepared_raw_u32(ctx, prepared, at)
             })
             .collect()
     };

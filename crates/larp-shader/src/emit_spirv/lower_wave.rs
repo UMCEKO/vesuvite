@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use crate::emit::wave::{Op, Section, Shape};
-use crate::emit::{by_hash, lower as dxil_lower};
+use crate::emit::{by_hash, lower as dxil_lower, sites};
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
-use crate::ir::{Inst, Reg, Value};
+use crate::ir::{EXEC, Inst, Reg, Value};
 use crate::native::{HwStage, StageIo};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
@@ -11,6 +11,9 @@ use super::LowerCtx;
 use super::types::{
     BlockId, SVal, ScalarTy, SpvId, builtin, cap, glsl_op, group_op, op, scope, storage,
 };
+
+const EXCHANGE_BATCH_MAX: u32 = 16;
+const MAX_LDS_DWORDS: u32 = 8192;
 
 #[derive(Clone)]
 #[allow(dead_code)]
@@ -23,6 +26,7 @@ pub(super) struct WavePlan {
     pub host_threads: [u32; 3],
     pub required_subgroup_size: Option<u32>,
     pub lds_exchange_bytes: u32,
+    pub exchange_pairs: u32,
     pub all_lanes: Vec<bool>,
 }
 
@@ -44,6 +48,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
             host_threads: [ms.threads, 1, 1],
             required_subgroup_size: None,
             lds_exchange_bytes: 0,
+            exchange_pairs: 0,
             all_lanes: Vec::new(),
         },
         StageIo::Cs(cs) => {
@@ -73,6 +78,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
             let mut split_lds = false;
             let mut lds_meet: Option<(Vec<bool>, Vec<dxil_lower::Meetings>)> = None;
             let mut exchange_dwords = 0u32;
+            let mut exchange_pairs = 0u32;
             let mut all_lanes = vec![true; ctx.p.blocks.len()];
             if wave == 64
                 && crate::emit::host_uses_wave32()
@@ -146,25 +152,15 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
                                 split_lds = split && !own_barriers;
                                 all_lanes = all;
                                 if crosses {
-                                    exchange_dwords += 2 * group.div_ceil(64);
-                                    if lowering.batch && group > 32 {
-                                        let most = ctx
-                                            .p
-                                            .blocks
-                                            .iter()
-                                            .map(|blk| {
-                                                blk.insts
-                                                    .iter()
-                                                    .filter(|i| i.name() == "v_readlane_b32")
-                                                    .count()
-                                            })
-                                            .max()
-                                            .unwrap_or(0)
-                                            as u32;
-                                        if most > 1 {
-                                            exchange_dwords += most * group.div_ceil(64);
-                                        }
-                                    }
+                                    let console_waves = group.div_ceil(64).max(1);
+                                    let avail = MAX_LDS_DWORDS.saturating_sub(ctx.lds_dwords);
+                                    let pairs = if group > 32 {
+                                        (avail / (2 * console_waves)).clamp(1, EXCHANGE_BATCH_MAX)
+                                    } else {
+                                        1
+                                    };
+                                    exchange_dwords += 2 * pairs * console_waves;
+                                    exchange_pairs = pairs;
                                 }
                             }
                         }
@@ -185,6 +181,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
                 host_threads,
                 required_subgroup_size,
                 lds_exchange_bytes: exchange_dwords * 4,
+                exchange_pairs,
                 all_lanes,
             }
         }
@@ -197,6 +194,7 @@ pub(super) fn plan_wave(ctx: &LowerCtx<'_>) -> WavePlan {
             host_threads: [0, 0, 0],
             required_subgroup_size: None,
             lds_exchange_bytes: 0,
+            exchange_pairs: 0,
             all_lanes: Vec::new(),
         },
     }
@@ -387,23 +385,359 @@ pub(super) fn lower_dpp(
     Ok((r, enable))
 }
 
-pub(super) fn lower_wave_section(
-    ctx: &mut LowerCtx<'_>,
+pub(super) fn section_independent_of(
+    ctx: &LowerCtx<'_>,
     sec: &Section,
+    written: &HashSet<Value>,
+) -> bool {
+    let mask_ok = |mask: Value| {
+        if written.contains(&mask) {
+            return false;
+        }
+        ctx.st.masks.get(&mask).is_none_or(|&m| {
+            ctx.st
+                .bools
+                .support(m)
+                .into_iter()
+                .all(|a| a.values().all(|v| !written.contains(&v)))
+        })
+    };
+    sec.shapes.values().all(|&shape| match shape {
+        Shape::K(_) => true,
+        Shape::Value(v) => !written.contains(&v),
+        Shape::Masked(src, mask, _)
+        | Shape::Active(_, src, mask, _)
+        | Shape::Prefix(_, src, mask, _, _) => !written.contains(&src) && mask_ok(mask),
+        Shape::ActiveF64(lo, hi, mask, _) => {
+            !written.contains(&lo) && !written.contains(&hi) && mask_ok(mask)
+        }
+    })
+}
+
+pub(super) fn lower_wave_sections(
+    ctx: &mut LowerCtx<'_>,
+    secs: &[Section],
 ) -> Result<bool, &'static str> {
-    if sec.shapes.is_empty() {
+    let mut entries: Vec<(Value, Shape)> = Vec::new();
+    for sec in secs {
+        let mut part: Vec<(Value, Shape)> = sec.shapes.iter().map(|(&v, &s)| (v, s)).collect();
+        part.sort_by_key(|&(v, _)| v.0);
+        for (v, shape) in part {
+            if !ctx.section_out.is_empty() && !ctx.section_out.contains(&v) {
+                continue;
+            }
+            entries.push((v, shape));
+        }
+    }
+    if entries.is_empty() {
         return Ok(false);
     }
-    let mut entries: Vec<(Value, Shape)> = sec.shapes.iter().map(|(&v, &s)| (v, s)).collect();
-    entries.sort_by_key(|&(v, _)| v.0);
-    for (v, shape) in entries {
-        if !ctx.section_out.is_empty() && !ctx.section_out.contains(&v) {
-            continue;
+    if !is_split_exchange(ctx) || ctx.exchange_pairs < 2 {
+        for (v, shape) in entries {
+            let val = lower_shape(ctx, shape)?;
+            ctx.write_placed(v, SVal::U32(val));
         }
-        let val = lower_shape(ctx, shape)?;
-        ctx.write_placed(v, SVal::U32(val));
+        return Ok(true);
+    }
+    enum Pending {
+        Reduce {
+            dst: Value,
+            wave_op: Op,
+            ty: SpvId,
+            is_float: bool,
+            is_signed: bool,
+            slot: usize,
+        },
+        Prefix {
+            dst: Value,
+            ty: SpvId,
+            is_float: bool,
+            scan: SpvId,
+            slot: usize,
+        },
+        HalfSum {
+            dst: Value,
+            slot: usize,
+        },
+        F64Sum {
+            dst: Value,
+            high: bool,
+            slot_lo: usize,
+            slot_hi: usize,
+        },
+    }
+    let mut payload: Vec<SpvId> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    for (v, shape) in entries {
+        match shape {
+            Shape::K(k) => {
+                let c = ctx.b.const_u32(k);
+                ctx.write_placed(v, SVal::U32(c));
+            }
+            Shape::Value(sv) => {
+                let val = ctx.u32_of(sv)?;
+                ctx.write_placed(v, SVal::U32(val));
+            }
+            Shape::Masked(src, mask, ident) => {
+                let m = *ctx
+                    .st
+                    .masks
+                    .get(&mask)
+                    .ok_or("a wave reduction's untracked mask")?;
+                let on = ctx.eval_bool(m);
+                let x = ctx.u32_of(src)?;
+                let id = ctx.b.const_u32(ident);
+                let u32_ty = ctx.b.ty_u32();
+                let val = ctx.b.emit_res(ctx.cur, op::SELECT, u32_ty, &[on, x, id]);
+                ctx.write_placed(v, SVal::U32(val));
+            }
+            Shape::ActiveF64(lo, hi, mask, high) => {
+                let (r_lo, r_hi) = f64_sum_local(ctx, lo, hi, mask)?;
+                if !all_lanes(ctx, ctx.cur_ir) {
+                    dxil_lower::need(ctx.cur_ir);
+                    return Err("a wave reduction where not every lane runs");
+                }
+                let slot_lo = payload.len();
+                payload.push(r_lo);
+                let slot_hi = payload.len();
+                payload.push(r_hi);
+                pending.push(Pending::F64Sum {
+                    dst: v,
+                    high,
+                    slot_lo,
+                    slot_hi,
+                });
+            }
+            Shape::Active(wave_op, src, mask, ident) => {
+                let (masked, is_half) = prepare_shape_input(ctx, wave_op, src, mask, ident, None)?;
+                if is_half {
+                    let (mine, halves) = half_sum_local(ctx, masked)?;
+                    if halves {
+                        let slot = payload.len();
+                        payload.push(mine);
+                        pending.push(Pending::HalfSum { dst: v, slot });
+                    } else {
+                        ctx.write_placed(v, SVal::U32(mine));
+                    }
+                } else {
+                    if !all_lanes(ctx, ctx.cur_ir) {
+                        dxil_lower::need(ctx.cur_ir);
+                        return Err("a wave reduction where not every lane runs");
+                    }
+                    let (r, ty, is_float, is_signed) = emit_subgroup_shape(ctx, wave_op, masked, None);
+                    let rb = if is_float || is_signed {
+                        ctx.as_u32(r)
+                    } else {
+                        r
+                    };
+                    let slot = payload.len();
+                    payload.push(rb);
+                    pending.push(Pending::Reduce {
+                        dst: v,
+                        wave_op,
+                        ty,
+                        is_float,
+                        is_signed,
+                        slot,
+                    });
+                }
+            }
+            Shape::Prefix(wave_op, src, mask, ident, inclusive) => {
+                let (masked, _) =
+                    prepare_shape_input(ctx, wave_op, src, mask, ident, Some(inclusive))?;
+                if !all_lanes(ctx, ctx.cur_ir) {
+                    dxil_lower::need(ctx.cur_ir);
+                    return Err("a wave reduction where not every lane runs");
+                }
+                let (scan, ty, is_float, _) =
+                    emit_subgroup_shape(ctx, wave_op, masked, Some(inclusive));
+                let (total, _, _, _) = emit_subgroup_shape(ctx, wave_op, masked, None);
+                let tb = if is_float { ctx.as_u32(total) } else { total };
+                let slot = payload.len();
+                payload.push(tb);
+                pending.push(Pending::Prefix {
+                    dst: v,
+                    ty,
+                    is_float,
+                    scan,
+                    slot,
+                });
+            }
+        }
+    }
+    if payload.is_empty() {
+        return Ok(true);
+    }
+    let mut c = ctx.cur;
+    let ex = exchange_halves_batch(ctx, &mut c, &payload);
+    for item in pending {
+        let res = match item {
+            Pending::Reduce {
+                dst,
+                wave_op,
+                ty,
+                is_float,
+                is_signed,
+                slot,
+            } => {
+                let (lo_u32, hi_u32) = ex[slot];
+                let (lo, hi) = if is_float {
+                    (ctx.as_f32(lo_u32), ctx.as_f32(hi_u32))
+                } else if is_signed {
+                    (ctx.as_i32(lo_u32), ctx.as_i32(hi_u32))
+                } else {
+                    (lo_u32, hi_u32)
+                };
+                let r = combine_pair(ctx, c, wave_op, ty, lo, hi);
+                let out = if is_float || is_signed {
+                    ctx.as_u32(r)
+                } else {
+                    r
+                };
+                (dst, out)
+            }
+            Pending::Prefix {
+                dst,
+                ty,
+                is_float,
+                scan,
+                slot,
+            } => {
+                let (lo_u32, _) = ex[slot];
+                let lo = if is_float { ctx.as_f32(lo_u32) } else { lo_u32 };
+                let cl = console_lane_in(ctx, c);
+                let c32 = ctx.b.const_u32(32);
+                let bool_ty = ctx.b.ty_bool();
+                let upper = ctx
+                    .b
+                    .emit_res(c, op::U_GREATER_THAN_EQUAL, bool_ty, &[cl, c32]);
+                let zero = if is_float {
+                    ctx.b.const_f32(0)
+                } else {
+                    ctx.b.const_u32(0)
+                };
+                let add = ctx.b.emit_res(c, op::SELECT, ty, &[upper, lo, zero]);
+                let add_op = if is_float { op::F_ADD } else { op::I_ADD };
+                let r = ctx.b.emit_res(c, add_op, ty, &[scan, add]);
+                let out = if is_float { ctx.as_u32(r) } else { r };
+                (dst, out)
+            }
+            Pending::HalfSum { dst, slot } => {
+                let (lo, hi) = ex[slot];
+                (dst, finish_half_sum(ctx, c, lo, hi))
+            }
+            Pending::F64Sum {
+                dst,
+                high,
+                slot_lo,
+                slot_hi,
+            } => {
+                let (lo0, lo1) = ex[slot_lo];
+                let (hi0, hi1) = ex[slot_hi];
+                (dst, finish_f64_sum(ctx, c, lo0, lo1, hi0, hi1, high))
+            }
+        };
+        ctx.write_placed(res.0, SVal::U32(res.1));
     }
     Ok(true)
+}
+
+pub(super) fn exchange_halves_batch(
+    ctx: &mut LowerCtx<'_>,
+    at: &mut BlockId,
+    mines: &[SpvId],
+) -> Vec<(SpvId, SpvId)> {
+    if mines.is_empty() {
+        return Vec::new();
+    }
+    let Some((slot, small)) = ctx.exchange.as_ref().map(|&(s, sm, _)| (s, sm)) else {
+        let z = ctx.b.const_u32(0);
+        return mines.iter().map(|&m| (m, z)).collect();
+    };
+    if small {
+        let z = ctx.b.const_u32(0);
+        return mines.iter().map(|&m| (m, z)).collect();
+    }
+    let per_wave = ctx.exchange_pairs.max(1) as usize;
+    let u32_ty = ctx.b.ty_u32();
+    let ptr_wg_u32 = ctx.b.ty_ptr(storage::WORKGROUP, u32_ty);
+    let pair = exchange_pair(ctx, slot);
+    let lds = ctx.lds_var();
+    let c5 = ctx.b.const_u32(5);
+    let mut out = Vec::with_capacity(mines.len());
+    for chunk in mines.chunks(per_wave) {
+        let cl = console_lane_in(ctx, *at);
+        let half = ctx
+            .b
+            .emit_res(*at, op::SHIFT_RIGHT_LOGICAL, u32_ty, &[cl, c5]);
+        let write_base = ctx.b.emit_res(*at, op::I_ADD, u32_ty, &[pair, half]);
+        if !ctx.b.block_is_terminated(*at) {
+            let bool_ty = ctx.b.ty_bool();
+            let c31 = ctx.b.const_u32(31);
+            let c0 = ctx.b.const_u32(0);
+            let lane_in_half = ctx.b.emit_res(*at, op::BITWISE_AND, u32_ty, &[cl, c31]);
+            let is_writer = ctx
+                .b
+                .emit_res(*at, op::I_EQUAL, bool_ty, &[lane_in_half, c0]);
+            let was_cur = *at == ctx.cur;
+            let saved = ctx.cur;
+            ctx.cur = *at;
+            let (_, merge) = ctx.begin_guarded(is_writer);
+            for (i, &mine) in chunk.iter().enumerate() {
+                let idx = if i == 0 {
+                    write_base
+                } else {
+                    let off = ctx.b.const_u32((2 * i) as u32);
+                    ctx.b.emit_res(ctx.cur, op::I_ADD, u32_ty, &[write_base, off])
+                };
+                let ptr = ctx
+                    .b
+                    .emit_res(ctx.cur, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx]);
+                ctx.b.emit(ctx.cur, op::STORE, &[ptr, mine]);
+            }
+            ctx.end_guarded(merge);
+            *at = merge;
+            ctx.cur = if was_cur { merge } else { saved };
+        } else {
+            let wg_scope = ctx.b.const_u32(scope::WORKGROUP);
+            let sem = ctx.b.const_u32(0);
+            for (i, &mine) in chunk.iter().enumerate() {
+                let idx = if i == 0 {
+                    write_base
+                } else {
+                    let off = ctx.b.const_u32((2 * i) as u32);
+                    ctx.b.emit_res(*at, op::I_ADD, u32_ty, &[write_base, off])
+                };
+                let ptr = ctx
+                    .b
+                    .emit_res(*at, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx]);
+                ctx.b
+                    .emit(*at, op::ATOMIC_STORE, &[ptr, wg_scope, sem, mine]);
+            }
+        }
+        ctx.group_barrier(*at, false);
+        for i in 0..chunk.len() {
+            let idx0 = if i == 0 {
+                pair
+            } else {
+                let off = ctx.b.const_u32((2 * i) as u32);
+                ctx.b.emit_res(*at, op::I_ADD, u32_ty, &[pair, off])
+            };
+            let off1 = ctx.b.const_u32((2 * i + 1) as u32);
+            let idx1 = ctx.b.emit_res(*at, op::I_ADD, u32_ty, &[pair, off1]);
+            let p0 = ctx
+                .b
+                .emit_res(*at, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx0]);
+            let p1 = ctx
+                .b
+                .emit_res(*at, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx1]);
+            let lo = ctx.b.emit_res(*at, op::LOAD, u32_ty, &[p0]);
+            let hi = ctx.b.emit_res(*at, op::LOAD, u32_ty, &[p1]);
+            out.push((lo, hi));
+        }
+        ctx.group_barrier(*at, false);
+    }
+    out
 }
 
 pub(super) fn exchange_halves(
@@ -411,65 +745,7 @@ pub(super) fn exchange_halves(
     at: &mut BlockId,
     mine: SpvId,
 ) -> (SpvId, SpvId) {
-    let Some((slot, small)) = ctx.exchange.as_ref().map(|&(s, sm, _)| (s, sm)) else {
-        let z = ctx.b.const_u32(0);
-        return (mine, z);
-    };
-    if small {
-        let z = ctx.b.const_u32(0);
-        return (mine, z);
-    }
-    let u32_ty = ctx.b.ty_u32();
-    let ptr_wg_u32 = ctx.b.ty_ptr(storage::WORKGROUP, u32_ty);
-    let pair = exchange_pair(ctx, slot);
-    let cl = console_lane_in(ctx, *at);
-    let c5 = ctx.b.const_u32(5);
-    let half = ctx
-        .b
-        .emit_res(*at, op::SHIFT_RIGHT_LOGICAL, u32_ty, &[cl, c5]);
-    let idx = ctx.b.emit_res(*at, op::I_ADD, u32_ty, &[pair, half]);
-    let lds = ctx.lds_var();
-    if !ctx.b.block_is_terminated(*at) {
-        let bool_ty = ctx.b.ty_bool();
-        let c31 = ctx.b.const_u32(31);
-        let c0 = ctx.b.const_u32(0);
-        let lane_in_half = ctx.b.emit_res(*at, op::BITWISE_AND, u32_ty, &[cl, c31]);
-        let is_writer = ctx
-            .b
-            .emit_res(*at, op::I_EQUAL, bool_ty, &[lane_in_half, c0]);
-        let was_cur = *at == ctx.cur;
-        let saved = ctx.cur;
-        ctx.cur = *at;
-        let (_, merge) = ctx.begin_guarded(is_writer);
-        let ptr = ctx
-            .b
-            .emit_res(ctx.cur, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx]);
-        ctx.b.emit(ctx.cur, op::STORE, &[ptr, mine]);
-        ctx.end_guarded(merge);
-        *at = merge;
-        ctx.cur = if was_cur { merge } else { saved };
-    } else {
-        let ptr = ctx
-            .b
-            .emit_res(*at, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx]);
-        let wg_scope = ctx.b.const_u32(scope::WORKGROUP);
-        let sem = ctx.b.const_u32(0);
-        ctx.b
-            .emit(*at, op::ATOMIC_STORE, &[ptr, wg_scope, sem, mine]);
-    }
-    ctx.group_barrier(*at, false);
-    let c1 = ctx.b.const_u32(1);
-    let idx1 = ctx.b.emit_res(*at, op::I_ADD, u32_ty, &[pair, c1]);
-    let p0 = ctx
-        .b
-        .emit_res(*at, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, pair]);
-    let p1 = ctx
-        .b
-        .emit_res(*at, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx1]);
-    let lo = ctx.b.emit_res(*at, op::LOAD, u32_ty, &[p0]);
-    let hi = ctx.b.emit_res(*at, op::LOAD, u32_ty, &[p1]);
-    ctx.group_barrier(*at, false);
-    (lo, hi)
+    exchange_halves_batch(ctx, at, &[mine])[0]
 }
 
 pub(super) fn lower_wide_branch_cond(
@@ -694,7 +970,6 @@ fn lower_readfirstlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), &'stat
     let Fields::Valu(v) = &inst.fields else {
         return Err("a readfirstlane operand");
     };
-    let a = read_operand(ctx, inst, v.src.first().ok_or("a readfirstlane source")?)?;
     let Some(Operand::Scalar { code, .. }) = v.dst else {
         return Err("a readfirstlane result");
     };
@@ -703,11 +978,123 @@ fn lower_readfirstlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), &'stat
         .first()
         .is_some_and(|w| ctx.res.waterfall.reads.contains(&w.1))
     {
+        let a = read_operand(ctx, inst, v.src.first().ok_or("a readfirstlane source")?)?;
         ctx.write(inst, Reg::S(code), SVal::U32(a));
         return Ok(());
     }
-    let guard = cur_guard(ctx);
     let is_ps = ctx.native.stage == HwStage::Ps;
+    if is_split_exchange(ctx) && all_lanes(ctx, ctx.cur_ir) && !is_ps && ctx.in_guard == 0 {
+        if let Some(&cached) = ctx.lane_batch.get(&(ctx.cur_ir, ctx.cur_inst)) {
+            ctx.write(inst, Reg::S(code), SVal::U32(cached));
+            return Ok(());
+        }
+        let a = read_operand(ctx, inst, v.src.first().ok_or("a readfirstlane source")?)?;
+        let my_guard_b = guard_bool(ctx, ctx.cur_ir, ctx.cur_inst);
+        let guard = my_guard_b.map(|gb| ctx.eval_bool(gb));
+        let per_wave = ctx.exchange_pairs.max(1) as usize;
+        let max_batch = if guard.is_some() {
+            per_wave.saturating_sub(1).max(1)
+        } else {
+            per_wave
+        };
+        let mut batch: Vec<(usize, SpvId)> = vec![(ctx.cur_inst, a)];
+        if max_batch > 1 {
+            let cur_ir = ctx.cur_ir;
+            let insts = &ctx.p.blocks[cur_ir].insts;
+            let len = insts.len();
+            for j in (ctx.cur_inst + 1)..len {
+                if batch.len() >= max_batch || is_in_section(ctx, cur_ir, j) {
+                    break;
+                }
+                let q = &insts[j];
+                if blocks_lookahead(q, true) {
+                    break;
+                }
+                if q.name() != "v_readfirstlane_b32"
+                    || q.writes
+                        .first()
+                        .is_some_and(|w| ctx.res.waterfall.reads.contains(&w.1))
+                    || ctx.lane_batch.contains_key(&(cur_ir, j))
+                {
+                    continue;
+                }
+                if guard_bool(ctx, cur_ir, j) != my_guard_b {
+                    break;
+                }
+                if let Fields::Valu(vq) = &q.fields
+                    && let Some(src_op) = vq.src.first()
+                    && let Some(xq) = try_existing_operand(ctx, q, src_op)
+                {
+                    batch.push((j, xq));
+                }
+            }
+        }
+        ctx.b.require_cap(cap::GROUP_NON_UNIFORM);
+        ctx.b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
+        let u32_ty = ctx.b.ty_u32();
+        let sg = ctx.b.const_u32(scope::SUBGROUP);
+        let cur_ir = ctx.cur_ir;
+        if let Some(g) = guard {
+            let bool_ty = ctx.b.ty_bool();
+            let c1 = ctx.b.const_u32(1);
+            let c0 = ctx.b.const_u32(0);
+            let (any, safe_lane) = first_lane_mask(ctx, g);
+            let c = ctx.cur;
+            let has = ctx.b.emit_res(c, op::SELECT, u32_ty, &[any, c1, c0]);
+            let mut payload = Vec::with_capacity(1 + batch.len());
+            payload.push(has);
+            for &(_, x) in &batch {
+                let first =
+                    ctx.b
+                        .emit_res(c, op::GROUP_NON_UNIFORM_BROADCAST_FIRST, u32_ty, &[sg, x]);
+                let at_val = ctx.b.emit_res(
+                    c,
+                    op::GROUP_NON_UNIFORM_BROADCAST,
+                    u32_ty,
+                    &[sg, x, safe_lane],
+                );
+                let mine = ctx.b.emit_res(c, op::SELECT, u32_ty, &[any, at_val, first]);
+                payload.push(mine);
+            }
+            let mut c = ctx.cur;
+            let ex = exchange_halves_batch(ctx, &mut c, &payload);
+            let (lo_has, hi_has) = ex[0];
+            let in_lo = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[lo_has, c0]);
+            let in_hi = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[hi_has, c0]);
+            let mut first_res = c0;
+            for (k, &(idx, _)) in batch.iter().enumerate() {
+                let (lo, hi) = ex[k + 1];
+                let hi_or_lo = ctx.b.emit_res(c, op::SELECT, u32_ty, &[in_hi, hi, lo]);
+                let res = ctx
+                    .b
+                    .emit_res(c, op::SELECT, u32_ty, &[in_lo, lo, hi_or_lo]);
+                if k == 0 {
+                    first_res = res;
+                } else {
+                    ctx.lane_batch.insert((cur_ir, idx), res);
+                }
+            }
+            ctx.write(inst, Reg::S(code), SVal::U32(first_res));
+            return Ok(());
+        }
+        let c = ctx.cur;
+        let mines: Vec<SpvId> = batch
+            .iter()
+            .map(|&(_, x)| {
+                ctx.b
+                    .emit_res(c, op::GROUP_NON_UNIFORM_BROADCAST_FIRST, u32_ty, &[sg, x])
+            })
+            .collect();
+        let mut c = ctx.cur;
+        let ex = exchange_halves_batch(ctx, &mut c, &mines);
+        for (k, &(idx, _)) in batch.iter().enumerate().skip(1) {
+            ctx.lane_batch.insert((cur_ir, idx), ex[k].0);
+        }
+        ctx.write(inst, Reg::S(code), SVal::U32(ex[0].0));
+        return Ok(());
+    }
+    let a = read_operand(ctx, inst, v.src.first().ok_or("a readfirstlane source")?)?;
+    let guard = cur_guard(ctx);
     let (mine, any, helper) = first_lane(ctx, a, guard, is_ps);
     let mut r = if is_split_exchange(ctx) && all_lanes(ctx, ctx.cur_ir) {
         let mut c = ctx.cur;
@@ -720,8 +1107,8 @@ fn lower_readfirstlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), &'stat
             let c1 = ctx.b.const_u32(1);
             let c0 = ctx.b.const_u32(0);
             let has = ctx.b.emit_res(c, op::SELECT, u32_ty, &[any, c1, c0]);
-            let (lo_has, hi_has) = exchange_halves(ctx, &mut c, has);
-            let (lo, hi) = exchange_halves(ctx, &mut c, mine);
+            let ex = exchange_halves_batch(ctx, &mut c, &[has, mine]);
+            let ((lo_has, hi_has), (lo, hi)) = (ex[0], ex[1]);
             let in_lo = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[lo_has, c0]);
             let in_hi = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[hi_has, c0]);
             let hi_or_lo = ctx.b.emit_res(c, op::SELECT, u32_ty, &[in_hi, hi, lo]);
@@ -744,38 +1131,111 @@ fn lower_readlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), &'static st
     let Fields::Valu(v) = &inst.fields else {
         return Err("a readlane operand");
     };
-    let a = read_operand(ctx, inst, v.src.first().ok_or("a readlane source")?)?;
-    let lane_op = v.src.get(1).ok_or("a readlane lane")?;
-    let lane = read_operand(ctx, inst, lane_op)?;
     let Some(Operand::Scalar { code, .. }) = v.dst else {
         return Err("a readlane result");
     };
-    let r = if is_split_exchange(ctx) {
+    if is_split_exchange(ctx) {
         if !all_lanes(ctx, ctx.cur_ir) {
             dxil_lower::need(ctx.cur_ir);
             return Err("a lane read where not every lane runs");
         }
+        if let Some(&cached) = ctx.lane_batch.get(&(ctx.cur_ir, ctx.cur_inst)) {
+            ctx.write(inst, Reg::S(code), SVal::U32(cached));
+            return Ok(());
+        }
+        let a = read_operand(ctx, inst, v.src.first().ok_or("a readlane source")?)?;
+        let lane_op = v.src.get(1).ok_or("a readlane lane")?;
+        let lane = read_operand(ctx, inst, lane_op)?;
         let slot = ctx.exchange.as_ref().expect("split exchange").0;
+        let max_slots = (2 * ctx.exchange_pairs.max(1)) as usize;
+        let cur_ir = ctx.cur_ir;
+        let mut batch: Vec<(usize, SpvId, SpvId)> = vec![(ctx.cur_inst, a, lane)];
+        if ctx.in_guard == 0 && max_slots > 1 {
+            let insts = &ctx.p.blocks[cur_ir].insts;
+            let len = insts.len();
+            for j in (ctx.cur_inst + 1)..len {
+                if batch.len() >= max_slots || is_in_section(ctx, cur_ir, j) {
+                    break;
+                }
+                let q = &insts[j];
+                if blocks_lookahead(q, false) {
+                    break;
+                }
+                if q.name() != "v_readlane_b32" || ctx.lane_batch.contains_key(&(cur_ir, j)) {
+                    continue;
+                }
+                if let Fields::Valu(vq) = &q.fields
+                    && let (Some(xop), Some(lop)) = (vq.src.first(), vq.src.get(1))
+                    && let (Some(xq), Some(lq)) = (
+                        try_existing_operand(ctx, q, xop),
+                        try_existing_operand(ctx, q, lop),
+                    )
+                {
+                    batch.push((j, xq, lq));
+                }
+            }
+        }
         let cl = console_lane_in(ctx, ctx.cur);
         let bool_ty = ctx.b.ty_bool();
         let u32_ty = ctx.b.ty_u32();
         let ptr_wg_u32 = ctx.b.ty_ptr(storage::WORKGROUP, u32_ty);
-        let is = ctx.b.emit_res(ctx.cur, op::I_EQUAL, bool_ty, &[cl, lane]);
-        let k = exchange_pair(ctx, slot);
+        let base = exchange_pair(ctx, slot);
         let lds = ctx.lds_var();
-        let (_, merge) = ctx.begin_guarded(is);
-        let store_ptr = ctx
-            .b
-            .emit_res(ctx.cur, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, k]);
-        ctx.b.emit(ctx.cur, op::STORE, &[store_ptr, a]);
-        ctx.end_guarded(merge);
+        let mut lanes_order: Vec<SpvId> = Vec::new();
+        for &(_, _, lk) in &batch {
+            if !lanes_order.contains(&lk) {
+                lanes_order.push(lk);
+            }
+        }
+        for target_lane in lanes_order {
+            let is = ctx
+                .b
+                .emit_res(ctx.cur, op::I_EQUAL, bool_ty, &[cl, target_lane]);
+            let (_, merge) = ctx.begin_guarded(is);
+            for (k, &(_, xk, lk)) in batch.iter().enumerate() {
+                if lk == target_lane {
+                    let idx = if k == 0 {
+                        base
+                    } else {
+                        let off = ctx.b.const_u32(k as u32);
+                        ctx.b.emit_res(ctx.cur, op::I_ADD, u32_ty, &[base, off])
+                    };
+                    let store_ptr = ctx
+                        .b
+                        .emit_res(ctx.cur, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx]);
+                    ctx.b.emit(ctx.cur, op::STORE, &[store_ptr, xk]);
+                }
+            }
+            ctx.end_guarded(merge);
+        }
         let c2 = ctx.cur;
         ctx.group_barrier(c2, false);
-        let load_ptr = ctx.b.emit_res(c2, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, k]);
-        let val = ctx.b.emit_res(c2, op::LOAD, u32_ty, &[load_ptr]);
+        let mut first_val = a;
+        for (k, &(inst_idx, _, _)) in batch.iter().enumerate() {
+            let idx = if k == 0 {
+                base
+            } else {
+                let off = ctx.b.const_u32(k as u32);
+                ctx.b.emit_res(c2, op::I_ADD, u32_ty, &[base, off])
+            };
+            let load_ptr = ctx
+                .b
+                .emit_res(c2, op::ACCESS_CHAIN, ptr_wg_u32, &[lds, idx]);
+            let val = ctx.b.emit_res(c2, op::LOAD, u32_ty, &[load_ptr]);
+            if k == 0 {
+                first_val = val;
+            } else {
+                ctx.lane_batch.insert((cur_ir, inst_idx), val);
+            }
+        }
         ctx.group_barrier(c2, false);
-        val
-    } else if matches!(lane_op, Operand::Const(_) | Operand::Literal(_)) {
+        ctx.write(inst, Reg::S(code), SVal::U32(first_val));
+        return Ok(());
+    }
+    let a = read_operand(ctx, inst, v.src.first().ok_or("a readlane source")?)?;
+    let lane_op = v.src.get(1).ok_or("a readlane lane")?;
+    let lane = read_operand(ctx, inst, lane_op)?;
+    let r = if matches!(lane_op, Operand::Const(_) | Operand::Literal(_)) {
         ctx.b.require_cap(cap::GROUP_NON_UNIFORM);
         ctx.b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
         let u32_ty = ctx.b.ty_u32();
@@ -859,30 +1319,14 @@ fn lower_mbcnt(ctx: &mut LowerCtx<'_>, inst: &Inst, high: bool) -> Result<(), &'
     Ok(())
 }
 
-fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape) -> Result<SpvId, &'static str> {
-    let (wave_op, src, mask, ident, prefix) = match shape {
-        Shape::K(k) => return Ok(ctx.b.const_u32(k)),
-        Shape::Value(v) => return ctx.u32_of(v),
-        Shape::Masked(src, mask, ident) => {
-            let m = *ctx
-                .st
-                .masks
-                .get(&mask)
-                .ok_or("a wave reduction's untracked mask")?;
-            let on = ctx.eval_bool(m);
-            let x = ctx.u32_of(src)?;
-            let id = ctx.b.const_u32(ident);
-            let u32_ty = ctx.b.ty_u32();
-            return Ok(ctx.b.emit_res(ctx.cur, op::SELECT, u32_ty, &[on, x, id]));
-        }
-        Shape::ActiveF64(lo, hi, mask, high) => {
-            return lower_active_f64_sum(ctx, lo, hi, mask, high);
-        }
-        Shape::Active(op_k, src, mask, ident) => (op_k, src, mask, ident, None),
-        Shape::Prefix(op_k, src, mask, ident, inclusive) => {
-            (op_k, src, mask, ident, Some(inclusive))
-        }
-    };
+fn prepare_shape_input(
+    ctx: &mut LowerCtx<'_>,
+    wave_op: Op,
+    src: Value,
+    mask: Value,
+    ident: u32,
+    prefix: Option<bool>,
+) -> Result<(SpvId, bool), &'static str> {
     if ctx.mesh_info.is_some()
         && (prefix.is_some()
             || !matches!(
@@ -903,16 +1347,26 @@ fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape) -> Result<SpvId, &'static s
     let u32_ty = ctx.b.ty_u32();
     let masked = ctx.b.emit_res(ctx.cur, op::SELECT, u32_ty, &[on, x, id]);
     if wave_op == Op::AddH {
-        return match prefix {
-            Some(_) => Err("a wave prefix of an operation other than a sum"),
-            None => lower_half_sum(ctx, masked),
-        };
+        if prefix.is_some() {
+            return Err("a wave prefix of an operation other than a sum");
+        }
+        return Ok((masked, true));
     }
     if prefix.is_some() && !matches!(wave_op, Op::AddU | Op::AddF) {
         return Err("a wave prefix of an operation other than a sum");
     }
+    Ok((masked, false))
+}
+
+fn emit_subgroup_shape(
+    ctx: &mut LowerCtx<'_>,
+    wave_op: Op,
+    masked: SpvId,
+    prefix: Option<bool>,
+) -> (SpvId, SpvId, bool, bool) {
     ctx.b.require_cap(cap::GROUP_NON_UNIFORM);
     ctx.b.require_cap(cap::GROUP_NON_UNIFORM_ARITHMETIC);
+    let u32_ty = ctx.b.ty_u32();
     let c = ctx.cur;
     let sg = ctx.b.const_u32(scope::SUBGROUP);
     let gop = match prefix {
@@ -956,16 +1410,48 @@ fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape) -> Result<SpvId, &'static s
         Op::Xor => (op::GROUP_NON_UNIFORM_BITWISE_XOR, u32_ty, masked),
         Op::AddH => unreachable!(),
     };
-    let mut r = ctx.b.emit_res(c, spv_op, ty, &[sg, gop, arg]);
+    let r = ctx.b.emit_res(c, spv_op, ty, &[sg, gop, arg]);
+    (r, ty, is_float, is_signed)
+}
+
+fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape) -> Result<SpvId, &'static str> {
+    let (wave_op, src, mask, ident, prefix) = match shape {
+        Shape::K(k) => return Ok(ctx.b.const_u32(k)),
+        Shape::Value(v) => return ctx.u32_of(v),
+        Shape::Masked(src, mask, ident) => {
+            let m = *ctx
+                .st
+                .masks
+                .get(&mask)
+                .ok_or("a wave reduction's untracked mask")?;
+            let on = ctx.eval_bool(m);
+            let x = ctx.u32_of(src)?;
+            let id = ctx.b.const_u32(ident);
+            let u32_ty = ctx.b.ty_u32();
+            return Ok(ctx.b.emit_res(ctx.cur, op::SELECT, u32_ty, &[on, x, id]));
+        }
+        Shape::ActiveF64(lo, hi, mask, high) => {
+            return lower_active_f64_sum(ctx, lo, hi, mask, high);
+        }
+        Shape::Active(op_k, src, mask, ident) => (op_k, src, mask, ident, None),
+        Shape::Prefix(op_k, src, mask, ident, inclusive) => {
+            (op_k, src, mask, ident, Some(inclusive))
+        }
+    };
+    let (masked, is_half) = prepare_shape_input(ctx, wave_op, src, mask, ident, prefix)?;
+    if is_half {
+        return lower_half_sum(ctx, masked);
+    }
+    let (mut r, ty, is_float, is_signed) = emit_subgroup_shape(ctx, wave_op, masked, prefix);
     if is_split_exchange(ctx) {
         if !all_lanes(ctx, ctx.cur_ir) {
             dxil_lower::need(ctx.cur_ir);
             return Err("a wave reduction where not every lane runs");
         }
-        let mut c = c;
+        let mut c = ctx.cur;
         r = match prefix {
             Some(_) => {
-                let total = ctx.b.emit_res(c, spv_op, ty, &[sg, group_op::REDUCE, arg]);
+                let (total, _, _, _) = emit_subgroup_shape(ctx, wave_op, masked, None);
                 let tb = if is_float || is_signed {
                     ctx.as_u32(total)
                 } else {
@@ -1013,13 +1499,12 @@ fn lower_shape(ctx: &mut LowerCtx<'_>, shape: Shape) -> Result<SpvId, &'static s
     })
 }
 
-fn lower_active_f64_sum(
+fn f64_sum_local(
     ctx: &mut LowerCtx<'_>,
     lo: Value,
     hi: Value,
     mask: Value,
-    high: bool,
-) -> Result<SpvId, &'static str> {
+) -> Result<(SpvId, SpvId), &'static str> {
     if ctx.mesh_info.is_some() {
         return Err("a wave reduction in a mesh shader");
     }
@@ -1057,39 +1542,66 @@ fn lower_active_f64_sum(
     let unpacked = ctx
         .b
         .emit_glsl(c, glsl_op::UNPACK_DOUBLE2X32, uvec2_ty, &[sum]);
-    let mut r_lo = ctx
+    let r_lo = ctx
         .b
         .emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[unpacked, 0]);
-    let mut r_hi = ctx
+    let r_hi = ctx
         .b
         .emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[unpacked, 1]);
+    Ok((r_lo, r_hi))
+}
+
+fn finish_f64_sum(
+    ctx: &mut LowerCtx<'_>,
+    at: BlockId,
+    lo0: SpvId,
+    lo1: SpvId,
+    hi0: SpvId,
+    hi1: SpvId,
+    high: bool,
+) -> SpvId {
+    let u32_ty = ctx.b.ty_u32();
+    let uvec2_ty = ctx.b.ty_vec(ScalarTy::U32, 2);
+    let f64_ty = ctx.b.ty_f64();
+    let p0 = ctx
+        .b
+        .emit_res(at, op::COMPOSITE_CONSTRUCT, uvec2_ty, &[lo0, hi0]);
+    let p1 = ctx
+        .b
+        .emit_res(at, op::COMPOSITE_CONSTRUCT, uvec2_ty, &[lo1, hi1]);
+    let d0 = ctx.b.emit_glsl(at, glsl_op::PACK_DOUBLE2X32, f64_ty, &[p0]);
+    let d1 = ctx.b.emit_glsl(at, glsl_op::PACK_DOUBLE2X32, f64_ty, &[p1]);
+    let total = ctx.b.emit_res(at, op::F_ADD, f64_ty, &[d0, d1]);
+    let u = ctx
+        .b
+        .emit_glsl(at, glsl_op::UNPACK_DOUBLE2X32, uvec2_ty, &[total]);
+    let r_lo = ctx.b.emit_res(at, op::COMPOSITE_EXTRACT, u32_ty, &[u, 0]);
+    let r_hi = ctx.b.emit_res(at, op::COMPOSITE_EXTRACT, u32_ty, &[u, 1]);
+    if high { r_hi } else { r_lo }
+}
+
+fn lower_active_f64_sum(
+    ctx: &mut LowerCtx<'_>,
+    lo: Value,
+    hi: Value,
+    mask: Value,
+    high: bool,
+) -> Result<SpvId, &'static str> {
+    let (r_lo, r_hi) = f64_sum_local(ctx, lo, hi, mask)?;
     if is_split_exchange(ctx) {
         if !all_lanes(ctx, ctx.cur_ir) {
             dxil_lower::need(ctx.cur_ir);
             return Err("a wave reduction where not every lane runs");
         }
-        let mut c = c;
-        let (lo0, lo1) = exchange_halves(ctx, &mut c, r_lo);
-        let (hi0, hi1) = exchange_halves(ctx, &mut c, r_hi);
-        let p0 = ctx
-            .b
-            .emit_res(c, op::COMPOSITE_CONSTRUCT, uvec2_ty, &[lo0, hi0]);
-        let p1 = ctx
-            .b
-            .emit_res(c, op::COMPOSITE_CONSTRUCT, uvec2_ty, &[lo1, hi1]);
-        let d0 = ctx.b.emit_glsl(c, glsl_op::PACK_DOUBLE2X32, f64_ty, &[p0]);
-        let d1 = ctx.b.emit_glsl(c, glsl_op::PACK_DOUBLE2X32, f64_ty, &[p1]);
-        let total = ctx.b.emit_res(c, op::F_ADD, f64_ty, &[d0, d1]);
-        let u = ctx
-            .b
-            .emit_glsl(c, glsl_op::UNPACK_DOUBLE2X32, uvec2_ty, &[total]);
-        r_lo = ctx.b.emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[u, 0]);
-        r_hi = ctx.b.emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[u, 1]);
+        let mut c = ctx.cur;
+        let ex = exchange_halves_batch(ctx, &mut c, &[r_lo, r_hi]);
+        let ((lo0, lo1), (hi0, hi1)) = (ex[0], ex[1]);
+        return Ok(finish_f64_sum(ctx, c, lo0, lo1, hi0, hi1, high));
     }
     Ok(if high { r_hi } else { r_lo })
 }
 
-fn lower_half_sum(ctx: &mut LowerCtx<'_>, x: SpvId) -> Result<SpvId, &'static str> {
+fn half_sum_local(ctx: &mut LowerCtx<'_>, x: SpvId) -> Result<(SpvId, bool), &'static str> {
     let threads = ctx
         .threads
         .ok_or("a wave sum of 16-bit floats outside compute")?;
@@ -1136,17 +1648,28 @@ fn lower_half_sum(ctx: &mut LowerCtx<'_>, x: SpvId) -> Result<SpvId, &'static st
     let mine = ctx
         .b
         .emit_res(c, op::BITWISE_OR, u32_ty, &[first_hi, sum_lo]);
+    Ok((mine, halves))
+}
+
+fn finish_half_sum(ctx: &mut LowerCtx<'_>, at: BlockId, lo: SpvId, hi: SpvId) -> SpvId {
+    let u32_ty = ctx.b.ty_u32();
+    let high_m = ctx.b.const_u32(0xFFFF_0000);
+    let low_m = ctx.b.const_u32(0xFFFF);
+    let total = add_f16_low(ctx, at, lo, hi);
+    let total_lo = ctx.b.emit_res(at, op::BITWISE_AND, u32_ty, &[total, low_m]);
+    let lo_hi = ctx.b.emit_res(at, op::BITWISE_AND, u32_ty, &[lo, high_m]);
+    ctx.b
+        .emit_res(at, op::BITWISE_OR, u32_ty, &[lo_hi, total_lo])
+}
+
+fn lower_half_sum(ctx: &mut LowerCtx<'_>, x: SpvId) -> Result<SpvId, &'static str> {
+    let (mine, halves) = half_sum_local(ctx, x)?;
     if !halves {
         return Ok(mine);
     }
-    let mut c = c;
+    let mut c = ctx.cur;
     let (lo, hi) = exchange_halves(ctx, &mut c, mine);
-    let total = add_f16_low(ctx, c, lo, hi);
-    let total_lo = ctx.b.emit_res(c, op::BITWISE_AND, u32_ty, &[total, low_m]);
-    let lo_hi = ctx.b.emit_res(c, op::BITWISE_AND, u32_ty, &[lo, high_m]);
-    Ok(ctx
-        .b
-        .emit_res(c, op::BITWISE_OR, u32_ty, &[lo_hi, total_lo]))
+    Ok(finish_half_sum(ctx, c, lo, hi))
 }
 
 fn add_f16_low(ctx: &mut LowerCtx<'_>, at: BlockId, a: SpvId, b: SpvId) -> SpvId {
@@ -1200,6 +1723,36 @@ fn combine_pair(
     }
 }
 
+fn first_lane_mask(ctx: &mut LowerCtx<'_>, active: SpvId) -> (SpvId, SpvId) {
+    let c = ctx.cur;
+    let u32_ty = ctx.b.ty_u32();
+    let bool_ty = ctx.b.ty_bool();
+    let uvec4_ty = ctx.b.ty_vec(ScalarTy::U32, 4);
+    ctx.b.require_cap(cap::GROUP_NON_UNIFORM);
+    ctx.b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
+    let sg = ctx.b.const_u32(scope::SUBGROUP);
+    let ballot = ctx
+        .b
+        .emit_res(c, op::GROUP_NON_UNIFORM_BALLOT, uvec4_ty, &[sg, active]);
+    let lo = ctx
+        .b
+        .emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[ballot, 0]);
+    let hi = ctx
+        .b
+        .emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[ballot, 1]);
+    let c0 = ctx.b.const_u32(0);
+    let c32 = ctx.b.const_u32(32);
+    let flo = ctx.b.emit_glsl(c, glsl_op::FIND_I_LSB, u32_ty, &[lo]);
+    let fhi_raw = ctx.b.emit_glsl(c, glsl_op::FIND_I_LSB, u32_ty, &[hi]);
+    let fhi = ctx.b.emit_res(c, op::I_ADD, u32_ty, &[fhi_raw, c32]);
+    let in_lo = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[lo, c0]);
+    let in_hi = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[hi, c0]);
+    let any = ctx.b.emit_res(c, op::LOGICAL_OR, bool_ty, &[in_lo, in_hi]);
+    let lane = ctx.b.emit_res(c, op::SELECT, u32_ty, &[in_lo, flo, fhi]);
+    let safe_lane = ctx.b.emit_res(c, op::SELECT, u32_ty, &[any, lane, c0]);
+    (any, safe_lane)
+}
+
 fn first_lane(
     ctx: &mut LowerCtx<'_>,
     x: SpvId,
@@ -1209,7 +1762,6 @@ fn first_lane(
     let c = ctx.cur;
     let u32_ty = ctx.b.ty_u32();
     let bool_ty = ctx.b.ty_bool();
-    let uvec4_ty = ctx.b.ty_vec(ScalarTy::U32, 4);
     ctx.b.require_cap(cap::GROUP_NON_UNIFORM);
     ctx.b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
     let sg = ctx.b.const_u32(scope::SUBGROUP);
@@ -1234,25 +1786,7 @@ fn first_lane(
             ctx.b.emit_res(c, op::LOGICAL_AND, bool_ty, &[g, live])
         }
     };
-    let ballot = ctx
-        .b
-        .emit_res(c, op::GROUP_NON_UNIFORM_BALLOT, uvec4_ty, &[sg, active]);
-    let lo = ctx
-        .b
-        .emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[ballot, 0]);
-    let hi = ctx
-        .b
-        .emit_res(c, op::COMPOSITE_EXTRACT, u32_ty, &[ballot, 1]);
-    let c0 = ctx.b.const_u32(0);
-    let c32 = ctx.b.const_u32(32);
-    let flo = ctx.b.emit_glsl(c, glsl_op::FIND_I_LSB, u32_ty, &[lo]);
-    let fhi_raw = ctx.b.emit_glsl(c, glsl_op::FIND_I_LSB, u32_ty, &[hi]);
-    let fhi = ctx.b.emit_res(c, op::I_ADD, u32_ty, &[fhi_raw, c32]);
-    let in_lo = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[lo, c0]);
-    let in_hi = ctx.b.emit_res(c, op::I_NOT_EQUAL, bool_ty, &[hi, c0]);
-    let any = ctx.b.emit_res(c, op::LOGICAL_OR, bool_ty, &[in_lo, in_hi]);
-    let lane = ctx.b.emit_res(c, op::SELECT, u32_ty, &[in_lo, flo, fhi]);
-    let safe_lane = ctx.b.emit_res(c, op::SELECT, u32_ty, &[any, lane, c0]);
+    let (any, safe_lane) = first_lane_mask(ctx, active);
     let at_val = ctx.b.emit_res(
         c,
         op::GROUP_NON_UNIFORM_BROADCAST,
@@ -1473,15 +2007,20 @@ fn exchange_pair(ctx: &mut LowerCtx<'_>, slot: u32) -> SpvId {
     let u32_ty = ctx.b.ty_u32();
     let tid = console_thread_in_entry(ctx);
     let c6 = ctx.b.const_u32(6);
-    let c1 = ctx.b.const_u32(1);
     let wave_idx = ctx
         .b
         .emit_res(e, op::SHIFT_RIGHT_LOGICAL, u32_ty, &[tid, c6]);
-    let twice = ctx
-        .b
-        .emit_res(e, op::SHIFT_LEFT_LOGICAL, u32_ty, &[wave_idx, c1]);
+    let per_wave = ctx.exchange_pairs.max(1);
+    let off = if per_wave == 1 {
+        let c1 = ctx.b.const_u32(1);
+        ctx.b
+            .emit_res(e, op::SHIFT_LEFT_LOGICAL, u32_ty, &[wave_idx, c1])
+    } else {
+        let stride = ctx.b.const_u32(2 * per_wave);
+        ctx.b.emit_res(e, op::I_MUL, u32_ty, &[wave_idx, stride])
+    };
     let base = ctx.b.const_u32(slot);
-    let pair = ctx.b.emit_res(e, op::I_ADD, u32_ty, &[base, twice]);
+    let pair = ctx.b.emit_res(e, op::I_ADD, u32_ty, &[base, off]);
     ctx.pair = Some(pair);
     pair
 }
@@ -1497,19 +2036,88 @@ pub(super) fn all_lanes(ctx: &LowerCtx<'_>, ir_block: usize) -> bool {
     }
 }
 
-fn cur_guard(ctx: &mut LowerCtx<'_>) -> Option<SpvId> {
+fn guard_bool(ctx: &LowerCtx<'_>, ir_b: usize, inst_idx: usize) -> Option<Bool> {
     if ctx.unguarded {
         return None;
     }
-    let cond = ctx
-        .st
+    ctx.st
         .guards
-        .get(ctx.cur_ir)
-        .and_then(|g| g.get(ctx.cur_inst))
-        .and_then(|&o| o)?;
-    if cond == Bool::TRUE {
-        return None;
+        .get(ir_b)
+        .and_then(|g| g.get(inst_idx))
+        .and_then(|&o| o)
+        .filter(|&c| c != Bool::TRUE)
+}
+
+fn is_in_section(ctx: &LowerCtx<'_>, ir_b: usize, inst_idx: usize) -> bool {
+    ctx.sections
+        .get(&ir_b)
+        .is_some_and(|m| m.iter().any(|(&s, sec)| inst_idx >= s && inst_idx < sec.end))
+}
+
+fn blocks_lookahead(q: &Inst, stop_on_exec: bool) -> bool {
+    let name = q.name();
+    if name == "s_barrier"
+        || name == "s_sendmsg"
+        || sites::Synthetic::of(&q.machine).is_some()
+        || (matches!(&q.fields, Fields::Image { .. }) && name.starts_with("image_bvh"))
+        || matches!(&q.fields, Fields::Exp { .. })
+    {
+        return true;
     }
+    if matches!(&q.fields, Fields::Ds { .. })
+        && !name.starts_with("ds_swizzle")
+        && !name.contains("permute")
+    {
+        return true;
+    }
+    stop_on_exec
+        && q.writes
+            .iter()
+            .any(|&(r, _)| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1))
+}
+
+fn try_existing_u32(ctx: &mut LowerCtx<'_>, v: Value) -> Option<SpvId> {
+    match ctx.get(v) {
+        SVal::U32(id) => {
+            ctx.read_vals.insert(v);
+            Some(id)
+        }
+        SVal::Bool(id) => {
+            ctx.read_vals.insert(v);
+            let u32_ty = ctx.b.ty_u32();
+            let one = ctx.b.const_u32(1);
+            let zero = ctx.b.const_u32(0);
+            Some(ctx.b.emit_res(ctx.cur, op::SELECT, u32_ty, &[id, one, zero]))
+        }
+        SVal::Missing(_) => None,
+    }
+}
+
+fn try_existing_operand(
+    ctx: &mut LowerCtx<'_>,
+    inst: &Inst,
+    opnd: &Operand,
+) -> Option<SpvId> {
+    match *opnd {
+        Operand::Vector { reg, .. } => {
+            let v = inst.read(Reg::V(reg))?;
+            try_existing_u32(ctx, v)
+        }
+        Operand::Scalar { code, .. } => {
+            if code == NULL {
+                return Some(ctx.b.const_u32(0));
+            }
+            let v = inst.read(Reg::S(code))?;
+            try_existing_u32(ctx, v)
+        }
+        Operand::Const(c) => ctx.inline_const(c),
+        Operand::Literal(x) => Some(ctx.b.const_u32(x)),
+        Operand::Attr { .. } => None,
+    }
+}
+
+fn cur_guard(ctx: &mut LowerCtx<'_>) -> Option<SpvId> {
+    let cond = guard_bool(ctx, ctx.cur_ir, ctx.cur_inst)?;
     Some(ctx.eval_bool(cond))
 }
 

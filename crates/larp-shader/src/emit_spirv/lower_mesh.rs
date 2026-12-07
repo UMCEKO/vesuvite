@@ -406,6 +406,33 @@ fn store_mesh_dist_channel(
     Ok(())
 }
 
+fn store_mesh_vector(
+    ctx: &mut LowerCtx<'_>,
+    var: SpvId,
+    flat: SpvId,
+    comp: u8,
+    vals_u32: &[SpvId],
+) {
+    let s_ty = sig_scalar_ty(comp);
+    let vec_ty = ctx.b.ty_vec(s_ty, vals_u32.len() as u8);
+    let ptr_ty = ctx.b.ty_ptr(storage::OUTPUT, vec_ty);
+    let ptr = ctx
+        .b
+        .emit_res(ctx.cur, op::ACCESS_CHAIN, ptr_ty, &[var, flat]);
+    let typed: Vec<SpvId> = vals_u32
+        .iter()
+        .map(|&v| match s_ty {
+            ScalarTy::F32 => ctx.as_f32(v),
+            ScalarTy::I32 => ctx.as_i32(v),
+            _ => v,
+        })
+        .collect();
+    let vec_val = ctx
+        .b
+        .emit_res(ctx.cur, op::COMPOSITE_CONSTRUCT, vec_ty, &typed);
+    ctx.b.emit(ctx.cur, op::STORE, &[ptr, vec_val]);
+}
+
 fn store_mesh_channel(
     ctx: &mut LowerCtx<'_>,
     var: SpvId,
@@ -524,14 +551,27 @@ pub(super) fn lower_mesh_export(
             let merge = eff_guard.map(|g| ctx.begin_guarded(g).1);
             let var = ensure_position_var(ctx, info.max_vertices);
             let pos_el = ctx.outputs.iter().position(|o| o.kind == 3);
-            for ch in 0..4u8 {
-                let Some(v) = exp.values[usize::from(ch)] else {
-                    continue;
-                };
-                let val_u32 = ctx.u32_of(v)?;
-                store_mesh_channel(ctx, var, flat, 9, 4, ch, val_u32);
+            if let [Some(v0), Some(v1), Some(v2), Some(v3)] = exp.values {
+                let vals = [
+                    ctx.u32_of(v0)?,
+                    ctx.u32_of(v1)?,
+                    ctx.u32_of(v2)?,
+                    ctx.u32_of(v3)?,
+                ];
+                store_mesh_vector(ctx, var, flat, 9, &vals);
                 if let Some(id) = pos_el {
-                    ctx.outputs[id].usage |= 1 << ch;
+                    ctx.outputs[id].usage |= 0xF;
+                }
+            } else {
+                for ch in 0..4u8 {
+                    let Some(v) = exp.values[usize::from(ch)] else {
+                        continue;
+                    };
+                    let val_u32 = ctx.u32_of(v)?;
+                    store_mesh_channel(ctx, var, flat, 9, 4, ch, val_u32);
+                    if let Some(id) = pos_el {
+                        ctx.outputs[id].usage |= 1 << ch;
+                    }
                 }
             }
             if let Some(m) = merge {
@@ -707,7 +747,38 @@ pub(super) fn lower_mesh_export(
             let eff_guard = combine_bounds_guard(ctx, guard, flat, limit);
             let merge = eff_guard.map(|g| ctx.begin_guarded(g).1);
 
-            for (id, col, value, half) in stores {
+            let mut i = 0;
+            while i < stores.len() {
+                let (id, col, value, half) = stores[i];
+                if !primitive
+                    && half.is_none()
+                    && ctx.outputs[id].kind == 0
+                    && (2..=4).contains(&ctx.outputs[id].cols)
+                {
+                    let cols = usize::from(ctx.outputs[id].cols);
+                    if i + cols <= stores.len()
+                        && (0..cols).all(|k| {
+                            stores[i + k].0 == id
+                                && stores[i + k].1 == k as u8
+                                && stores[i + k].3.is_none()
+                        })
+                    {
+                        let mut vals = Vec::with_capacity(cols);
+                        for &(_, _, v, _) in &stores[i..i + cols] {
+                            vals.push(ctx.u32_of(v)?);
+                        }
+                        ctx.outputs[id].usage |= (1u8 << cols) - 1;
+                        let comp = ctx.outputs[id].comp;
+                        let var = ctx
+                            .io_output_vars
+                            .get(&id)
+                            .copied()
+                            .ok_or("undeclared vertex output variable")?;
+                        store_mesh_vector(ctx, var, flat, comp, &vals);
+                        i += cols;
+                        continue;
+                    }
+                }
                 let mut x = ctx.u32_of(value)?;
                 if let Some(high) = half {
                     let vec2_ty = ctx.b.ty_vec(ScalarTy::F32, 2);
@@ -724,6 +795,7 @@ pub(super) fn lower_mesh_export(
                 if !primitive && matches!(ctx.outputs[id].kind, 6 | 7) {
                     ctx.outputs[id].usage |= 1 << col;
                     store_mesh_dist_channel(ctx, id, flat, col, x)?;
+                    i += 1;
                     continue;
                 }
                 let (comp, cols, var) = if primitive {
@@ -751,6 +823,7 @@ pub(super) fn lower_mesh_export(
                     (el.comp, el.cols, var)
                 };
                 store_mesh_channel(ctx, var, flat, comp, cols, col, x);
+                i += 1;
             }
 
             if let Some(m) = merge {

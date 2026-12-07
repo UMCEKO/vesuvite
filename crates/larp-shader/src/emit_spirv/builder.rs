@@ -66,6 +66,7 @@ pub struct SpvBuilder {
     pub(super) local_vars: Vec<u32>,
     types: HashMap<TypeKey, SpvId>,
     consts: HashMap<ConstKey, SpvId>,
+    u32_consts: HashMap<SpvId, u32>,
     undefs: HashMap<SpvId, SpvId>,
     pub(super) blocks: HashMap<BlockId, BlockData>,
     defs: HashMap<SpvId, (BlockId, SpvId)>,
@@ -114,6 +115,7 @@ impl SpvBuilder {
             local_vars: Vec::new(),
             types: HashMap::new(),
             consts: HashMap::new(),
+            u32_consts: HashMap::new(),
             undefs: HashMap::new(),
             blocks: HashMap::new(),
             defs: HashMap::new(),
@@ -457,6 +459,7 @@ impl SpvBuilder {
         let id = self.alloc_id();
         push_inst(&mut self.globals, op::CONSTANT, &[ty, id, v]);
         self.consts.insert(key, id);
+        self.u32_consts.insert(id, v);
         id
     }
 
@@ -469,6 +472,7 @@ impl SpvBuilder {
         let id = self.alloc_id();
         push_inst(&mut self.globals, op::CONSTANT, &[ty, id, v as u32]);
         self.consts.insert(key, id);
+        self.u32_consts.insert(id, v as u32);
         id
     }
 
@@ -517,11 +521,7 @@ impl SpvBuilder {
     }
 
     pub fn const_u32_value(&self, id: SpvId) -> Option<u32> {
-        self.consts.iter().find_map(|(k, &cid)| match *k {
-            ConstKey::U32(v) if cid == id => Some(v),
-            ConstKey::I32(v) if cid == id => Some(v as u32),
-            _ => None,
-        })
+        self.u32_consts.get(&id).copied()
     }
 
     pub fn const_composite(&mut self, ty: SpvId, elems: &[SpvId]) -> SpvId {
@@ -551,6 +551,17 @@ impl SpvBuilder {
             &mut self.globals,
             op::VARIABLE,
             &[ptr_ty, id, storage_class],
+        );
+        self.add_interface(id);
+        id
+    }
+
+    pub(super) fn add_private_var_init(&mut self, ptr_ty: SpvId, init: SpvId) -> SpvId {
+        let id = self.alloc_id();
+        push_inst(
+            &mut self.globals,
+            op::VARIABLE,
+            &[ptr_ty, id, storage::PRIVATE, init],
         );
         self.add_interface(id);
         id
