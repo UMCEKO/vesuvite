@@ -62,6 +62,9 @@ mod breadcrumbs_zero_init;
 mod draws_queues;
 mod frames_pools;
 mod uploads_transfer;
+mod retile;
+mod lane_pairs;
+mod title_zero_copy;
 
 fn minimal_frag_spv() -> Vec<u8> {
     let words: &[u32] = &[

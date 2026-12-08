@@ -10,6 +10,7 @@ use larp_gpu_abi::{
 
 use super::device::VkDevice;
 
+mod import;
 mod manager;
 mod tlsf;
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use crate::desc::ShaderTarget;
 use crate::format::{DxgiFormat, SampleDesc};
+use crate::handles::BufferId;
 use crate::view::StaticSamplerDesc;
 
 #[repr(C)]
@@ -265,4 +266,32 @@ pub struct CardFetchPassDesc {
     pub differs_va: u64,
     pub table_va: u64,
     pub fetched_va: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ImportedRange {
+    pub buffer: BufferId,
+    pub gpu_va: u64,
+    pub len: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct RetilePassDesc {
+    pub src_va: u64,
+    pub dst_va: u64,
+    pub lut_va: u64,
+    pub element_bytes: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+    pub depth_pitch: u32,
+    pub base: u32,
+    pub slab_bytes: u32,
+    pub pitch_blocks: u32,
+    pub align_log2: u32,
+    pub block_log2: [u32; 3],
+    pub tail: [u32; 3],
+    pub thick: u32,
+    pub linear: u32,
 }

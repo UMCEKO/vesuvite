@@ -14,7 +14,7 @@ use crate::handles::{
 };
 use crate::pipeline::{
     CardComparePassDesc, CardFetchPassDesc, ComputePipelineDesc, GraphicsPipelineDesc,
-    IndirectClampParams, IndirectKind,
+    ImportedRange, IndirectClampParams, IndirectKind, RetilePassDesc,
 };
 use crate::rt::{
     AccelStructCopyMode, AccelStructInputs, AccelStructLevel, AccelStructPrebuildInfo,
@@ -199,6 +199,10 @@ pub trait HostBackend: Send + Sync + 'static {
     fn buffer_gpu_address(&self, buffer: BufferId) -> u64;
     fn buffer_mapped_ptr(&self, buffer: BufferId) -> Option<*mut u8>;
     fn buffer_desc(&self, buffer: BufferId) -> ResourceDesc;
+    fn import_host_memory(&self, _ptr: *mut u8, _len: u64) -> BackendResult<ImportedRange> {
+        Err(BackendError::Unsupported("host memory import".into()))
+    }
+    fn release_import(&self, _buffer: BufferId) {}
     fn queue_bind_sparse(
         &self,
         queue: QueueKind,
@@ -559,6 +563,9 @@ pub trait HostBackend: Send + Sync + 'static {
     );
     fn cmd_card_compare(&self, cmd: CmdListHandle, desc: &CardComparePassDesc);
     fn cmd_card_fetch(&self, cmd: CmdListHandle, desc: &CardFetchPassDesc);
+    fn cmd_retile(&self, _cmd: CmdListHandle, _desc: &RetilePassDesc) -> BackendResult<()> {
+        Err(BackendError::Unsupported("retile pass".into()))
+    }
     fn cmd_draw_depth_plane(
         &self,
         cmd: CmdListHandle,

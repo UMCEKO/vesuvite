@@ -9,12 +9,12 @@ use larp_gpu_abi::{
     DescHeapKind,
     DeviceCapabilities, DsvDesc, DxgiFormat, FenceHandle, FrameGenCaps, FrameGenCreateDesc,
     FrameGenEvalDesc, FrameGenHandle, GlobalBarrier, GraphicsPipelineDesc, HeapId, HostBackend,
-    ImageId, ImageSrvDesc, ImageUavDesc, IndexBufferView, IndirectClampParams, IndirectKind,
-    LatencyMarkerKind, LegacyBarrier, MemoryKind, MemoryPool, PipelineId,
+    ImageId, ImageSrvDesc, ImageUavDesc, ImportedRange, IndexBufferView, IndirectClampParams,
+    IndirectKind, LatencyMarkerKind, LegacyBarrier, MemoryKind, MemoryPool, PipelineId,
     PlacedSubresourceFootprint, PresentStatus, QueryKind, QueryPoolHandle, QueueKind, Rect,
-    ResourceDesc, RtInstancesPassDesc, RtPostbuildInfoKind, RtTrianglesPassDesc, RtvDesc,
-    SamplerDesc, SparseBindOp, StreamedAllocInfo, StreamedStats, SwapchainHandle, TextureBarrier,
-    TextureCopyLocation, UpscalerCaps, UpscalerCreateDesc, UpscalerEvalDesc, UpscalerHandle,
+    ResourceDesc, RetilePassDesc, RtInstancesPassDesc, RtPostbuildInfoKind, RtTrianglesPassDesc,
+    RtvDesc, SamplerDesc, SparseBindOp, StreamedAllocInfo, StreamedStats, SwapchainHandle,
+    TextureBarrier, TextureCopyLocation, UpscalerCaps, UpscalerCreateDesc, UpscalerEvalDesc, UpscalerHandle,
     VertexBufferView, VideoMemoryInfo, Viewport,
 };
 
@@ -132,6 +132,12 @@ impl HostBackend for VulkanBackend {
     }
     fn buffer_desc(&self, buffer: BufferId) -> ResourceDesc {
         self.resources.buffer_desc(buffer)
+    }
+    fn import_host_memory(&self, ptr: *mut u8, len: u64) -> BackendResult<ImportedRange> {
+        self.memory.import_host(ptr, len)
+    }
+    fn release_import(&self, buffer: BufferId) {
+        self.memory.release_import(buffer);
     }
     fn queue_bind_sparse(
         &self,
@@ -656,6 +662,9 @@ impl HostBackend for VulkanBackend {
     }
     fn cmd_card_fetch(&self, cmd: CmdListHandle, desc: &CardFetchPassDesc) {
         self.cmd.cmd_card_fetch(cmd, desc);
+    }
+    fn cmd_retile(&self, cmd: CmdListHandle, desc: &RetilePassDesc) -> BackendResult<()> {
+        self.cmd.cmd_retile(cmd, desc)
     }
     fn cmd_draw_depth_plane(
         &self,
