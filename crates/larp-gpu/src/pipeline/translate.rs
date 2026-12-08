@@ -5,14 +5,11 @@ use super::*;
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
     pub(crate) used: Vec<larp_shader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
-    /// true when its code is not known.
+    /// Whether its code can store to buffer memory ([`store_kinds`]); true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]);
-    /// true when its code is not known.
+    /// Whether it can store through raw addresses ([`store_kinds`]); true when its code is not known.
     pub(crate) stores_by_address: bool,
-    /// Whether it can store to textures through unordered access
-    /// ([`stores_images`]); true when its code is not known.
+    /// Whether it can store to textures through unordered access ([`store_kinds`]); true when not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
@@ -31,6 +28,10 @@ pub(crate) struct SpirvBytes {
     held: Mutex<Held>,
     /// Read again from the quad mask variant's cache entry.
     quad: bool,
+    /// Its shader cache entry, read again straight from there.
+    cache_path: Option<std::path::PathBuf>,
+    /// Its entry's key besides the container, so a read again by translation does not work it out anew.
+    key_meta: Option<crate::shader_cache::SpirvKeyMeta>,
 }
 
 #[cfg(target_os = "linux")]
@@ -46,42 +47,81 @@ enum Held {
 #[cfg(target_os = "linux")]
 impl SpirvBytes {
     pub(crate) fn resident(bytes: Arc<[u8]>) -> SpirvBytes {
-        SpirvBytes::new(Held::Resident(bytes), false)
+        SpirvBytes::new(Held::Resident(bytes), false, None, None)
     }
 
-    pub(crate) fn cached(bytes: Arc<[u8]>, quad: bool) -> SpirvBytes {
-        SpirvBytes::new(Held::Fresh(bytes), quad)
+    pub(crate) fn cached(
+        bytes: Arc<[u8]>,
+        quad: bool,
+        cache_path: Option<std::path::PathBuf>,
+        key_meta: Option<crate::shader_cache::SpirvKeyMeta>,
+    ) -> SpirvBytes {
+        SpirvBytes::new(Held::Fresh(bytes), quad, cache_path, key_meta)
     }
 
-    fn new(held: Held, quad: bool) -> SpirvBytes {
+    fn new(
+        held: Held,
+        quad: bool,
+        cache_path: Option<std::path::PathBuf>,
+        key_meta: Option<crate::shader_cache::SpirvKeyMeta>,
+    ) -> SpirvBytes {
         if let Held::Resident(b) | Held::Fresh(b) = &held {
             KEPT[3].fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        SpirvBytes { held: Mutex::new(held), quad }
+        SpirvBytes { held: Mutex::new(held), quad, cache_path, key_meta }
     }
 
-    /// The code, read again by `reload` (given [`Self::quad`]) once let go; in a pipeline's making it is held there.
-    pub(crate) fn get(&self, reload: impl FnOnce(bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The code, read again by `reload` (given [`Self::quad`]) once let go; kept with `keep`, else held by a making.
+    pub(crate) fn get(&self, keep: bool, reload: impl FnOnce(bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+        if let Some(b) = Self::settle(&mut self.lock(), keep) {
+            return Some(b);
+        }
+        let loaded = reload(self.quad)?;
+        let mut held = self.lock();
+        if let Some(b) = Self::settle(&mut held, keep) {
+            return Some(b);
+        }
+        *held = Held::Released(Arc::downgrade(&loaded));
+        Self::settle(&mut held, keep)
+    }
+
+    /// The code `held` still has, kept (`keep`) or held by this thread's making; none once it is gone.
+    fn settle(held: &mut Held, keep: bool) -> Option<Arc<[u8]>> {
+        use std::sync::atomic::Ordering::Relaxed;
         let bytes = match &*held {
             Held::Resident(b) => return Some(b.clone()),
             Held::Fresh(b) => b.clone(),
-            Held::Released(weak) => match weak.upgrade() {
-                Some(b) => b,
-                None => {
-                    let b = reload(self.quad)?;
-                    *held = Held::Released(Arc::downgrade(&b));
-                    b
-                }
-            },
+            Held::Released(weak) => weak.upgrade()?,
         };
-        if super::make::hold_code(&bytes)
-            && let Held::Fresh(b) = &*held
-        {
+        if keep {
+            if matches!(held, Held::Released(_)) {
+                KEPT[3].fetch_add(bytes.len() as u64, Relaxed);
+                *held = Held::Fresh(bytes.clone());
+            }
+        } else if super::make::hold_code(&bytes) && matches!(held, Held::Fresh(_)) {
+            KEPT[3].fetch_sub(bytes.len() as u64, Relaxed);
+            *held = Held::Released(Arc::downgrade(&bytes));
+        }
+        Some(bytes)
+    }
+
+    /// Lets go of `bytes` just read, held by this thread's making if there is one, so they outlive it only there.
+    fn let_go_held(&self, bytes: &Arc<[u8]>) {
+        super::make::hold_code(bytes);
+        self.let_go();
+    }
+
+    /// Lets go of code kept by [`Self::get`]: it lives on only while something else holds it.
+    pub(crate) fn let_go(&self) {
+        let mut held = self.lock();
+        if let Held::Fresh(b) = &*held {
             KEPT[3].fetch_sub(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
             *held = Held::Released(Arc::downgrade(b));
         }
-        Some(bytes)
     }
 }
 
@@ -96,27 +136,84 @@ impl Drop for SpirvBytes {
 
 #[cfg(target_os = "linux")]
 impl Translated {
-    /// Its SPIR-V (`container` is its shader's, read again from the shader cache once let go).
-    pub(crate) fn code(&self, container: &[u8]) -> Option<Arc<[u8]>> {
-        self.spirv_bytes.as_ref()?.get(|quad| reload_spirv(container, quad))
+    /// Its SPIR-V (`shader` is its own, read again from the shader cache once let go).
+    pub(crate) fn code(&self, shader: &Shader) -> Option<Arc<[u8]>> {
+        let sb = self.spirv_bytes.as_ref()?;
+        // Asked before the code's lock is taken, so the two locks never nest.
+        let keep = super::make::prewarm_keeps(shader);
+        let bytes = sb.get(keep, |quad| reload_spirv(&shader.container, quad, sb.cache_path.as_deref(), sb.key_meta))?;
+        // A job's last reference may have ended between the ask and the read, leaving the code kept unpinned.
+        if keep && !super::make::prewarm_is_pinned(shader) {
+            sb.let_go_held(&bytes);
+        }
+        Some(bytes)
+    }
+
+    /// What the quad mask variant takes over from this, the program's own translation.
+    fn reuse(&self) -> Option<Reuse> {
+        let native = crate::shader_cache::NativeMeta {
+            used: self.used.clone(),
+            stores: self.stores,
+            stores_by_address: self.stores_by_address,
+            stores_images: self.stores_images,
+            threads: self.threads,
+        };
+        Some((native, self.spirv_bytes.as_ref().and_then(|b| b.key_meta)))
     }
 }
 
-/// The SPIR-V of `container` from the shader cache, as [`translate`] made it.
+#[cfg(windows)]
+impl Translated {
+    fn reuse(&self) -> Option<Reuse> {
+        None
+    }
+}
+
+/// What a program's translation gives its quad mask variant's ([`translate`]): its native reading and key meta.
 #[cfg(target_os = "linux")]
-fn reload_spirv(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
-    let spv = if quad {
-        crate::shader_cache::spirv_shader_quad_masked(container)
-    } else {
-        crate::shader_cache::spirv_shader(container)
-    };
-    match spv {
-        Ok(spv) => Some(Arc::from(spv.spirv_bytes())),
-        Err(e) => {
-            tracing::warn!(error = %e, "shader: its SPIR-V, let go, does not read again from the shader cache");
-            None
+pub(super) type Reuse = (crate::shader_cache::NativeMeta, Option<crate::shader_cache::SpirvKeyMeta>);
+#[cfg(windows)]
+pub(super) type Reuse = std::convert::Infallible;
+
+/// Reads of let-go SPIR-V back: their count and their time in ns.
+#[cfg(target_os = "linux")]
+pub(super) static SPIRV_RELOADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(target_os = "linux")]
+impl Shader {
+    /// Lets go of the translated SPIR-V it keeps ([`SpirvBytes::let_go`]).
+    #[allow(dead_code)]
+    pub(crate) fn let_go_code(&self) {
+        for t in [self.translated.get(), self.quad.get()].into_iter().flatten().flatten() {
+            if let Some(sb) = &t.spirv_bytes {
+                sb.let_go();
+            }
         }
     }
+}
+
+/// The SPIR-V of `container` as [`translate`] made it: from its entry at `cache_path`, else the cache again.
+#[cfg(target_os = "linux")]
+fn reload_spirv(
+    container: &[u8],
+    quad: bool,
+    cache_path: Option<&std::path::Path>,
+    key_meta: Option<crate::shader_cache::SpirvKeyMeta>,
+) -> Option<Arc<[u8]>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let began = std::time::Instant::now();
+    let bytes = cache_path.and_then(crate::shader_cache::read_spirv_bytes_from_path).or_else(|| {
+        match crate::shader_cache::spirv_shader_split(container, quad, key_meta, native_meta_from_container) {
+            Ok(c) => Some(c.bytes),
+            Err(e) => {
+                tracing::warn!(error = %e, "shader: its SPIR-V, let go, does not read again from the shader cache");
+                None
+            }
+        }
+    });
+    SPIRV_RELOADS[0].fetch_add(1, Relaxed);
+    SPIRV_RELOADS[1].fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
+    bytes
 }
 
 impl Shader {
@@ -141,7 +238,7 @@ impl Shader {
                     return Some(t);
                 }
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, false, None);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -268,22 +365,25 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let plain = self.translated()?;
+                if plain.replaced {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, plain.reuse());
                 drop(zone);
                 match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::TRACE))
+                            && depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -402,66 +502,93 @@ pub(super) fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<
     Some(native_half(host, programs))
 }
 
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-pub(super) fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+/// The console programs of `container`; none for the PC layout.
+fn programs_of(container: &[u8]) -> Result<Vec<larp_shader::NativeProgram>, String> {
     use larp_shader::{Container, FourCC};
-    // The translation depends on it (a view index past a capped heap).
-    crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    #[cfg(windows)]
-    {
-        let host = if quad_masked {
-            crate::shader_cache::host_shader_quad_masked(container)?
-        } else {
-            crate::shader_cache::host_shader(container)?
-        };
-        Ok(native_half(host, programs))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut spv = if quad_masked {
-            crate::shader_cache::spirv_shader_quad_masked(container)?
-        } else {
-            crate::shader_cache::spirv_shader(container)?
-        };
-        let host = spv.to_host_shader();
-        let bytes: Arc<[u8]> = Arc::from(spv.spirv_bytes());
-        spv.spirv = Vec::new();
-        // A cached translation always counts a hit or a miss, so none means there is no shader cache.
-        let cached = crate::shader_cache::counts() != (0, 0);
-        let mut t = native_half(host, programs);
-        t.spirv = Some(Arc::new(spv));
-        t.spirv_bytes =
-            Some(if cached { SpirvBytes::cached(bytes, quad_masked) } else { SpirvBytes::resident(bytes) });
-        Ok(t)
+    match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
     }
 }
 
-/// [`Translated`] of `host` and the console programs of its container.
-pub(super) fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+/// The translation of `container`, or with `quad_masked` its quad mask variant
+/// (`larp_shader::emit::translate_quad_masked`).
+#[cfg(windows)]
+pub(super) fn translate(container: &[u8], quad_masked: bool, _reused: Option<Reuse>) -> Result<Translated, String> {
+    // The translation depends on it (a view index past a capped heap).
+    crate::descriptor::host::probe_view_limit();
+    let programs = programs_of(container)?;
+    let host = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked(container)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
+    Ok(native_half(host, programs))
+}
+
+/// [`translate`] on Linux: the console programs are read only when the shader cache has no entry for it.
+#[cfg(target_os = "linux")]
+pub(super) fn translate(container: &[u8], quad_masked: bool, reused: Option<Reuse>) -> Result<Translated, String> {
+    // The translation depends on it (a view index past a capped heap).
+    crate::descriptor::host::probe_view_limit();
+    let (reused_native, key_meta) = match reused {
+        Some((native, key_meta)) => (Some(native), key_meta),
+        None => (None, None),
+    };
+    let crate::shader_cache::CachedSpirv { shader, bytes, native, cache_path, key_meta } =
+        crate::shader_cache::spirv_shader_split(container, quad_masked, key_meta, |c| match &reused_native {
+            Some(native) => Ok(native.clone()),
+            None => native_meta_from_container(c),
+        })?;
+    let spirv_bytes = if cache_path.is_some() {
+        SpirvBytes::cached(bytes, quad_masked, cache_path, key_meta)
+    } else {
+        SpirvBytes::resident(bytes)
+    };
+    Ok(Translated {
+        host: shader.to_host_shader(),
+        used: native.used,
+        stores: native.stores,
+        stores_by_address: native.stores_by_address,
+        stores_images: native.stores_images,
+        threads: native.threads,
+        replaced: false,
+        spirv: Some(Arc::new(shader)),
+        spirv_bytes: Some(spirv_bytes),
+    })
+}
+
+/// What the pipeline reads of the console programs of `container`, each decoded once.
+#[cfg(target_os = "linux")]
+pub(super) fn native_meta_from_container(container: &[u8]) -> Result<crate::shader_cache::NativeMeta, String> {
+    let (used, [stores, stores_by_address, stores_images], threads) = native_parts(programs_of(container)?);
+    Ok(crate::shader_cache::NativeMeta { used, stores, stores_by_address, stores_images, threads })
+}
+
+/// The resources read, [`store_kinds`] (all true with no programs) and thread-group size of console programs.
+fn native_parts(programs: Vec<larp_shader::NativeProgram>) -> (Vec<larp_shader::UsedResource>, [bool; 3], Option<[u32; 3]>) {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let kinds = if programs.is_empty() {
+        [true; 3]
+    } else {
+        programs.iter().map(store_kinds).fold([false; 3], |a, k| std::array::from_fn(|i| a[i] || k[i]))
+    };
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
     let used = programs
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
         .map(|p| p.used)
         .unwrap_or_default();
+    (used, kinds, threads)
+}
+
+/// [`Translated`] of `host` and the console programs of its container.
+pub(super) fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+    let (used, [stores, stores_by_address, stores_images], threads) = native_parts(programs);
     Translated {
         host,
         used,
@@ -502,67 +629,35 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-pub(super) fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Whether a console program, decoded once, can store to buffers, by raw address and to images (unknown code: all).
+fn store_kinds(program: &larp_shader::NativeProgram) -> [bool; 3] {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return [true; 3];
     };
-    code.iter().any(|i| {
+    let mut kinds = [false; 3];
+    for i in &code {
         let name = i.name();
+        let store = || name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"));
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-pub(super) fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-pub(super) fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            Encoding::Mubuf | Encoding::Mtbuf => kinds[0] |= store(),
+            Encoding::Smem | Encoding::Flat | Encoding::Global | Encoding::Sop1 => {
+                let writes = if matches!(i.encoding, Encoding::Sop1) {
+                    name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                } else {
+                    store()
+                };
+                kinds[0] |= writes;
+                kinds[1] |= writes;
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Mimg => kinds[2] |= name.is_none_or(|n| n.contains("store") || n.contains("atomic")),
+            _ => {}
         }
-    })
+        if kinds == [true; 3] {
+            break;
+        }
+    }
+    kinds
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -590,13 +685,13 @@ mod spirv_bytes_tests {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let before = KEPT[3].load(Relaxed);
         let original = code(1);
-        let bytes = SpirvBytes::cached(original.clone(), false);
+        let bytes = SpirvBytes::cached(original.clone(), false, None, None);
         assert_eq!(KEPT[3].load(Relaxed), before + 64);
-        assert_eq!(bytes.get(|_| unreachable!()).as_deref(), Some(&original[..]));
+        assert_eq!(bytes.get(false, |_| unreachable!()).as_deref(), Some(&original[..]));
         assert_eq!(KEPT[3].load(Relaxed), before + 64, "read outside a making: still kept");
         drop(original);
         let hold = CodeHold::begin();
-        let held = bytes.get(|_| unreachable!()).unwrap();
+        let held = bytes.get(false, |_| unreachable!()).unwrap();
         assert_eq!(KEPT[3].load(Relaxed), before, "the making holds it, the table no longer counts it");
         let weak = weak_of(&bytes);
         drop(held);
@@ -610,25 +705,25 @@ mod spirv_bytes_tests {
     #[test]
     fn let_go_code_reads_again_identically() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = SpirvBytes::cached(code(2), true);
+        let bytes = SpirvBytes::cached(code(2), true, None, None);
         {
             let _hold = CodeHold::begin();
-            bytes.get(|_| unreachable!()).unwrap();
+            bytes.get(false, |_| unreachable!()).unwrap();
         }
         assert!(weak_of(&bytes).upgrade().is_none());
         let mut reloads = Vec::new();
         let hold = CodeHold::begin();
-        let again = bytes.get(|quad| {
+        let again = bytes.get(false, |quad| {
             reloads.push(quad);
             Some(code(2))
         });
         assert_eq!(again.as_deref(), Some(&code(2)[..]));
         assert_eq!(reloads, [true], "read again once, from the quad mask variant's entry");
-        assert_eq!(bytes.get(|_| unreachable!()).as_deref(), Some(&code(2)[..]), "held: not read again");
+        assert_eq!(bytes.get(false, |_| unreachable!()).as_deref(), Some(&code(2)[..]), "held: not read again");
         drop(again);
         drop(hold);
         assert!(weak_of(&bytes).upgrade().is_none());
-        assert!(bytes.get(|_| None).is_none(), "a failed read gives no code");
+        assert!(bytes.get(false, |_| None).is_none(), "a failed read gives no code");
     }
 
     #[test]
@@ -638,7 +733,7 @@ mod spirv_bytes_tests {
         let bytes = SpirvBytes::resident(code(3));
         {
             let _hold = CodeHold::begin();
-            assert_eq!(bytes.get(|_| unreachable!()).as_deref(), Some(&code(3)[..]));
+            assert_eq!(bytes.get(false, |_| unreachable!()).as_deref(), Some(&code(3)[..]));
         }
         assert!(weak_of(&bytes).upgrade().is_some());
         assert_eq!(KEPT[3].load(Relaxed), before + 64);
@@ -649,9 +744,9 @@ mod spirv_bytes_tests {
     #[test]
     fn nested_holds_keep_the_outer_making_s_code() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = SpirvBytes::cached(code(4), false);
+        let bytes = SpirvBytes::cached(code(4), false, None, None);
         let outer = CodeHold::begin();
-        bytes.get(|_| unreachable!()).unwrap();
+        bytes.get(false, |_| unreachable!()).unwrap();
         drop(CodeHold::begin());
         assert!(weak_of(&bytes).upgrade().is_some());
         drop(outer);
@@ -660,7 +755,155 @@ mod spirv_bytes_tests {
 
     #[test]
     fn without_a_shader_cache_a_reload_fails_gracefully() {
-        assert!(reload_spirv(b"not a shader container", false).is_none());
-        assert!(reload_spirv(b"not a shader container", true).is_none());
+        assert!(reload_spirv(b"not a shader container", false, None, None).is_none());
+        assert!(reload_spirv(b"not a shader container", true, None, None).is_none());
+    }
+
+    #[test]
+    fn kept_code_outlives_the_making_until_let_go() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = KEPT[3].load(Relaxed);
+        let bytes = SpirvBytes::cached(code(5), false, None, None);
+        let hold = CodeHold::begin();
+        let got = bytes.get(true, |_| unreachable!()).unwrap();
+        assert!(matches!(*bytes.held.lock().unwrap(), Held::Fresh(_)), "kept: still fresh in a making");
+        assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        drop(hold);
+        let weak = weak_of(&bytes);
+        bytes.let_go();
+        assert!(matches!(*bytes.held.lock().unwrap(), Held::Released(_)));
+        assert_eq!(KEPT[3].load(Relaxed), before, "let go: no longer counted");
+        assert!(weak.upgrade().is_some(), "alive while its reader holds it");
+        drop(got);
+        assert!(weak.upgrade().is_none(), "gone once nothing holds it");
+        bytes.let_go();
+        drop(bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before);
+    }
+
+    #[test]
+    fn kept_reads_repin_the_code_and_let_go_balances() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = SpirvBytes::cached(code(6), true, None, None);
+        let before = KEPT[3].load(Relaxed) - 64;
+        {
+            let _hold = CodeHold::begin();
+            bytes.get(false, |_| unreachable!()).unwrap();
+            assert_eq!(KEPT[3].load(Relaxed), before);
+            bytes.get(true, |_| unreachable!()).unwrap();
+            assert!(matches!(*bytes.held.lock().unwrap(), Held::Fresh(_)), "still held: kept again, not read");
+            assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        }
+        bytes.let_go();
+        assert_eq!(KEPT[3].load(Relaxed), before);
+        assert!(weak_of(&bytes).upgrade().is_none());
+        let mut reloads = Vec::new();
+        let again = bytes.get(true, |quad| {
+            reloads.push(quad);
+            Some(code(6))
+        });
+        assert_eq!(again.as_deref(), Some(&code(6)[..]));
+        assert_eq!(reloads, [true]);
+        assert!(matches!(*bytes.held.lock().unwrap(), Held::Fresh(_)), "read again and kept");
+        assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        drop(again);
+        assert_eq!(bytes.get(true, |_| unreachable!()).as_deref(), Some(&code(6)[..]), "kept: not read again");
+        bytes.let_go();
+        assert_eq!(KEPT[3].load(Relaxed), before, "balanced");
+        assert!(weak_of(&bytes).upgrade().is_none());
+        drop(bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before);
+    }
+
+    #[test]
+    fn kept_read_found_unpinned_is_let_go_into_the_making() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = KEPT[3].load(Relaxed);
+        let sb = SpirvBytes::cached(code(8), false, None, None);
+        let hold = CodeHold::begin();
+        let bytes = sb.get(true, |_| unreachable!()).unwrap();
+        assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        sb.let_go_held(&bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before, "no longer counted once found unpinned");
+        let weak = weak_of(&sb);
+        drop(bytes);
+        assert!(weak.upgrade().is_some(), "held by the making until it ends");
+        sb.let_go_held(&weak.upgrade().unwrap());
+        assert_eq!(KEPT[3].load(Relaxed), before, "a second let go changes nothing");
+        drop(hold);
+        assert!(weak.upgrade().is_none(), "dies once the making ends");
+        drop(sb);
+        assert_eq!(KEPT[3].load(Relaxed), before);
+    }
+
+    #[test]
+    fn resident_code_is_untouched_by_let_go() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = KEPT[3].load(Relaxed);
+        let bytes = SpirvBytes::resident(code(7));
+        bytes.let_go();
+        assert!(matches!(*bytes.held.lock().unwrap(), Held::Resident(_)));
+        assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        assert_eq!(bytes.get(true, |_| unreachable!()).as_deref(), Some(&code(7)[..]));
+        assert_eq!(bytes.get(false, |_| unreachable!()).as_deref(), Some(&code(7)[..]));
+        drop(bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before);
+    }
+}
+
+#[cfg(test)]
+mod store_kinds_tests {
+    use super::*;
+    use larp_shader::{HwStage, NativeProgram, native::StageIo};
+
+    fn program(code: Vec<u8>) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code,
+        }
+    }
+
+    fn host() -> larp_shader::emit::HostShader {
+        larp_shader::emit::HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn end_only() -> NativeProgram {
+        program(0xbf81_0000u32.to_le_bytes().to_vec())
+    }
+
+    #[test]
+    fn code_that_does_not_decode_can_store_anywhere() {
+        assert_eq!(store_kinds(&program(vec![0; 3])), [true; 3]);
+        assert_eq!(store_kinds(&end_only()), [false; 3], "s_endpgm alone stores nothing");
+    }
+
+    #[test]
+    fn no_programs_can_store_anywhere() {
+        let t = native_half(host(), Vec::new());
+        assert!(t.stores && t.stores_by_address && t.stores_images);
+        let t = native_half(host(), vec![end_only()]);
+        assert!(!t.stores && !t.stores_by_address && !t.stores_images);
+        let t = native_half(host(), vec![end_only(), program(vec![0; 3])]);
+        assert!(t.stores && t.stores_by_address && t.stores_images, "any program's kinds count");
     }
 }

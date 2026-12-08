@@ -288,7 +288,7 @@ pub(super) fn spirv_bytecode(
         let heap_limit = larp_shader::emit::view_heap_limit();
         let title_limit = larp_shader::emit::view_title_limit();
         let heap_view_slot = larp_shader::emit::heap_view_slot();
-        let raw = translated.code(&shader.container)?;
+        let raw = translated.code(shader)?;
         let bytes = if heap_limit != 0 && heap_limit != 999_999 && raw.len() >= 20 && raw.len() % 4 == 0 {
             let words = spirv_words(&raw);
             let patched = crate::shader_replace::patch_replaced_spirv_heap_limits(
@@ -297,7 +297,7 @@ pub(super) fn spirv_bytecode(
                 title_limit,
                 heap_limit,
             );
-            if patched != words {
+            if patched[..] != *words {
                 static LOGGED: std::sync::Once = std::sync::Once::new();
                 LOGGED.call_once(|| {
                     tracing::info!(
@@ -325,7 +325,7 @@ pub(super) fn spirv_bytecode(
         ));
     }
     let spv = translated.spirv.as_ref()?.clone();
-    let bytes = translated.code(&shader.container)?;
+    let bytes = translated.code(shader)?;
     Some((
         larp_gpu_abi::ShaderBytecode {
             target: larp_gpu_abi::ShaderTarget::Spirv,
@@ -338,10 +338,17 @@ pub(super) fn spirv_bytecode(
     ))
 }
 
-/// SPIR-V words of little-endian `bytes`.
+/// SPIR-V words of little-endian `bytes`, borrowed in place when aligned on a little-endian host.
 #[cfg(target_os = "linux")]
-pub(super) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+pub(super) fn spirv_words(bytes: &[u8]) -> std::borrow::Cow<'_, [u32]> {
+    if cfg!(target_endian = "little") {
+        // SAFETY: every bit pattern is a valid u32 and align_to only reinterprets the aligned middle.
+        let (prefix, words, suffix) = unsafe { bytes.align_to::<u32>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            return std::borrow::Cow::Borrowed(words);
+        }
+    }
+    std::borrow::Cow::Owned(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
 #[cfg(target_os = "linux")]
@@ -528,7 +535,7 @@ pub(super) fn build_stage_meta(
             .or_else(|| translated.threads.filter(|&w| w[0] > 0 && w[1] > 0 && w[2] > 0))
             .or_else(|| {
                 compute
-                    .then(|| translated.code(&shader.container))
+                    .then(|| translated.code(shader))
                     .flatten()
                     .and_then(|bytes| parse_spirv_local_size(&bytes))
             }),
@@ -564,6 +571,7 @@ pub(crate) struct WarmPreRastKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct WarmFragKey {
     pub(crate) ps_hash: Option<String>,
+    pub(crate) producer: Option<String>,
     pub(crate) ps_from_stage0: bool,
     pub(crate) quad: bool,
     pub(crate) dsv_format_raw: u32,
@@ -619,26 +627,72 @@ pub(crate) fn warm_stage_keys(
     };
     let sample_count = g.samples.count.max(1);
     let raw_mask = if quad { u32::MAX } else { g.sample_mask };
-    let mask_bits = if sample_count >= 32 { u32::MAX } else { (1u32 << sample_count) - 1 };
-    let (ps_hash, ps_from_stage0) = match ps {
-        Some(p) => (Some(p.hash.clone()), false),
-        None if quad => (Some(first_shader.hash.clone()), true),
-        None => (None, false),
+    let (ps_hash, producer, ps_from_stage0) = match ps {
+        Some(p) => (Some(p.hash.clone()), Some(first_shader.hash.clone()), false),
+        None if quad => (Some(first_shader.hash.clone()), None, true),
+        None => (None, None, false),
     };
     let frag = WarmFragKey {
         ps_hash,
+        producer,
         ps_from_stage0,
         quad,
         dsv_format_raw: g.depth_format.0,
         sample_count,
-        sample_mask: raw_mask & mask_bits,
+        sample_mask: normalized_sample_mask(raw_mask, sample_count),
         alpha_to_coverage: g.blend.alpha_to_coverage_enable != 0,
     };
     Some((pre_rast, frag))
 }
 
+/// `mask` limited to the bits of `sample_count` samples, as the backend's fragment library key keeps it.
 #[cfg(target_os = "linux")]
-pub(super) fn stages_already_warmed(pre_rast: &WarmPreRastKey, frag: &WarmFragKey) -> bool {
+pub(super) fn normalized_sample_mask(mask: u32, sample_count: u32) -> u32 {
+    mask & if sample_count >= 32 { u32::MAX } else { (1u32 << sample_count) - 1 }
+}
+
+#[cfg(target_os = "linux")]
+type FpMap<K> = std::sync::RwLock<std::collections::HashMap<K, [u8; 16]>>;
+
+#[cfg(target_os = "linux")]
+static PRE_FPS: std::sync::OnceLock<FpMap<WarmPreRastKey>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static FRAG_FPS: std::sync::OnceLock<FpMap<WarmFragKey>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn fp_map<K>(cell: &'static std::sync::OnceLock<FpMap<K>>) -> &'static FpMap<K> {
+    cell.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// The recorded pre-rasterization and fragment library fingerprints of `pre` and `frag`, when both are known.
+#[cfg(target_os = "linux")]
+pub(super) fn lib_fps(pre: &WarmPreRastKey, frag: &WarmFragKey) -> Option<([u8; 16], [u8; 16])> {
+    let a = *fp_map(&PRE_FPS).read().unwrap_or_else(|e| e.into_inner()).get(pre)?;
+    let b = *fp_map(&FRAG_FPS).read().unwrap_or_else(|e| e.into_inner()).get(frag)?;
+    Some((a, b))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn record_lib_fps(
+    pre: Option<&WarmPreRastKey>,
+    frag: &WarmFragKey,
+    pre_fp: Option<[u8; 16]>,
+    frag_fp: [u8; 16],
+) {
+    fn record<K: Clone + Eq + std::hash::Hash>(map: &FpMap<K>, key: &K, fp: [u8; 16]) {
+        if map.read().unwrap_or_else(|e| e.into_inner()).get(key) != Some(&fp) {
+            map.write().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), fp);
+        }
+    }
+    if let (Some(key), Some(fp)) = (pre, pre_fp) {
+        record(fp_map(&PRE_FPS), key, fp);
+    }
+    record(fp_map(&FRAG_FPS), frag, frag_fp);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stages_already_warmed(pre_rast: &WarmPreRastKey, frag: &WarmFragKey) -> bool {
     let pre_ok = warmed_pre_rast().read().unwrap_or_else(|e| e.into_inner()).contains(pre_rast);
     pre_ok && warmed_frag().read().unwrap_or_else(|e| e.into_inner()).contains(frag)
 }
@@ -654,5 +708,76 @@ pub(super) fn record_warmed_stages(pre_rast: Option<WarmPreRastKey>, frag: WarmF
     let set = warmed_frag();
     if !set.read().unwrap_or_else(|e| e.into_inner()).contains(&frag) {
         set.write().unwrap_or_else(|e| e.into_inner()).insert(frag);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod lib_fp_tests {
+    use std::borrow::Cow;
+    use std::sync::{Arc, OnceLock};
+
+    use super::{GraphicsState, Shader, lib_fps, record_lib_fps, spirv_words, warm_stage_keys};
+
+    fn shader(stage: &'static str, hash: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn frag_key_producer_tracks_the_linked_stage0() {
+        let g = GraphicsState::default();
+        let vs1 = shader("vertex", "lib_fp_vs_1");
+        let vs2 = shader("vertex", "lib_fp_vs_2");
+        let ps = shader("pixel", "lib_fp_ps");
+        let (_, f1) = warm_stage_keys(&[vs1.clone(), ps.clone()], &g, false).unwrap();
+        let (_, f2) = warm_stage_keys(&[vs2.clone(), ps.clone()], &g, false).unwrap();
+        assert_ne!(f1, f2);
+        assert_eq!(f1.producer.as_deref(), Some("lib_fp_vs_1"));
+        let (_, depth_only) = warm_stage_keys(std::slice::from_ref(&vs1), &g, false).unwrap();
+        assert_eq!(depth_only.producer, None);
+        let (_, quad_only) = warm_stage_keys(std::slice::from_ref(&vs1), &g, true).unwrap();
+        assert!(quad_only.ps_from_stage0);
+        assert_eq!(quad_only.producer, None);
+    }
+
+    #[test]
+    fn lib_fps_round_trip() {
+        let g = GraphicsState::default();
+        let vs = shader("vertex", "lib_fp_rt_vs");
+        let ps = shader("pixel", "lib_fp_rt_ps");
+        let (pre, frag) = warm_stage_keys(&[vs, ps], &g, false).unwrap();
+        assert_eq!(lib_fps(&pre, &frag), None);
+        record_lib_fps(None, &frag, None, [2; 16]);
+        assert_eq!(lib_fps(&pre, &frag), None);
+        record_lib_fps(Some(&pre), &frag, Some([1; 16]), [2; 16]);
+        assert_eq!(lib_fps(&pre, &frag), Some(([1; 16], [2; 16])));
+        record_lib_fps(Some(&pre), &frag, None, [3; 16]);
+        assert_eq!(lib_fps(&pre, &frag), Some(([1; 16], [3; 16])));
+    }
+
+    #[test]
+    fn spirv_words_borrows_aligned_and_copies_misaligned() {
+        let words: Vec<u32> = vec![0x0723_0203, 0x0001_0500, 7, 0xdead_beef, 0];
+        let mut backing: Vec<u32> = vec![0; words.len() + 2];
+        let raw = words_as_bytes(&mut backing);
+        let le: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        raw[..le.len()].copy_from_slice(&le);
+        let aligned = spirv_words(&raw[..le.len()]);
+        assert!(matches!(aligned, Cow::Borrowed(_)));
+        assert_eq!(&*aligned, &words[..]);
+        raw[1..1 + le.len()].copy_from_slice(&le);
+        let misaligned = spirv_words(&raw[1..1 + le.len()]);
+        assert!(matches!(misaligned, Cow::Owned(_)));
+        assert_eq!(&*misaligned, &words[..]);
+    }
+
+    fn words_as_bytes(words: &mut [u32]) -> &mut [u8] {
+        // SAFETY: u8 has no alignment or validity requirements and the length covers exactly the words.
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 4) }
     }
 }

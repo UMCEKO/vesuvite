@@ -125,23 +125,133 @@ fn order_listed_for_warm_partitions_and_preserves_all_jobs() {
     actual_keys.sort();
     assert_eq!(actual_keys, expected_keys);
 
-    assert_eq!(unique_len, 6);
+    assert_eq!(unique_len, 7);
     let pos = |p: &Arc<Pending>| ordered.iter().position(|x| Arc::ptr_eq(x, p)).unwrap();
-    let gfx_unique_max = [pos(&g1), pos(&g1_quad), pos(&g2), pos(&rect1), pos(&rect2)]
+    let gfx_unique_max = [pos(&g1), pos(&g1_quad), pos(&g2), pos(&g3_cross_dup), pos(&rect1), pos(&rect2)]
         .into_iter()
         .max()
         .unwrap();
-    let gfx_dup_min = [pos(&g1_dup), pos(&g1_dup_quad), pos(&g3_cross_dup)]
-        .into_iter()
-        .min()
-        .unwrap();
-    let gfx_dup_max = [pos(&g1_dup), pos(&g1_dup_quad), pos(&g3_cross_dup)]
-        .into_iter()
-        .max()
-        .unwrap();
+    let gfx_dup_min = [pos(&g1_dup), pos(&g1_dup_quad)].into_iter().min().unwrap();
+    let gfx_dup_max = [pos(&g1_dup), pos(&g1_dup_quad)].into_iter().max().unwrap();
     assert!(gfx_unique_max < gfx_dup_min);
     assert!(gfx_dup_max < pos(&c1));
     assert!(pos(&c1) < pos(&c1_dup));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_unique_graphics_jobs_are_stage_jobs() {
+    let [vs1, vs2] = [test_shader("vertex", "vs_s1"), test_shader("vertex", "vs_s2")];
+    let [ps1, ps2] = [test_shader("pixel", "ps_s1"), test_shader("pixel", "ps_s2")];
+    let cs = test_shader("compute", "cs_s1");
+    let g1 = test_gfx(&vs1, Some(&ps1), 1, 3);
+    let g1_dup = test_gfx(&vs1, Some(&ps1), 2, 3);
+    let g2 = test_gfx(&vs2, Some(&ps2), 1, 3);
+    let c1 = Arc::new(Pending::new(vec![cs.clone()], None));
+    let c1_dup = Arc::new(Pending::new(vec![cs], None));
+    let (ordered, _) = order_listed_with_hot(vec![g1.clone(), g1_dup.clone(), g2.clone(), c1.clone(), c1_dup.clone()], &HashSet::new());
+    assert_eq!(ordered.len(), 5);
+    let stage = |p: &Arc<Pending>| p.stage_job.load(Ordering::Relaxed);
+    assert!(stage(&g1) && stage(&g2));
+    assert!(!stage(&g1_dup));
+    assert!(!stage(&c1) && !stage(&c1_dup));
+}
+
+#[cfg(target_os = "linux")]
+fn prewarm_count(s: &Arc<Shader>) -> Option<u32> {
+    with_prewarm_code(|c| c.refs.get(&(Arc::as_ptr(s) as usize)).map(|(n, _)| *n))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prewarm_code_keeps_a_shared_shader_until_its_last_job_gives_it_back() {
+    let vs = test_shader("vertex", "vs_p1");
+    let [ps1, ps2] = [test_shader("pixel", "ps_p1"), test_shader("pixel", "ps_p2")];
+    let ptr = |s: &Arc<Shader>| Arc::as_ptr(s) as usize;
+    let mut code = PrewarmCode::default();
+    let a = [vs.clone(), ps1.clone()];
+    let b = [vs.clone(), ps2.clone()];
+    code.add_refs(&a);
+    code.add_refs(&b);
+    assert!(code.keeps(ptr(&vs), 0, 100));
+    let gone = code.dec_refs(&a);
+    assert_eq!(gone.len(), 1);
+    assert!(Arc::ptr_eq(&gone[0], &ps1));
+    assert!(code.keeps(ptr(&vs), 0, 100), "still referenced by the second job");
+    assert!(!code.keeps(ptr(&ps1), 0, 100));
+    let gone = code.dec_refs(&b);
+    assert_eq!(gone.len(), 2);
+    assert!(!code.keeps(ptr(&vs), 0, 100));
+    assert!(code.refs.is_empty());
+    assert!(code.dec_refs(&b).is_empty(), "nothing left to give back");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prewarm_code_budget_refuses_at_its_limit_and_tracks_the_peak() {
+    let vs = test_shader("vertex", "vs_b1");
+    let ptr = Arc::as_ptr(&vs) as usize;
+    let mut code = PrewarmCode::default();
+    assert!(!code.keeps(ptr, 10, 100), "not pinned: not kept, not refused");
+    assert_eq!((code.peak, code.refused), (0, 0));
+    code.add_refs(std::slice::from_ref(&vs));
+    assert!(code.keeps(ptr, 99, 100));
+    assert!(!code.keeps(ptr, 100, 100));
+    assert!(!code.keeps(ptr, 150, 100));
+    assert!(code.keeps(ptr, 20, 100));
+    assert_eq!((code.peak, code.refused), (150, 2));
+    assert_eq!(code.take_all().len(), 1);
+    assert!(code.refs.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prewarm_code_budget_reads_megabytes_and_zero_disables() {
+    assert_eq!(parse_prewarm_code_budget(None), PREWARM_CODE_BUDGET_DEFAULT_MB << 20);
+    assert_eq!(parse_prewarm_code_budget(Some("garbage")), PREWARM_CODE_BUDGET_DEFAULT_MB << 20);
+    assert_eq!(parse_prewarm_code_budget(Some(" 256 ")), 256 << 20);
+    assert_eq!(parse_prewarm_code_budget(Some("0")), 0);
+    assert_eq!(parse_prewarm_code_budget(Some("18446744073709551615")), 1 << 40);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn code_refs_give_back_once_and_release_drains_the_rest() {
+    let vs = test_shader("vertex", "vs_r1");
+    let [ps1, ps2] = [test_shader("pixel", "ps_r1"), test_shader("pixel", "ps_r2")];
+    let j1 = test_gfx(&vs, Some(&ps1), 1, 3);
+    let j2 = test_gfx(&vs, Some(&ps2), 1, 3);
+    for j in [&j1, &j2] {
+        j.code_refs.store(true, Ordering::Release);
+        with_prewarm_code(|c| c.add_refs(&j.shaders));
+    }
+    assert_eq!(prewarm_count(&vs), Some(2));
+    drop(CodeRefs(&j1));
+    drop(CodeRefs(&j1));
+    assert_eq!(prewarm_count(&vs), Some(1), "a second end of the same making gives nothing back");
+    assert_eq!(prewarm_count(&ps1), None);
+    assert_eq!(prewarm_count(&ps2), Some(1));
+    release_prewarm_code();
+    assert_eq!(prewarm_count(&vs), None);
+    assert_eq!(prewarm_count(&ps2), None);
+    drop(CodeRefs(&j2));
+    assert!(!j2.code_refs.load(Ordering::Acquire));
+    assert_eq!(prewarm_count(&vs), None, "given back after the release: no underflow, nothing re-added");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn graphics_prewarm_step_covers_every_residency_and_verdict() {
+    use super::super::blobs::WarmCheck;
+    use GraphicsPrewarmStep::*;
+    let verdicts = [None, Some(WarmCheck::Trusted), Some(WarmCheck::Verified), Some(WarmCheck::Compile)];
+    for v in verdicts {
+        assert_eq!(graphics_prewarm_step(true, v), FastPath, "{v:?}");
+    }
+    assert_eq!(graphics_prewarm_step(false, Some(WarmCheck::Trusted)), Probe);
+    assert_eq!(graphics_prewarm_step(false, Some(WarmCheck::Verified)), Probe);
+    assert_eq!(graphics_prewarm_step(false, Some(WarmCheck::Compile)), Compile);
+    assert_eq!(graphics_prewarm_step(false, None), Compile);
 }
 
 #[cfg(target_os = "linux")]

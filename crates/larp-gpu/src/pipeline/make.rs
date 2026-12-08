@@ -66,6 +66,12 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// A unique graphics prewarm job ([`order_listed_with_hot`]), whose shaders' code is pinned once queued.
+    #[cfg(target_os = "linux")]
+    stage_job: AtomicBool,
+    /// Its shaders hold a reference in [`PREWARM_CODE`], given back once by [`CodeRefs`].
+    #[cfg(target_os = "linux")]
+    code_refs: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -89,6 +95,10 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            #[cfg(target_os = "linux")]
+            stage_job: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            code_refs: AtomicBool::new(false),
         }
     }
 
@@ -108,6 +118,10 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            #[cfg(target_os = "linux")]
+            stage_job: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            code_refs: AtomicBool::new(false),
         }
     }
 
@@ -126,6 +140,8 @@ impl Pending {
     fn make(&self) {
         #[cfg(target_os = "linux")]
         let _code = CodeHold::begin();
+        #[cfg(target_os = "linux")]
+        let _refs = CodeRefs(self);
         if self.made.get().is_some() {
             return;
         }
@@ -179,6 +195,7 @@ impl Pending {
         #[cfg(target_os = "linux")]
         if self.asked.load(Ordering::Relaxed) == u64::MAX {
             use super::blobs::{CompileScopeGuard, Probe, WarmCheck};
+            use super::host::WarmOutcome;
             use larp_gpu_abi::pipeline::CompileScope;
             if compute {
                 let verdict = super::blobs::linux_warm_check(&self.key, || {
@@ -216,30 +233,49 @@ impl Pending {
                     Some(base) => base.graphics.as_deref(),
                 };
                 let quad = self.base.is_some();
+                let keys = graphics.and_then(|g| super::host::warm_stage_keys(&self.shaders, g, quad));
+                let resident = keys.as_ref().is_some_and(|(pre, frag)| super::host::stages_already_warmed(pre, frag));
                 let mut fp = None;
-                let verdict = super::blobs::linux_warm_check(&self.key, || {
-                    fp = HostPipeline::warm_fingerprint(&self.shaders, graphics, quad);
-                    fp
-                });
-                let compile = || {
-                    if HostPipeline::warm_graphics(&self.shaders, graphics, quad) {
-                        let fp = fp.or_else(|| HostPipeline::warm_fingerprint(&self.shaders, graphics, quad));
+                let verdict = if resident {
+                    None
+                } else {
+                    Some(super::blobs::linux_warm_check(&self.key, || {
+                        fp = HostPipeline::warm_fingerprint(&self.shaders, graphics, quad);
+                        fp
+                    }))
+                };
+                let compile = || match HostPipeline::warm_graphics(&self.shaders, graphics, quad) {
+                    WarmOutcome::Warmed(wfp) => {
+                        super::blobs::linux_count_warm_compiled();
+                        let fp = wfp.or(fp).or_else(|| HostPipeline::warm_fingerprint(&self.shaders, graphics, quad));
                         super::blobs::linux_note_key_warmed_fp(&self.key, fp);
                     }
+                    WarmOutcome::Resident => {
+                        let rfp = keys.as_ref().and_then(|(p, f)| HostPipeline::resident_fingerprint(p, f)).or(fp);
+                        super::blobs::linux_note_key_warmed_fp(&self.key, rfp);
+                    }
+                    WarmOutcome::Failed => {}
                 };
-                {
-                    let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
-                    match verdict {
-                        WarmCheck::Trusted | WarmCheck::Verified => {
-                            match super::blobs::linux_probe(|| HostPipeline::warm_graphics(&self.shaders, graphics, quad).then_some(())) {
-                                Probe::Hit(()) | Probe::Unsupported => super::blobs::linux_count_passed_over(),
-                                Probe::Miss => {
-                                    super::blobs::linux_invalidate_warmed(&self.key);
-                                    compile();
-                                }
+                match graphics_prewarm_step(resident, verdict) {
+                    GraphicsPrewarmStep::FastPath => {
+                        LIB_FAST.fetch_add(1, Ordering::Relaxed);
+                        super::blobs::linux_count_passed_over();
+                        let rfp = keys.as_ref().and_then(|(p, f)| HostPipeline::resident_fingerprint(p, f));
+                        super::blobs::linux_note_key_warmed_fp(&self.key, rfp);
+                    }
+                    GraphicsPrewarmStep::Probe => {
+                        let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
+                        match super::blobs::linux_probe(|| HostPipeline::warm_graphics(&self.shaders, graphics, quad).ok().then_some(())) {
+                            Probe::Hit(()) | Probe::Unsupported => super::blobs::linux_count_passed_over(),
+                            Probe::Miss => {
+                                super::blobs::linux_invalidate_warmed(&self.key);
+                                compile();
                             }
                         }
-                        WarmCheck::Compile => compile(),
+                    }
+                    GraphicsPrewarmStep::Compile => {
+                        let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
+                        compile();
                     }
                 }
                 if self.release_if_unasked(false) {
@@ -380,6 +416,165 @@ impl CodeHold {
 impl Drop for CodeHold {
     fn drop(&mut self) {
         HELD_CODE.set(self.0.take());
+    }
+}
+
+/// Shaders of queued unique graphics prewarm jobs, by address: how many such jobs are left, and the shader.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PrewarmCode {
+    refs: HashMap<usize, (u32, Arc<Shader>)>,
+    /// The most code bytes the shader table kept while a pinned shader was read.
+    peak: u64,
+    /// Reads of a pinned shader's code refused for the budget ([`prewarm_code_budget`]).
+    refused: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl PrewarmCode {
+    fn add_refs(&mut self, shaders: &[Arc<Shader>]) {
+        for s in shaders {
+            self.refs.entry(Arc::as_ptr(s) as usize).or_insert_with(|| (0, Arc::clone(s))).0 += 1;
+        }
+    }
+
+    /// Gives back one reference of each of `shaders`; those left with none are returned, to be let go unlocked.
+    fn dec_refs(&mut self, shaders: &[Arc<Shader>]) -> Vec<Arc<Shader>> {
+        let mut gone = Vec::new();
+        for s in shaders {
+            let ptr = Arc::as_ptr(s) as usize;
+            if let Some(entry) = self.refs.get_mut(&ptr) {
+                entry.0 -= 1;
+                if entry.0 == 0
+                    && let Some((_, s)) = self.refs.remove(&ptr)
+                {
+                    gone.push(s);
+                }
+            }
+        }
+        gone
+    }
+
+    fn keeps(&mut self, ptr: usize, kept_bytes: u64, budget_bytes: u64) -> bool {
+        if !self.refs.get(&ptr).is_some_and(|(n, _)| *n > 0) {
+            return false;
+        }
+        self.peak = self.peak.max(kept_bytes);
+        if kept_bytes < budget_bytes {
+            return true;
+        }
+        self.refused += 1;
+        false
+    }
+
+    fn take_all(&mut self) -> Vec<Arc<Shader>> {
+        self.refs.drain().map(|(_, (_, s))| s).collect()
+    }
+}
+
+/// Never held while calling `Shader::let_go_code` or reading a shader's code.
+#[cfg(target_os = "linux")]
+static PREWARM_CODE: Mutex<Option<PrewarmCode>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+const PREWARM_CODE_BUDGET_DEFAULT_MB: u64 = 1024;
+
+/// The most SPIR-V bytes `LARP_PREWARM_SPIRV_MB` lets the shader table keep for prewarm jobs; 0 pins none.
+#[cfg(target_os = "linux")]
+fn prewarm_code_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| parse_prewarm_code_budget(std::env::var("LARP_PREWARM_SPIRV_MB").ok().as_deref()))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_prewarm_code_budget(value: Option<&str>) -> u64 {
+    let mb = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(PREWARM_CODE_BUDGET_DEFAULT_MB);
+    mb.min(1 << 20) << 20
+}
+
+#[cfg(target_os = "linux")]
+fn with_prewarm_code<R>(f: impl FnOnce(&mut PrewarmCode) -> R) -> R {
+    f(PREWARM_CODE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(PrewarmCode::default))
+}
+
+/// Gives back a made job's references to its shaders' code, once whatever ends its making.
+#[cfg(target_os = "linux")]
+struct CodeRefs<'a>(&'a Pending);
+
+#[cfg(target_os = "linux")]
+impl Drop for CodeRefs<'_> {
+    fn drop(&mut self) {
+        if self.0.code_refs.swap(false, Ordering::AcqRel) {
+            let gone = with_prewarm_code(|c| c.dec_refs(&self.0.shaders));
+            for s in gone {
+                s.let_go_code();
+            }
+        }
+    }
+}
+
+/// Whether `shader`'s code is kept for a queued prewarm job's making, within [`prewarm_code_budget`].
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(super) fn prewarm_keeps(shader: &Shader) -> bool {
+    let budget = prewarm_code_budget();
+    if budget == 0 {
+        return false;
+    }
+    let kept = super::kept()[3];
+    with_prewarm_code(|c| c.keeps(shader as *const Shader as usize, kept, budget))
+}
+
+/// Whether a queued prewarm job still pins `shader`'s code; a membership check that touches no stats.
+#[cfg(target_os = "linux")]
+pub(super) fn prewarm_is_pinned(shader: &Shader) -> bool {
+    if prewarm_code_budget() == 0 {
+        return false;
+    }
+    let guard = PREWARM_CODE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|code| code.refs.contains_key(&(std::ptr::from_ref(shader) as usize)))
+}
+
+/// Lets go of all code still pinned for prewarm jobs.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(super) fn release_prewarm_code() {
+    let all = with_prewarm_code(PrewarmCode::take_all);
+    for s in all {
+        s.let_go_code();
+    }
+}
+
+/// The most code bytes kept while prewarm jobs pinned code, and the reads the budget refused.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(super) fn prewarm_code_stats() -> (u64, u64) {
+    with_prewarm_code(|c| (c.peak, c.refused))
+}
+
+/// Graphics prewarm jobs whose stage libraries were all resident already.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(super) static LIB_FAST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphicsPrewarmStep {
+    /// Its stage libraries are resident: nothing to compile or probe.
+    FastPath,
+    /// Warmed in an earlier run: probe the driver's cache.
+    Probe,
+    Compile,
+}
+
+/// What an unasked graphics prewarm does, given whether its stages are resident and the warm check's verdict.
+#[cfg(target_os = "linux")]
+fn graphics_prewarm_step(resident: bool, verdict: Option<super::blobs::WarmCheck>) -> GraphicsPrewarmStep {
+    use super::blobs::WarmCheck;
+    match (resident, verdict) {
+        (true, _) => GraphicsPrewarmStep::FastPath,
+        (false, Some(WarmCheck::Trusted | WarmCheck::Verified)) => GraphicsPrewarmStep::Probe,
+        (false, Some(WarmCheck::Compile) | None) => GraphicsPrewarmStep::Compile,
     }
 }
 
@@ -638,6 +833,7 @@ fn order_listed_with_hot(jobs: Vec<Arc<Pending>>, hot: &HashSet<String>) -> (Vec
             let new_pre = seen_pre_rast.insert(pre_key);
             let new_frag = seen_frag.insert(frag_key);
             if new_pre || new_frag {
+                p.stage_job.store(true, Ordering::Relaxed);
                 unique_gfx.push((primary, secondary, p));
             } else {
                 dupes_gfx.push(p);
@@ -688,6 +884,8 @@ fn queue_batch_with_hot(items: &[Arc<Pending>], hot: &HashSet<String>) {
         return;
     }
     let mut added = 0u64;
+    let pin = prewarm_code_budget() > 0;
+    let mut pinned: Vec<&Arc<Pending>> = Vec::new();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     for p in eligible {
         if p.warmed.load(Ordering::Relaxed) {
@@ -698,7 +896,19 @@ fn queue_batch_with_hot(items: &[Arc<Pending>], hot: &HashSet<String>) {
             && new
         {
             added += 1;
+            if pin && p.stage_job.load(Ordering::Relaxed) {
+                pinned.push(p);
+            }
         }
+    }
+    if !pinned.is_empty() {
+        // Under the queue's lock, so no worker makes one of them before its references are counted.
+        with_prewarm_code(|c| {
+            for p in pinned {
+                p.code_refs.store(true, Ordering::Release);
+                c.add_refs(&p.shaders);
+            }
+        });
     }
     if added > 0 {
         let prev = WAITING.fetch_add(added, Ordering::Relaxed);
