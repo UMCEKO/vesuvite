@@ -525,6 +525,16 @@ pub(super) fn prewarm_keeps(shader: &Shader) -> bool {
     with_prewarm_code(|c| c.keeps(shader as *const Shader as usize, kept, budget))
 }
 
+/// Whether a queued prewarm job still pins `shader`'s code; a membership check that touches no stats.
+#[cfg(target_os = "linux")]
+pub(super) fn prewarm_is_pinned(shader: &Shader) -> bool {
+    if prewarm_code_budget() == 0 {
+        return false;
+    }
+    let guard = PREWARM_CODE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().is_some_and(|code| code.refs.contains_key(&(std::ptr::from_ref(shader) as usize)))
+}
+
 /// Lets go of all code still pinned for prewarm jobs.
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

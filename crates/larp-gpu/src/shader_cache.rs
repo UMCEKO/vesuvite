@@ -34,7 +34,7 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    match Cache::open(dir) {
+    match Cache::open_deferred(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
@@ -42,10 +42,17 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// The shader cache, its journal bound to this translator's [`build`], which also keys its entries.
+fn bound_cache() -> Option<&'static Cache> {
+    let cache = CACHE.get()?;
+    cache.bind_generation(&build_hash_hex()[..32]);
+    Some(cache)
+}
+
 /// Marks the end of a generation pass in the shader cache, if there is one.
 #[allow(dead_code)]
 pub(crate) fn mark_generation_complete() {
-    if let Some(cache) = CACHE.get() {
+    if let Some(cache) = bound_cache() {
         cache.mark_generation_complete();
     }
 }
@@ -130,7 +137,7 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    match CACHE.get() {
+    match bound_cache() {
         Some(cache) => cached(
             cache,
             id,
@@ -489,7 +496,7 @@ pub(crate) fn spirv_shader_split(
         }
         .map_err(|e| e.to_string())
     };
-    let Some(cache) = CACHE.get() else {
+    let Some(cache) = bound_cache() else {
         return uncached_spirv(container, translate, &compute_native, None);
     };
     let key_meta = precomputed_meta.unwrap_or_else(|| SpirvKeyMeta {

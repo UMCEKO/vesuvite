@@ -404,7 +404,7 @@ pub(crate) enum Probe<T> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn linux_probing() -> bool {
+pub(crate) fn linux_probing() -> bool {
     PROBING.with(std::cell::Cell::get)
 }
 

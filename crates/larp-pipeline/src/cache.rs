@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,39 +44,70 @@ impl CacheKey {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
-    journal: Option<Arc<Journal>>,
+    journal: Arc<OnceLock<Journal>>,
 }
 
 impl Cache {
     /// Opens (creating) a cache at `root`, journaling this executable's keys and collecting stale entries in the background unless `LARP_SHADER_CACHE_GC=0`. Refuses locations inside the repo.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let cache = Self::open_deferred(root)?;
+        match exe_id() {
+            Ok(id) => cache.bind_generation(&id),
+            Err(e) => {
+                tracing::debug!(error = %e, "cache: no executable identity, journal and collection off")
+            }
+        }
+        Ok(cache)
+    }
+
+    /// Opens (creating) a cache at `root` with no generation yet: nothing is journaled or collected until [`Self::bind_generation`].
+    pub fn open_deferred(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        let id = match exe_id() {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::debug!(error = %e, "cache: no executable identity, journal and collection off");
-                return Ok(Cache {
-                    root,
-                    journal: None,
-                });
-            }
-        };
-        let journal = Arc::new(Journal::load(&root, id.clone()));
-        if !std::env::var_os("LARP_SHADER_CACHE_GC").is_some_and(|v| v == "0") {
-            let gc_root = root.clone();
-            let spawned = std::thread::Builder::new()
-                .name("larp-cache-gc".into())
-                .spawn(move || collect(&gc_root, SystemTime::now(), &id));
-            if let Err(e) = spawned {
-                tracing::debug!(error = %e, "cache: collection thread did not start");
-            }
-        }
         Ok(Cache {
             root,
-            journal: Some(journal),
+            journal: Arc::default(),
         })
+    }
+
+    /// Journals this cache's keys under `gen_id` (32 lowercase hex) and starts collection unless `LARP_SHADER_CACHE_GC=0`; only the first binding counts.
+    pub fn bind_generation(&self, gen_id: &str) {
+        if !self.bind_journal(gen_id)
+            || std::env::var_os("LARP_SHADER_CACHE_GC").is_some_and(|v| v == "0")
+        {
+            return;
+        }
+        let (root, id) = (self.root.clone(), gen_id.to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("larp-cache-gc".into())
+            .spawn(move || collect(&root, SystemTime::now(), &id));
+        if let Err(e) = spawned {
+            tracing::debug!(error = %e, "cache: collection thread did not start");
+        }
+    }
+
+    /// Loads the journal of `gen_id`, returning whether this call is the one that bound it.
+    fn bind_journal(&self, gen_id: &str) -> bool {
+        if self.journal.get().is_some() {
+            return false;
+        }
+        if !is_hex_len(gen_id, 32) {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                tracing::debug!(
+                    gen_id,
+                    "cache: invalid generation id, journal and collection off"
+                );
+            }
+            return false;
+        }
+        let mut bound = false;
+        self.journal.get_or_init(|| {
+            bound = true;
+            Journal::load(&self.root, gen_id.to_owned())
+        });
+        bound
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -106,9 +138,9 @@ impl Cache {
         self.get_or_fill(&key, id, version, convert)
     }
 
-    /// Marks this executable's key journal complete, letting collection drop entries it never used.
+    /// Marks the bound generation's key journal complete, letting collection drop entries it never used.
     pub fn mark_generation_complete(&self) {
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal.get() {
             journal.complete();
         }
     }
@@ -121,7 +153,7 @@ impl Cache {
         convert: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<PathBuf> {
         let path = self.fill(key, id, version, convert)?;
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal.get() {
             journal.record(key.0.as_bytes());
         }
         Ok(path)
@@ -624,7 +656,7 @@ mod tests {
             std::fs::create_dir(&root).unwrap();
             Self(Cache {
                 root,
-                journal: None,
+                journal: Arc::default(),
             })
         }
     }
@@ -775,6 +807,140 @@ mod tests {
         }
     }
 
+    fn bound(root: &Path, id: &str) -> Cache {
+        let cache = Cache::open_deferred(root).unwrap();
+        assert!(cache.bind_journal(id));
+        cache
+    }
+
+    fn record_all(cache: &Cache, names: &[&str]) -> Vec<[u8; 32]> {
+        let converter = TestConverter(|input: &[u8]| -> Result<Vec<u8>> { Ok(input.to_vec()) });
+        names
+            .iter()
+            .map(|name| {
+                cache.get_or_convert(&converter, name.as_bytes()).unwrap();
+                *CacheKey::new(&converter, name.as_bytes()).0.as_bytes()
+            })
+            .collect()
+    }
+
+    fn age_journal(root: &Path, id: &str, age: Duration, now: SystemTime) {
+        for ext in ["keys", "done"] {
+            set_age(
+                &root.join(JOURNAL_DIR).join(format!("{id}.{ext}")),
+                age,
+                now,
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_generation_preserves_keys_across_sparse_warm_runs() {
+        let dir = TestDir::new();
+        let root = &dir.0.root;
+        let full = bound(root, CUR);
+        let keys = record_all(&full, &["one", "two", "three"]);
+        full.mark_generation_complete();
+        drop(full);
+        let orphan = entry(root, &key("orphan"));
+        put(&orphan, b"entry", Duration::ZERO, SystemTime::now());
+
+        let warm = bound(root, CUR);
+        record_all(&warm, &["one"]);
+        warm.mark_generation_complete();
+
+        collect(root, SystemTime::now() + 2 * DAY, CUR).expect("collection runs");
+
+        for k in &keys {
+            assert!(entry(root, k).is_file());
+        }
+        assert!(!orphan.exists());
+        assert_eq!(
+            read_keys(&root.join(JOURNAL_DIR).join(format!("{CUR}.keys"))).unwrap(),
+            keys.iter().copied().collect::<HashSet<_>>()
+        );
+    }
+
+    #[test]
+    fn deferred_generation_keeps_current_and_previous_full_builds() {
+        let dir = TestDir::new();
+        let root = &dir.0.root;
+        let now = SystemTime::now();
+        let mut runs = Vec::new();
+        for (id, names) in [
+            (OLDER, &["gone", "shared"][..]),
+            (NEWEST, &["kept", "shared"]),
+            (CUR, &["cur"]),
+        ] {
+            let cache = bound(root, id);
+            runs.push(record_all(&cache, names));
+            cache.mark_generation_complete();
+        }
+        age_journal(root, OLDER, DAY, now);
+
+        collect(root, now + 2 * DAY, CUR).expect("collection runs");
+
+        let (gone, shared) = (runs[0][0], runs[0][1]);
+        assert!(!entry(root, &gone).exists());
+        for k in [shared, runs[1][0], runs[2][0]] {
+            assert!(entry(root, &k).is_file());
+        }
+        let journals = root.join(JOURNAL_DIR);
+        for ext in ["keys", "done"] {
+            assert!(!journals.join(format!("{OLDER}.{ext}")).exists());
+            for id in [NEWEST, CUR] {
+                assert!(journals.join(format!("{id}.{ext}")).is_file());
+            }
+        }
+    }
+
+    #[test]
+    fn bind_generation_ignores_invalid_id() {
+        let dir = TestDir::new();
+        let root = &dir.0.root;
+        let cache = Cache::open_deferred(root).unwrap();
+        let doubled = format!("{CUR}{CUR}");
+        let invalid = [
+            "",
+            "1111",
+            "ABCDEF0123456789ABCDEF0123456789",
+            &doubled,
+            "../../../../../../../../../../ab",
+            "1111111111111111111111111111111/",
+        ];
+        for id in invalid {
+            cache.bind_generation(id);
+            assert!(!cache.bind_journal(id), "{id}");
+        }
+        assert!(cache.journal.get().is_none());
+        record_all(&cache, &["one"]);
+        cache.mark_generation_complete();
+        assert!(!root.join(JOURNAL_DIR).exists());
+    }
+
+    #[test]
+    fn bind_generation_binds_once() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let start = Barrier::new(8);
+        let winners = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let (start, winners) = (&start, &winners);
+                scope.spawn(move || {
+                    start.wait();
+                    if cache.bind_journal(CUR) {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert!(!cache.bind_journal(NEWEST));
+        assert!(!cache.clone().bind_journal(NEWEST));
+        assert_eq!(cache.journal.get().unwrap().id, CUR);
+    }
+
     #[test]
     fn parts_key_equals_concatenated_key() {
         let parts: [&[u8]; 4] = [b"abc", b"", b"de", b"fgh"];
@@ -832,12 +998,8 @@ mod tests {
     fn both_entry_points_journal_hits_and_misses() {
         let dir = TestDir::new();
         let root = dir.0.root.clone();
-        let journal = |id: &str| Some(Arc::new(Journal::load(&root, id.into())));
         let converter = TestConverter(|input: &[u8]| -> Result<Vec<u8>> { Ok(input.to_vec()) });
-        let first = Cache {
-            root: root.clone(),
-            journal: journal(CUR),
-        };
+        let first = bound(&root, CUR);
         let one = first.get_or_convert(&converter, b"one").unwrap();
         assert_eq!(first.get_or_convert(&converter, b"one").unwrap(), one);
         let two = first
@@ -856,10 +1018,7 @@ mod tests {
         );
         assert!(root.join(JOURNAL_DIR).join(format!("{CUR}.done")).is_file());
 
-        let second = Cache {
-            root: root.clone(),
-            journal: journal(NEWEST),
-        };
+        let second = bound(&root, NEWEST);
         let hit = second
             .get_or_convert_parts("test.cache", 1, &[b"one"], || panic!("expected a hit"))
             .unwrap();

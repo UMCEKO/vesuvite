@@ -109,6 +109,12 @@ impl SpirvBytes {
         Some(bytes)
     }
 
+    /// Lets go of `bytes` just read, held by this thread's making if there is one, so they outlive it only there.
+    fn let_go_held(&self, bytes: &Arc<[u8]>) {
+        super::make::hold_code(bytes);
+        self.let_go();
+    }
+
     /// Lets go of code kept by [`Self::get`]: it lives on only while something else holds it.
     pub(crate) fn let_go(&self) {
         let mut held = self.lock();
@@ -135,7 +141,12 @@ impl Translated {
         let sb = self.spirv_bytes.as_ref()?;
         // Asked before the code's lock is taken, so the two locks never nest.
         let keep = super::make::prewarm_keeps(shader);
-        sb.get(keep, |quad| reload_spirv(&shader.container, quad, sb.cache_path.as_deref(), sb.key_meta))
+        let bytes = sb.get(keep, |quad| reload_spirv(&shader.container, quad, sb.cache_path.as_deref(), sb.key_meta))?;
+        // A job's last reference may have ended between the ask and the read, leaving the code kept unpinned.
+        if keep && !super::make::prewarm_is_pinned(shader) {
+            sb.let_go_held(&bytes);
+        }
+        Some(bytes)
     }
 
     /// What the quad mask variant takes over from this, the program's own translation.
@@ -801,6 +812,27 @@ mod spirv_bytes_tests {
         assert_eq!(KEPT[3].load(Relaxed), before, "balanced");
         assert!(weak_of(&bytes).upgrade().is_none());
         drop(bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before);
+    }
+
+    #[test]
+    fn kept_read_found_unpinned_is_let_go_into_the_making() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = KEPT[3].load(Relaxed);
+        let sb = SpirvBytes::cached(code(8), false, None, None);
+        let hold = CodeHold::begin();
+        let bytes = sb.get(true, |_| unreachable!()).unwrap();
+        assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        sb.let_go_held(&bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before, "no longer counted once found unpinned");
+        let weak = weak_of(&sb);
+        drop(bytes);
+        assert!(weak.upgrade().is_some(), "held by the making until it ends");
+        sb.let_go_held(&weak.upgrade().unwrap());
+        assert_eq!(KEPT[3].load(Relaxed), before, "a second let go changes nothing");
+        drop(hold);
+        assert!(weak.upgrade().is_none(), "dies once the making ends");
+        drop(sb);
         assert_eq!(KEPT[3].load(Relaxed), before);
     }
 

@@ -373,7 +373,9 @@ impl HostPipeline {
                 return WarmOutcome::Warmed(Some(combine_fp(pfp2, ffp2)));
             }
         }
-        WARM_LIBS[1].fetch_add(1, Relaxed);
+        if !super::super::blobs::linux_probing() {
+            WARM_LIBS[1].fetch_add(1, Relaxed);
+        }
         WarmOutcome::Failed
     }
 
