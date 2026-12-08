@@ -167,6 +167,23 @@ pub(super) struct SideSendBatch {
     pub(super) slab_copy_dsts: Vec<BufferId>,
 }
 
+pub(super) struct CardFetchSpan {
+    pub(super) shadow: Arc<crate::shadow::Shadow>,
+    pub(super) addr: usize,
+    pub(super) len: usize,
+    pub(super) from: usize,
+    pub(super) n: usize,
+    pub(super) off: u64,
+}
+
+pub(super) struct CardFetch {
+    pub(super) cmd: CmdListHandle,
+    pub(super) rb: BufferId,
+    pub(super) spans: Vec<CardFetchSpan>,
+    pub(super) unspanned: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+    pub(super) fetched_after: u64,
+}
+
 #[derive(Default)]
 pub(super) struct InFlightSubmit {
     pub(super) fence_val: u64,
@@ -190,6 +207,7 @@ pub(super) struct InFlightSubmit {
     pub(super) texture_backs: Vec<crate::copyback::Back>,
     pub(super) readback_backs: Vec<crate::copyback::readbacks::Back>,
     pub(super) gpu_writes: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+    pub(super) card_fetch: Option<CardFetch>,
     pub(super) signals: Vec<(usize, u64)>,
 }
 

@@ -151,6 +151,31 @@ pub(super) fn find_fence_settle_target(
     }
 }
 
+pub(super) fn fence_after_in_queue(q: &InFlightQueue, fence: usize, value: u64) -> [u64; 2] {
+    match find_fence_settle_target(q, fence, value, 0) {
+        FenceSettleTarget::WaitReaped(v) => [v, 0],
+        FenceSettleTarget::None | FenceSettleTarget::WaitReaping | FenceSettleTarget::WaitIdle => [0; 2],
+    }
+}
+
+pub(crate) fn fence_after(fence: usize, value: u64) -> [u64; 2] {
+    let Some(h) = host() else {
+        return [0; 2];
+    };
+    let q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    fence_after_in_queue(&q, fence, value)
+}
+
+pub(crate) fn value_force_after() -> [u64; 2] {
+    host().map_or([0; 2], |h| [h.fence_value.load(Ordering::Acquire), 0])
+}
+
+pub(crate) fn reap_completed() {
+    if let Some(h) = host() {
+        h.reap_in_flight();
+    }
+}
+
 pub(crate) fn settle_for_fence_value(fence: usize, value: u64, fence_addr: usize) {
     let Some(h) = host() else {
         return;
@@ -218,25 +243,59 @@ pub(super) fn route_late_signal(q: &mut InFlightQueue, fence: usize, value: u64)
     }
 }
 
+static LATE_MET_EXACT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_late_met_exact() -> u64 {
+    LATE_MET_EXACT.swap(0, Ordering::Relaxed)
+}
+
+fn overlaps(at: usize, n: usize, address: usize, end: usize) -> bool {
+    at < end && address < at.saturating_add(n)
+}
+
+fn exact_value(what: crate::queue::Written, at: usize, n: usize, address: usize, bytes: usize) -> Option<u64> {
+    match what {
+        crate::queue::Written::Value(v) if at == address && n >= bytes => Some(v),
+        _ => None,
+    }
+}
+
+pub(super) fn match_exact_in_flight(q: &InFlightQueue, wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
+    let (address, bytes) = wait.place();
+    match_exact_in_flight_at(q, address, bytes, |v| wait.holds_for(v))
+}
+
+pub(super) fn match_exact_in_flight_at(
+    q: &InFlightQueue,
+    address: usize,
+    bytes: usize,
+    holds_for: impl Fn(u64) -> bool,
+) -> Option<[u64; 2]> {
+    let holds = |&(at, what, n): &(usize, crate::queue::Written, usize)| {
+        exact_value(what, at, n, address, bytes).is_some_and(&holds_for)
+    };
+    if q.reaping_writes.iter().any(holds) {
+        return Some([0; 2]);
+    }
+    let entry = q.entries.iter().find(|entry| entry.writes.iter().any(holds))?;
+    LATE_MET_EXACT.fetch_add(1, Ordering::Relaxed);
+    Some([entry.fence_val, 0])
+}
+
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
     let h = host()?;
     let (address, bytes) = wait.place();
     let end = address.saturating_add(bytes);
     let (settle_fence, wait_reaping) = {
         let q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(after) = match_exact_in_flight(&q, wait) {
+            return Some(after);
+        }
         let mut unsure_fence = 0u64;
         let mut unsure_reaping = false;
         for &(at, what, n) in &q.reaping_writes {
-            if at >= end || address >= at.saturating_add(n) {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if at == address && n >= bytes => {
-                    if wait.holds_for(v) {
-                        return Some([0; 2]);
-                    }
-                }
-                _ => unsure_reaping = true,
+            if overlaps(at, n, address, end) && exact_value(what, at, n, address, bytes).is_none() {
+                unsure_reaping = true;
             }
         }
         for &(_, a, e) in &q.reaping_ranges {
@@ -246,16 +305,8 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
         }
         for entry in q.entries.iter() {
             for &(at, what, n) in &entry.writes {
-                if at >= end || address >= at.saturating_add(n) {
-                    continue;
-                }
-                match what {
-                    crate::queue::Written::Value(v) if at == address && n >= bytes => {
-                        if wait.holds_for(v) {
-                            return Some([0; 2]);
-                        }
-                    }
-                    _ => unsure_fence = unsure_fence.max(entry.fence_val),
+                if overlaps(at, n, address, end) && exact_value(what, at, n, address, bytes).is_none() {
+                    unsure_fence = unsure_fence.max(entry.fence_val);
                 }
             }
             for &(_, a, len) in &entry.gpu_writes {

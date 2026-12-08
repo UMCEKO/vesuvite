@@ -322,7 +322,22 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+/// A queue's `held` list, for one found in [`WAITING`].
+fn held_of<'a>(q: usize) -> &'a std::sync::Mutex<Vec<Held>> {
+    // SAFETY: a live queue: one is freed and taken off the list only with `RELEASING` held, which every caller holds ([`release`]).
+    unsafe { &(*(q as *const Queue)).held }
+}
+
+/// Every host queue's fence value the queue's next submission goes behind, raised to at least `after`.
+fn attach_after(held: &mut [Held], after: [u64; 2]) {
+    if let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..))) {
+        for (b, a) in behind.iter_mut().zip(after) {
+            *b = (*b).max(a);
+        }
+    }
+}
+
+fn drain_held() {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -331,21 +346,17 @@ fn drain_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
-            // SAFETY: a live queue: one is freed and taken off the list
-            // only with `RELEASING` held, which this pass holds
-            // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let mut held = lock(held_of(q));
             loop {
                 let met = match held.first() {
                     None => break,
                     Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                        if crate::fence::value(fence as This) < value =>
                     {
                         break;
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
+                        None => {
                             at_value = true;
                             break;
                         }
@@ -355,27 +366,11 @@ fn drain_held(all: bool) {
                 };
                 match held.remove(0) {
                     Held::Wait(..) => {}
-                    Held::Value(wait) => {
+                    Held::Value(_) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
-                            }
-                        }
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && met.is_none() {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "queues: a wait for a memory value was not met at a present; the queue runs on"
-                                );
-                            }
+                        if let Some(after) = met {
+                            attach_after(&mut held, after);
                         }
                     }
                     Held::Run(lists, order, after) => {
@@ -385,10 +380,7 @@ fn drain_held(all: bool) {
                         let _released = crate::heapfeed::Released::part();
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
+                            format!("RUN held submission of {} lists", order.len())
                         });
                         // Diagnostics: the part behind this one stands at
                         // waits that are met already, so the two could have
@@ -428,16 +420,6 @@ fn drain_held(all: bool) {
                             // They have run: their host lists are used again.
                             if ran {
                                 crate::list::recycle(lists, &order);
-                            }
-                        }
-                        if all {
-                            #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "queues: a queue still held a submission at a present; its fence was not reached"
-                                );
                             }
                         }
                     }
@@ -489,7 +471,11 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        if all {
+            drain_forcing(crate::host::late());
+        } else {
+            drain_held();
+        }
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -502,20 +488,177 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
+/// Waits passed unmet since the last [`take_forced`]: `[0]` fence waits, `[1]` memory value waits.
+static FORCED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn take_forced() -> [u64; 2] {
+    [
+        FORCED[0].swap(0, Ordering::Relaxed),
+        FORCED[1].swap(0, Ordering::Relaxed),
+    ]
+}
+
+fn note_forced(value: bool) {
+    FORCED[usize::from(value)].fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::Forced, 1);
+}
+
+/// The wait at the front of a waiting queue, as [`pick_forced`] sees it.
+#[derive(Clone, Copy)]
+enum Front {
+    Fence(usize, u64),
+    Value,
+}
+
+/// A waiting queue as [`pick_forced`] sees it: the wait at its front and the fence signals it holds.
+struct Standing {
+    front: Option<Front>,
+    signals: Vec<(usize, u64)>,
+}
+
+impl Standing {
+    fn of(held: &[Held]) -> Self {
+        let front = match held.first() {
+            Some(&Held::Wait(fence, value)) => Some(Front::Fence(fence, value)),
+            Some(Held::Value(_)) => Some(Front::Value),
+            _ => None,
+        };
+        let signals = held
+            .iter()
+            .filter_map(|h| match h {
+                &Held::Signal(fence, value) => Some((fence, value)),
+                _ => None,
+            })
+            .collect();
+        Self { front, signals }
+    }
+}
+
+/// The queue whose front wait is passed unmet next: a fence wait no other queue holds the signal for, else a memory value wait, else the first wait (a cycle).
+fn pick_forced(queues: &[Standing]) -> Option<usize> {
+    let signalled_elsewhere = |i: usize, fence: usize, value: u64| {
+        queues
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != i && q.signals.iter().any(|&(f, s)| f == fence && s >= value))
+    };
+    queues
+        .iter()
+        .enumerate()
+        .position(
+            |(i, q)| matches!(q.front, Some(Front::Fence(f, v)) if !signalled_elsewhere(i, f, v)),
+        )
+        .or_else(|| {
+            queues
+                .iter()
+                .position(|q| matches!(q.front, Some(Front::Value)))
+        })
+        .or_else(|| queues.iter().position(|q| q.front.is_some()))
+}
+
+/// What a submission behind a forced fence wait goes behind: the flight that signals the fence, if one is in the air.
+#[cfg(target_os = "linux")]
+fn fence_force_after(fence: usize, value: u64, late: bool) -> [u64; 2] {
+    if late {
+        crate::host::fence_after(fence, value)
+    } else {
+        [0; 2]
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fence_force_after(_: usize, _: u64, _: bool) -> [u64; 2] {
+    [0; 2]
+}
+
+/// What a submission behind a forced memory value wait goes behind: everything sent on the graphics host queue so far.
+#[cfg(target_os = "linux")]
+fn value_force_after(late: bool) -> [u64; 2] {
+    if late {
+        crate::host::value_force_after()
+    } else {
+        [0; 2]
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn value_force_after(_: bool) -> [u64; 2] {
+    [0; 2]
+}
+
+/// Passes one unmet wait at a waiting queue's front ([`pick_forced`]); its next submission goes behind what may meet it. Whether one was passed.
+fn force_one(late: bool) -> bool {
+    let queues = lock(&WAITING).clone();
+    let standing: Vec<Standing> = queues
+        .iter()
+        .map(|&q| Standing::of(&lock(held_of(q))))
+        .collect();
+    let Some(i) = pick_forced(&standing) else {
+        return false;
+    };
+    let q = queues[i];
+    let mut held = lock(held_of(q));
+    let after = match held.first() {
+        Some(&Held::Wait(fence, value)) => {
+            note_forced(false);
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    queue = format_args!("{q:#x}"),
+                    fence = format_args!("{fence:#x}"),
+                    value,
+                    "queues: a queue still held a submission at a present; its fence was not reached"
+                );
+            }
+            fence_force_after(fence, value, late)
+        }
+        Some(Held::Value(wait)) => {
+            note_forced(true);
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::warn!(
+                    queue = format_args!("{q:#x}"),
+                    ?wait,
+                    "queues: a wait for a memory value was not met at a present; the queue runs on"
+                );
+            }
+            value_force_after(late)
+        }
+        _ => return true,
+    };
+    pass_front(&mut held, after);
+    true
+}
+
+/// Drops the wait at the queue's front; its next submission goes behind `after` as well.
+fn pass_front(held: &mut Vec<Held>, after: [u64; 2]) {
+    held.remove(0);
+    attach_after(held, after);
+}
+
+/// Runs everything waiting queues hold, passing one blocked wait at a time so a held producer runs before its consumer is forced.
+fn drain_forcing(late: bool) {
+    loop {
+        drain_held();
+        if !force_one(late) {
+            break;
+        }
+    }
+}
+
+/// At a present: runs what waiting queues hold, forced where it stands ([`drain_forcing`]), under one `RELEASING` guard.
 fn release_held_at_present(late: bool) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    #[cfg(target_os = "linux")]
+    crate::host::reap_completed();
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
-        drain_held(false);
-    }
-    drain_held(true);
+    drain_forcing(late);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -901,3 +1044,105 @@ pub use table::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod forced_tests {
+    use super::*;
+
+    fn run(after: [u64; 2]) -> Held {
+        Held::Run(Vec::new(), Vec::new(), after)
+    }
+
+    fn standing(held: &[Held]) -> Standing {
+        Standing::of(held)
+    }
+
+    #[test]
+    fn a_consumer_is_not_forced_while_another_queue_holds_its_signal() {
+        let consumer = [Held::Wait(0xf0, 5), run([0; 2])];
+        let producer = [Held::Wait(0xf1, 1), run([0; 2]), Held::Signal(0xf0, 5)];
+        assert_eq!(
+            pick_forced(&[standing(&consumer), standing(&producer)]),
+            Some(1)
+        );
+        let short = [Held::Wait(0xf1, 1), run([0; 2]), Held::Signal(0xf0, 4)];
+        assert_eq!(
+            pick_forced(&[standing(&consumer), standing(&short)]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn an_unblocked_fence_wait_is_forced_before_a_value_wait() {
+        let value = Standing {
+            front: Some(Front::Value),
+            signals: Vec::new(),
+        };
+        let fence = [Held::Wait(0xf0, 1), run([0; 2])];
+        assert_eq!(pick_forced(&[value, standing(&fence)]), Some(1));
+        let value = Standing {
+            front: Some(Front::Value),
+            signals: Vec::new(),
+        };
+        let held_back = [Held::Wait(0xf0, 1), run([0; 2])];
+        let producer = Standing {
+            front: None,
+            signals: vec![(0xf0, 1)],
+        };
+        assert_eq!(
+            pick_forced(&[standing(&held_back), value, producer]),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_cycle_forces_the_first_queue_and_nothing_left_forces_none() {
+        let mut queues = [
+            vec![Held::Wait(0xf1, 1), Held::Signal(0xf0, 1)],
+            vec![Held::Wait(0xf0, 1), Held::Signal(0xf1, 1)],
+        ];
+        assert_eq!(
+            pick_forced(&[standing(&queues[0]), standing(&queues[1])]),
+            Some(0)
+        );
+        let mut forced = 0;
+        while let Some(i) = pick_forced(&queues.iter().map(|h| standing(h)).collect::<Vec<_>>()) {
+            pass_front(&mut queues[i], [0; 2]);
+            queues[i].retain(|h| !matches!(h, Held::Signal(..)));
+            forced += 1;
+            assert!(forced <= 2, "forcing a cycle did not end");
+        }
+        assert_eq!(forced, 2);
+        assert_eq!(pick_forced(&[]), None);
+        assert_eq!(pick_forced(&[standing(&[run([0; 2])])]), None);
+    }
+
+    #[test]
+    fn forced_waits_in_a_row_raise_the_next_submission_to_their_largest_after() {
+        let mut held = vec![
+            Held::Wait(0xa, 1),
+            Held::Wait(0xb, 1),
+            Held::Signal(0xc, 1),
+            run([3, 0]),
+            run([0, 0]),
+        ];
+        pass_front(&mut held, [5, 0]);
+        pass_front(&mut held, [2, 7]);
+        assert!(matches!(held[0], Held::Signal(0xc, 1)));
+        assert!(matches!(held[1], Held::Run(_, _, [5, 7])));
+        assert!(matches!(held[2], Held::Run(_, _, [0, 0])));
+        pass_front(&mut held, [9, 9]);
+        assert!(matches!(held[0], Held::Run(_, _, [9, 9])));
+        assert!(matches!(held[1], Held::Run(_, _, [0, 0])));
+    }
+
+    #[test]
+    fn forced_waits_are_counted_by_kind_and_taken_once() {
+        let _ = take_forced();
+        note_forced(false);
+        note_forced(true);
+        note_forced(true);
+        assert_eq!(take_forced(), [1, 2]);
+        assert_eq!(take_forced(), [0, 0]);
+    }
+}

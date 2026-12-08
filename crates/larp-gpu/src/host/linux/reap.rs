@@ -3,6 +3,66 @@ use super::*;
 
 type Recycle = (Vec<crate::list::Detached>, Vec<usize>);
 
+static FETCH_FAILED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) struct CardFetchPlan {
+    pub(super) spans: Vec<CardFetchSpan>,
+    pub(super) unspanned: Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+    pub(super) total_bytes: u64,
+}
+
+pub(super) struct PlacedCardSpan<T> {
+    pub(super) item: T,
+    pub(super) addr: usize,
+    pub(super) len: usize,
+    pub(super) from: usize,
+    pub(super) n: usize,
+    pub(super) off: u64,
+}
+
+pub(super) struct CardFetchLayout<T> {
+    pub(super) spans: Vec<PlacedCardSpan<T>>,
+    pub(super) unspanned: Vec<(T, usize, usize)>,
+    pub(super) total_bytes: u64,
+}
+
+pub(super) fn plan_card_fetch_entries<T: Clone>(
+    entries: &[(T, usize, usize)],
+    is_carded: impl Fn(&T) -> bool,
+    span_of: impl Fn(&T, usize, usize) -> Option<(usize, usize)>,
+) -> CardFetchLayout<T> {
+    let mut layout = CardFetchLayout { spans: Vec::new(), unspanned: Vec::new(), total_bytes: 0 };
+    for (item, addr, len) in entries.iter().filter(|(item, _, _)| is_carded(item)) {
+        if let Some((from, to)) = span_of(item, *addr, addr.saturating_add(*len))
+            && to > from
+        {
+            let n = to - from;
+            layout.spans.push(PlacedCardSpan { item: item.clone(), addr: *addr, len: *len, from, n, off: layout.total_bytes });
+            layout.total_bytes += n as u64;
+        } else {
+            layout.unspanned.push((item.clone(), *addr, *len));
+        }
+    }
+    layout
+}
+
+pub(super) fn plan_card_fetch(gpu_writes: &[(Arc<crate::shadow::Shadow>, usize, usize)]) -> CardFetchPlan {
+    let layout = plan_card_fetch_entries(
+        gpu_writes,
+        |sh| sh.carded(),
+        |sh, addr, end| sh.card_span(addr, end).map(|span| (span.from as usize, span.to as usize)),
+    );
+    CardFetchPlan {
+        spans: layout
+            .spans
+            .into_iter()
+            .map(|p| CardFetchSpan { shadow: p.item, addr: p.addr, len: p.len, from: p.from, n: p.n, off: p.off })
+            .collect(),
+        unspanned: layout.unspanned,
+        total_bytes: layout.total_bytes,
+    }
+}
+
 pub(super) fn drain_ready(q: &mut InFlightQueue, done: u64) -> (Vec<InFlightSubmit>, Vec<(usize, u64)>) {
     let mut out = Vec::new();
     while q.entries.front().is_some_and(|e| e.fence_val <= done) {
@@ -306,6 +366,106 @@ impl Host {
         );
     }
 
+    pub(super) fn record_card_fetch(&self, flight: &mut InFlightSubmit) {
+        flight.card_fetch = None;
+        let plan = plan_card_fetch(&flight.gpu_writes);
+        if plan.spans.is_empty() {
+            return;
+        }
+        let total = plan.total_bytes;
+        let Some(rb) = self.read_back_buffer(MemoryPool::Upload, total) else {
+            FETCH_FAILED.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                submission = flight.submission,
+                total,
+                spans = plan.spans.len(),
+                "card fetch: readback buffer allocation failed"
+            );
+            return;
+        };
+        let cmd = match self.backend.create_cmd_list(QueueKind::Graphics, true) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                FETCH_FAILED.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
+                    submission = flight.submission,
+                    total,
+                    error = ?e,
+                    "card fetch: command list creation failed"
+                );
+                self.backend.destroy_buffer(rb);
+                return;
+            }
+        };
+        crate::barriers::wait_cmd(cmd, crate::barriers::Wait::CopyBefore);
+        let mut batcher = CopyRegionBatcher::new();
+        let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+            self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+        };
+        for s in &plan.spans {
+            batcher.push(
+                rb,
+                s.shadow.buffer,
+                CopyBufferRegion { dst_offset: s.off, src_offset: s.from as u64, size: s.n as u64 },
+                &mut emit,
+            );
+        }
+        batcher.flush(&mut emit);
+        if let Err(e) = self.backend.close_cmd_list(cmd) {
+            FETCH_FAILED.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                submission = flight.submission,
+                total,
+                error = ?e,
+                "card fetch: command list close failed"
+            );
+            self.backend.destroy_cmd_list(cmd);
+            self.backend.destroy_buffer(rb);
+            return;
+        }
+        if vk_stats_on() {
+            COPY_STAT_CARD_FETCH_CNT.fetch_add(plan.spans.len() as u64, Ordering::Relaxed);
+            COPY_STAT_CARD_FETCH_BYTES.fetch_add(total, Ordering::Relaxed);
+        }
+        flight.card_fetch =
+            Some(CardFetch { cmd, rb, spans: plan.spans, unspanned: plan.unspanned, fetched_after: 0 });
+    }
+
+    pub(super) fn discard_card_fetch(&self, flight: &mut InFlightSubmit, retire_at: Option<u64>) {
+        if let Some(cf) = flight.card_fetch.take() {
+            if let Some(v) = retire_at {
+                self.retire_cmds_at(v, &[cf.cmd]);
+            } else {
+                self.backend.destroy_cmd_list(cf.cmd);
+            }
+            self.retire_buffer(cf.rb);
+        }
+    }
+
+    fn land_card_fetch(&self, cf: CardFetch) {
+        if let Some(ptr) = self.backend.buffer_mapped_ptr(cf.rb) {
+            let mut title = Vec::new();
+            for s in &cf.spans {
+                // SAFETY: rb is mapped for the plan's total bytes and the flight's fence has completed.
+                let gpu = unsafe { std::slice::from_raw_parts(ptr.add(s.off as usize), s.n) };
+                s.shadow.card_merge_relay(s.from, gpu, cf.fetched_after, &mut title);
+                s.shadow.copy_back_done(&[(s.addr, s.addr.saturating_add(s.len))]);
+            }
+        } else {
+            FETCH_FAILED.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(rb = ?cf.rb, spans = cf.spans.len(), "card fetch: readback buffer not mapped");
+            for s in &cf.spans {
+                s.shadow.copy_back_done(&[(s.addr, s.addr.saturating_add(s.len))]);
+            }
+        }
+        for (sh, addr, len) in &cf.unspanned {
+            sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
+        }
+        crate::shadow::relay_fetched(cf.fetched_after);
+        self.backend.destroy_cmd_list(cf.cmd);
+        self.retire_buffer(cf.rb);
+    }
+
     pub(super) fn finish_entry_work(&self, entry: &mut InFlightSubmit) {
         if let Some(c) = entry.copy_cmd.take() {
             self.backend.destroy_cmd_list(c);
@@ -338,67 +498,11 @@ impl Host {
                 sh.copy_back_done(&[(*from, *to)]);
             }
         }
-        if !carded.is_empty() {
-            let mut total = 0u64;
-            let mut spans = Vec::with_capacity(carded.len());
+        if let Some(cf) = entry.card_fetch.take() {
+            self.land_card_fetch(cf);
+        } else {
             for (sh, addr, len) in &carded {
-                if let Some(span) = sh.card_span(*addr, addr.saturating_add(*len))
-                    && span.to > span.from
-                {
-                    let n = (span.to - span.from) as u64;
-                    spans.push((sh.clone(), *addr, *len, span.from as usize, n as usize, total));
-                    total += n;
-                } else {
-                    sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                }
-            }
-            if total > 0
-                && let Some(rb) = self.read_back_buffer(MemoryPool::Upload, total)
-            {
-                if let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) {
-                    let mut batcher = CopyRegionBatcher::new();
-                    let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
-                        self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
-                    };
-                    for (sh, _, _, from, n, off) in &spans {
-                        batcher.push(
-                            rb,
-                            sh.buffer,
-                            CopyBufferRegion { dst_offset: *off, src_offset: *from as u64, size: *n as u64 },
-                            &mut emit,
-                        );
-                    }
-                    batcher.flush(&mut emit);
-                    if vk_stats_on() {
-                        COPY_STAT_CARD_FETCH_CNT.fetch_add(spans.len() as u64, Ordering::Relaxed);
-                        COPY_STAT_CARD_FETCH_BYTES.fetch_add(total, Ordering::Relaxed);
-                    }
-                    let fetched_after = self.card_send_submitted.load(Ordering::Acquire);
-                    self.submit_and_wait_cmd(cmd);
-                    if let Some(ptr) = self.backend.buffer_mapped_ptr(rb) {
-                        let mut title = Vec::new();
-                        for (sh, addr, len, from, n, off) in &spans {
-                            // SAFETY: readback buffer is mapped for `total` bytes and GPU copy finished.
-                            let gpu = unsafe { std::slice::from_raw_parts(ptr.add(*off as usize), *n) };
-                            sh.card_merge_relay(*from, gpu, fetched_after, &mut title);
-                            sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                        }
-                    } else {
-                        for (sh, addr, len, _, _, _) in &spans {
-                            sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                        }
-                    }
-                    crate::shadow::relay_fetched(fetched_after);
-                } else {
-                    for (sh, addr, len, _, _, _) in &spans {
-                        sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                    }
-                }
-                self.retire_buffer(rb);
-            } else {
-                for (sh, addr, len, _, _, _) in &spans {
-                    sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
-                }
+                sh.copy_back_done(&[(*addr, addr.saturating_add(*len))]);
             }
         }
         if vk_stats_on() {
