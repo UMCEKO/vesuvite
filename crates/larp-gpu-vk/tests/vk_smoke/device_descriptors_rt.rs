@@ -1,4 +1,5 @@
 use super::*;
+use larp_gpu_abi::{AccelStructBuild, AccelStructCopyMode, AccelStructHandle, BufferId};
 
 #[test]
 fn vk_device_caps_and_memory_budget() {
@@ -546,6 +547,304 @@ fn vk_rt_prebuild_and_blas() {
     backend.destroy_buffer(scratch_buf);
     backend.destroy_buffer(as_buf);
     backend.destroy_buffer(vb);
+}
+
+const BATCH_TRI_COUNTS: [u32; 8] = [1, 3, 7, 16, 33, 64, 129, 200];
+const SENTINEL: u64 = 0xA5A5_A5A5_A5A5_A5A5;
+
+fn align256(v: u64) -> u64 {
+    (v + 255) & !255
+}
+
+fn blas_inputs(vb_va: u64, tris: u32) -> AccelStructInputs {
+    AccelStructInputs::BottomLevel {
+        geometries: vec![RtTriangleGeometry {
+            transform_va: 0,
+            index_format: DxgiFormat::UNKNOWN,
+            vertex_format: DxgiFormat::R32G32B32_FLOAT,
+            index_count: 0,
+            vertex_count: tris * 3,
+            index_buffer_va: 0,
+            vertex_buffer_va: vb_va,
+            vertex_stride: size_of::<[f32; 3]>() as u64,
+            flags: 1,
+        }],
+    }
+}
+
+fn create_as(backend: &VulkanBackend, size: u64) -> (BufferId, AccelStructHandle) {
+    let buf = backend
+        .create_buffer(
+            MemoryKind::Card,
+            MemoryPool::RayTracing,
+            align256(size).max(256),
+            true,
+            true,
+        )
+        .expect("create AS backing buffer failed");
+    let accel = backend
+        .create_accel_struct(AccelStructLevel::BottomLevel, buf, 0, size.max(256))
+        .expect("create_accel_struct failed");
+    (buf, accel)
+}
+
+fn create_sentinel_readback(backend: &VulkanBackend, slots: usize) -> BufferId {
+    let buf = backend
+        .create_buffer(
+            MemoryKind::ReadBack,
+            MemoryPool::ReadBack,
+            slots as u64 * 8,
+            false,
+            false,
+        )
+        .expect("create readback buffer failed");
+    let ptr = backend
+        .buffer_mapped_ptr(buf)
+        .expect("readback buffer must be host-mapped")
+        .cast::<u64>();
+    for i in 0..slots {
+        unsafe { ptr.add(i).write_unaligned(SENTINEL) };
+    }
+    buf
+}
+
+fn read_u64s(backend: &VulkanBackend, buf: BufferId, slots: usize) -> Vec<u64> {
+    let ptr = backend
+        .buffer_mapped_ptr(buf)
+        .expect("readback buffer must be host-mapped")
+        .cast::<u64>();
+    (0..slots)
+        .map(|i| unsafe { ptr.add(i).read_unaligned() })
+        .collect()
+}
+
+fn record_submit(backend: &VulkanBackend, record: impl FnOnce(CmdListHandle)) {
+    let cmd = backend
+        .create_cmd_list(QueueKind::Graphics, true)
+        .expect("create_cmd_list failed");
+    record(cmd);
+    submit_and_wait(backend, QueueKind::Graphics, cmd);
+    backend.destroy_cmd_list(cmd);
+}
+
+#[test]
+fn vk_rt_batched_blas_builds_match_individual_compacted_sizes() {
+    let backend = create_backend();
+    if backend.capabilities().raytracing_tier == 0 {
+        return;
+    }
+    let n = BATCH_TRI_COUNTS.len();
+    let max_tris = *BATCH_TRI_COUNTS.iter().max().unwrap() as usize;
+
+    let mut vertices: Vec<[f32; 3]> = Vec::with_capacity(max_tris * 3);
+    for k in 0..max_tris {
+        let x = (k % 20) as f32 * 2.0;
+        let y = (k / 20) as f32 * 2.0;
+        let z = (k % 7) as f32 * 0.25;
+        vertices.push([x, y, z]);
+        vertices.push([x + 1.0, y, z + 0.1]);
+        vertices.push([x, y + 1.0, z - 0.1]);
+    }
+    let vb_bytes = size_of_val(vertices.as_slice());
+    let vb = backend
+        .create_buffer(
+            MemoryKind::Upload,
+            MemoryPool::RayTracing,
+            vb_bytes as u64,
+            false,
+            true,
+        )
+        .expect("create vertex buffer failed");
+    let vb_ptr = backend
+        .buffer_mapped_ptr(vb)
+        .expect("vertex buffer must be host-mapped");
+    unsafe { std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), vb_ptr, vb_bytes) };
+    let vb_va = backend.buffer_gpu_address(vb);
+    assert_ne!(vb_va, 0, "vertex buffer GPU VA must be non-zero");
+
+    let flags =
+        (AccelStructBuildFlags::PREFER_FAST_TRACE.0) | (AccelStructBuildFlags::ALLOW_COMPACTION.0);
+    let inputs: Vec<AccelStructInputs> = BATCH_TRI_COUNTS
+        .iter()
+        .map(|&t| blas_inputs(vb_va, t))
+        .collect();
+    let prebuilds: Vec<_> = inputs
+        .iter()
+        .map(|i| {
+            backend
+                .rt_prebuild_info(i, flags)
+                .expect("rt_prebuild_info failed")
+        })
+        .collect();
+    let scratch_total = 256
+        + prebuilds
+            .iter()
+            .map(|p| align256(p.scratch_data_size))
+            .sum::<u64>();
+    let scratch_buf = backend
+        .create_buffer(
+            MemoryKind::Card,
+            MemoryPool::RayTracing,
+            scratch_total,
+            true,
+            true,
+        )
+        .expect("create scratch buffer failed");
+    let mut next_va = align256(backend.buffer_gpu_address(scratch_buf));
+    assert_ne!(next_va, 0, "scratch buffer GPU VA must be non-zero");
+    let scratch_vas: Vec<u64> = prebuilds
+        .iter()
+        .map(|p| {
+            let va = next_va;
+            next_va += align256(p.scratch_data_size);
+            va
+        })
+        .collect();
+
+    // Path A: individual builds with per-build postbuild compacted size.
+    let readback_a = create_sentinel_readback(&backend, n);
+    let a_as: Vec<_> = prebuilds
+        .iter()
+        .map(|p| create_as(&backend, p.result_data_max_size))
+        .collect();
+    record_submit(&backend, |cmd| {
+        for i in 0..n {
+            backend.cmd_build_accel_struct(
+                cmd,
+                a_as[i].1,
+                None,
+                &inputs[i],
+                flags,
+                scratch_vas[i],
+                Some((readback_a, 8 * i as u64)),
+            );
+        }
+    });
+    let sizes_a = read_u64s(&backend, readback_a, n);
+
+    // Path B: one batched build and one batched compacted-size write.
+    let readback_b = create_sentinel_readback(&backend, n);
+    let b_as: Vec<_> = prebuilds
+        .iter()
+        .map(|p| create_as(&backend, p.result_data_max_size))
+        .collect();
+    let b_handles: Vec<AccelStructHandle> = b_as.iter().map(|a| a.1).collect();
+    record_submit(&backend, |cmd| {
+        let builds: Vec<AccelStructBuild<'_>> = (0..n)
+            .map(|i| AccelStructBuild {
+                dst: b_handles[i],
+                src: None,
+                inputs: &inputs[i],
+                flags,
+                scratch_va: scratch_vas[i],
+            })
+            .collect();
+        backend.cmd_build_accel_structs(cmd, &builds);
+        backend.cmd_write_accel_struct_compacted_sizes(cmd, &b_handles, readback_b, 0);
+    });
+    let sizes_b = read_u64s(&backend, readback_b, n);
+
+    for (i, p) in prebuilds.iter().enumerate() {
+        let max = p.result_data_max_size;
+        for (name, s) in [("individual", sizes_a[i]), ("batched", sizes_b[i])] {
+            assert!(s > 0 && s <= max, "{name} size[{i}]={s} out of (0, {max}]");
+        }
+    }
+    assert_eq!(
+        sizes_a, sizes_b,
+        "batched compacted sizes must match individual builds"
+    );
+
+    // Compact each batched BLAS into an exactly sized destination.
+    let compact_as: Vec<_> = sizes_b.iter().map(|&s| create_as(&backend, s)).collect();
+    record_submit(&backend, |cmd| {
+        for i in 0..n {
+            backend.cmd_copy_accel_struct(
+                cmd,
+                compact_as[i].1,
+                b_handles[i],
+                AccelStructCopyMode::Compact,
+            );
+        }
+    });
+    for (i, c) in compact_as.iter().enumerate() {
+        let va = backend.accel_struct_gpu_address(c.1);
+        assert_ne!(va, 0, "compacted BLAS {i} GPU address must be non-zero");
+    }
+
+    // Gap semantics: unbuilt, non-compactable and destroyed structures keep the sentinel.
+    let (unbuilt_buf, unbuilt) = create_as(&backend, prebuilds[0].result_data_max_size);
+    let (dead_buf, dead) = create_as(&backend, 256);
+    backend.destroy_accel_struct(dead);
+    let plain_flags = AccelStructBuildFlags::PREFER_FAST_TRACE.0;
+    let plain_prebuild = backend
+        .rt_prebuild_info(&inputs[3], plain_flags)
+        .expect("rt_prebuild_info failed");
+    let (plain_buf, plain) = create_as(&backend, plain_prebuild.result_data_max_size);
+    assert!(plain_prebuild.scratch_data_size <= align256(prebuilds[3].scratch_data_size));
+    let gap_handles = [
+        b_handles[0],
+        unbuilt,
+        b_handles[2],
+        plain,
+        dead,
+        b_handles[5],
+    ];
+    let readback_misc = create_sentinel_readback(&backend, 8);
+    record_submit(&backend, |cmd| {
+        let (va, ins) = (scratch_vas[3], &inputs[3]);
+        backend.cmd_build_accel_struct(cmd, plain, None, ins, plain_flags, va, None);
+        backend.cmd_write_accel_struct_compacted_sizes(cmd, &gap_handles, readback_misc, 0);
+    });
+    let gap = read_u64s(&backend, readback_misc, gap_handles.len());
+    assert_eq!(gap[0], sizes_b[0], "slot 0 must hold built0 size");
+    assert_eq!(gap[1], SENTINEL, "unbuilt slot must stay untouched");
+    assert_eq!(gap[2], sizes_b[2], "slot 2 must hold built2 size");
+    assert_eq!(gap[3], SENTINEL, "non-compactable slot must stay untouched");
+    assert_eq!(gap[4], SENTINEL, "destroyed slot must stay untouched");
+    assert_eq!(gap[5], sizes_b[5], "slot 5 must hold built5 size");
+
+    // Defensive aliasing: two batch elements share one dst; the later element must win.
+    let alias_size = prebuilds[2]
+        .result_data_max_size
+        .max(prebuilds[5].result_data_max_size);
+    let (alias_buf, alias) = create_as(&backend, alias_size);
+    record_submit(&backend, |cmd| {
+        let builds = [2usize, 5].map(|i| AccelStructBuild {
+            dst: alias,
+            src: None,
+            inputs: &inputs[i],
+            flags,
+            scratch_va: scratch_vas[i],
+        });
+        backend.cmd_build_accel_structs(cmd, &builds);
+        backend.cmd_write_accel_struct_compacted_sizes(cmd, &[alias], readback_misc, 56);
+    });
+    assert_eq!(
+        read_u64s(&backend, readback_misc, 8)[7],
+        sizes_a[5],
+        "aliased dst must end up as the second element's build"
+    );
+
+    let extras = [
+        (alias_buf, alias),
+        (plain_buf, plain),
+        (unbuilt_buf, unbuilt),
+    ];
+    for (buf, accel) in extras.into_iter().chain(compact_as).chain(b_as).chain(a_as) {
+        backend.destroy_accel_struct(accel);
+        backend.destroy_buffer(buf);
+    }
+    for buf in [
+        dead_buf,
+        readback_misc,
+        readback_b,
+        readback_a,
+        scratch_buf,
+        vb,
+    ] {
+        backend.destroy_buffer(buf);
+    }
 }
 
 #[test]

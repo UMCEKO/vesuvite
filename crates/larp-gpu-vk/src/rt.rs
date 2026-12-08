@@ -1,11 +1,12 @@
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use larp_gpu_abi::{
-    AccelStructBuildFlags, AccelStructCopyMode, AccelStructHandle, AccelStructInputs,
-    AccelStructLevel, AccelStructPrebuildInfo, BackendError, BackendResult, BufferId, DxgiFormat,
-    RtPostbuildInfoKind, RtTriangleGeometry,
+    AccelStructBuild, AccelStructBuildFlags, AccelStructCopyMode, AccelStructHandle,
+    AccelStructInputs, AccelStructLevel, AccelStructPrebuildInfo, BackendError, BackendResult,
+    BufferId, DxgiFormat, RtPostbuildInfoKind, RtTriangleGeometry,
 };
 
 use super::descriptors::DescriptorManager;
@@ -15,6 +16,13 @@ use super::resource::{ResourceStore, dxgi_to_vk_format};
 
 const POSTBUILD_RING_SLOTS: u32 = 32768;
 const INLINE_RT_GEOMS: usize = 8;
+const AS_BUILD: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
+const AS_READ: vk::AccessFlags2 = vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR;
+const AS_WRITE: vk::AccessFlags2 = vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR;
+const COPY_WRITE: (vk::PipelineStageFlags2, vk::AccessFlags2) = (
+    vk::PipelineStageFlags2::COPY,
+    vk::AccessFlags2::TRANSFER_WRITE,
+);
 
 enum BuiltInputs {
     Inline {
@@ -77,6 +85,24 @@ struct PostbuildPools {
     compacted: vk::QueryPool,
     serialized: vk::QueryPool,
     cursor: AtomicU32,
+}
+
+struct PendingBuild {
+    dst: AccelStructHandle,
+    dst_vk: vk::AccelerationStructureKHR,
+    src_vk: vk::AccelerationStructureKHR,
+    mode: vk::BuildAccelerationStructureModeKHR,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
+    scratch_va: u64,
+    inputs: BuiltInputs,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QueryChunk {
+    first: usize,
+    len: u32,
+    slot: u32,
+    new_cycle: bool,
 }
 
 pub struct RtManager {
@@ -262,6 +288,51 @@ fn build_inputs(inputs: &AccelStructInputs) -> BuiltInputs {
     }
 }
 
+// A build writing `dst` and reading `src` (0 = none) aliases a (dst, src) pair already in `run`.
+fn aliases_run(run: &[(u64, u64)], dst: u64, src: u64) -> bool {
+    run.iter().any(|&(run_dst, run_src)| {
+        dst == run_dst
+            || (run_src != 0 && dst == run_src)
+            || (src != 0 && src != dst && src == run_dst)
+    })
+}
+
+fn valid_segments(valid: &[bool]) -> Vec<Range<usize>> {
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for i in (0..valid.len()).filter(|&i| valid[i]) {
+        match out.last_mut() {
+            Some(seg) if seg.end == i => seg.end = i + 1,
+            _ => out.push(i..i + 1),
+        }
+    }
+    out
+}
+
+// Chunks never cross the ring end or a ring cycle; `new_cycle` marks reuse of this call's slots.
+fn plan_query_chunks(valid: &[bool], start: u32, cap: u32) -> Vec<QueryChunk> {
+    let cap64 = u64::from(cap);
+    let mut out = Vec::new();
+    let mut k = 0u64;
+    for seg in valid_segments(valid) {
+        let mut first = seg.start;
+        while first < seg.end {
+            let slot = ((u64::from(start) + k) % cap64) as u32;
+            let into_cycle = k % cap64;
+            let room = (cap64 - u64::from(slot)).min(cap64 - into_cycle);
+            let len = room.min((seg.end - first) as u64) as u32;
+            out.push(QueryChunk {
+                first,
+                len,
+                slot,
+                new_cycle: k > 0 && into_cycle == 0,
+            });
+            first += len as usize;
+            k += u64::from(len);
+        }
+    }
+    out
+}
+
 impl RtManager {
     pub fn new(
         device: Arc<VkDevice>,
@@ -389,85 +460,156 @@ impl RtManager {
         scratch_va: u64,
         postbuild: Option<(BufferId, u64)>,
     ) {
+        let build = AccelStructBuild {
+            dst,
+            src,
+            inputs,
+            flags,
+            scratch_va,
+        };
+        self.cmd_build_accel_structs(cmd, std::slice::from_ref(&build));
+        if let Some((post_buf, post_offset)) = postbuild {
+            self.cmd_write_accel_struct_compacted_sizes(cmd, &[dst], post_buf, post_offset);
+        }
+    }
+
+    // Batched builds credit: lobomfz/PengVIn #1322 (dawgs0n)
+    pub fn cmd_build_accel_structs(&self, cmd: vk::CommandBuffer, builds: &[AccelStructBuild<'_>]) {
         let Some(ext) = self.device.ext_accel_struct.as_ref() else {
             return;
         };
-        let Some(dst_entry) = self.table.get(dst, as_parts) else {
-            return;
-        };
-        let built = build_inputs(inputs);
-        let ty = built.ty();
-        let geoms = built.geoms();
-        let ranges = built.ranges();
-        let prim_counts = built.counts();
-        let requested_flags = translate_build_flags(flags);
-        let want_update = (flags & AccelStructBuildFlags::PERFORM_UPDATE.0) != 0;
-        let src_entry = src.and_then(|s| self.table.get(s, as_parts));
-        let is_update = want_update
-            && src_entry.as_ref().is_some_and(|se| {
-                se.built
-                    && translate_level(se.level) == ty
-                    && se
-                        .build_flags
-                        .contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE)
-                    && se.geom_count == geoms.len() as u32
-                    && se.prim_counts.as_slice() == prim_counts
-            });
-        let mode = if is_update {
-            vk::BuildAccelerationStructureModeKHR::UPDATE
-        } else {
-            vk::BuildAccelerationStructureModeKHR::BUILD
-        };
-        let vk_flags = if is_update {
-            src_entry
-                .as_ref()
-                .map_or(requested_flags, |se| se.build_flags)
-        } else {
-            requested_flags
-        };
-        let src_handle = if is_update {
-            src_entry
-                .as_ref()
-                .map_or(vk::AccelerationStructureKHR::null(), |e| e.handle)
-        } else {
-            vk::AccelerationStructureKHR::null()
-        };
-        let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(ty)
-            .flags(vk_flags)
-            .mode(mode)
-            .src_acceleration_structure(src_handle)
-            .dst_acceleration_structure(dst_entry.handle)
-            .geometries(geoms)
-            .scratch_data(vk::DeviceOrHostAddressKHR {
-                device_address: scratch_va,
-            });
-        let range_slice: &[vk::AccelerationStructureBuildRangeInfoKHR] = ranges;
-        unsafe {
-            ext.cmd_build_acceleration_structures(
-                cmd,
-                std::slice::from_ref(&build_info),
-                &[range_slice],
-            );
-        }
-        let geom_count = geoms.len() as u32;
-        self.table.with_mut(dst, as_parts, |e| {
-            e.built = true;
-            e.build_flags = vk_flags;
-            e.geom_count = geom_count;
-            if e.prim_counts.as_slice() != prim_counts {
-                e.prim_counts.clear();
-                e.prim_counts.extend_from_slice(prim_counts);
+        let mut run: Vec<PendingBuild> = Vec::with_capacity(builds.len());
+        let mut keys: Vec<(u64, u64)> = Vec::with_capacity(builds.len());
+        for build in builds {
+            let Some(dst_vk) = self.table.with(build.dst, as_parts, |e| e.handle) else {
+                continue;
+            };
+            let src_candidate = self.update_src_candidate(build);
+            if aliases_run(&keys, dst_vk.as_raw(), src_candidate.as_raw()) {
+                self.flush_build_run(ext, cmd, &mut run);
+                keys.clear();
+                self.memory_barrier(cmd, (AS_BUILD, AS_WRITE), (AS_BUILD, AS_READ | AS_WRITE));
             }
-        });
-        if let Some((post_buf, post_offset)) = postbuild {
-            self.emit_postbuild_entry(
-                cmd,
-                &dst_entry,
-                RtPostbuildInfoKind::CompactedSize,
-                post_buf,
-                post_offset,
-            );
+            let pending = self.plan_build(build, dst_vk);
+            keys.push((dst_vk.as_raw(), pending.src_vk.as_raw()));
+            run.push(pending);
+        }
+        self.flush_build_run(ext, cmd, &mut run);
+    }
+
+    fn update_src_candidate(&self, build: &AccelStructBuild<'_>) -> vk::AccelerationStructureKHR {
+        if (build.flags & AccelStructBuildFlags::PERFORM_UPDATE.0) == 0 {
+            return vk::AccelerationStructureKHR::null();
+        }
+        build
+            .src
+            .and_then(|s| self.table.with(s, as_parts, |e| e.handle))
+            .unwrap_or_default()
+    }
+
+    // PERFORM_UPDATE is honoured only when `src` was built compatibly; otherwise this is a full BUILD.
+    fn plan_build(
+        &self,
+        build: &AccelStructBuild<'_>,
+        dst_vk: vk::AccelerationStructureKHR,
+    ) -> PendingBuild {
+        let inputs = build_inputs(build.inputs);
+        let want_update = (build.flags & AccelStructBuildFlags::PERFORM_UPDATE.0) != 0;
+        let update_from = build
+            .src
+            .filter(|_| want_update)
+            .and_then(|s| {
+                self.table.with(s, as_parts, |se| {
+                    let compatible = se.built
+                        && translate_level(se.level) == inputs.ty()
+                        && se
+                            .build_flags
+                            .contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE)
+                        && se.geom_count == inputs.geoms().len() as u32
+                        && se.prim_counts.as_slice() == inputs.counts();
+                    compatible.then_some((se.handle, se.build_flags))
+                })
+            })
+            .flatten();
+        let (mode, flags, src_vk) = match update_from {
+            Some((src_vk, flags)) => (vk::BuildAccelerationStructureModeKHR::UPDATE, flags, src_vk),
+            None => (
+                vk::BuildAccelerationStructureModeKHR::BUILD,
+                translate_build_flags(build.flags),
+                vk::AccelerationStructureKHR::null(),
+            ),
+        };
+        PendingBuild {
+            dst: build.dst,
+            dst_vk,
+            src_vk,
+            mode,
+            flags,
+            scratch_va: build.scratch_va,
+            inputs,
+        }
+    }
+
+    fn flush_build_run(
+        &self,
+        ext: &ash::khr::acceleration_structure::Device,
+        cmd: vk::CommandBuffer,
+        run: &mut Vec<PendingBuild>,
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        {
+            let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> = run
+                .iter()
+                .map(|p| {
+                    vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                        .ty(p.inputs.ty())
+                        .flags(p.flags)
+                        .mode(p.mode)
+                        .src_acceleration_structure(p.src_vk)
+                        .dst_acceleration_structure(p.dst_vk)
+                        .geometries(p.inputs.geoms())
+                        .scratch_data(vk::DeviceOrHostAddressKHR {
+                            device_address: p.scratch_va,
+                        })
+                })
+                .collect();
+            let ranges: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+                run.iter().map(|p| p.inputs.ranges()).collect();
+            unsafe {
+                ext.cmd_build_acceleration_structures(cmd, &infos, &ranges);
+            }
+        }
+        for p in run.drain(..) {
+            let geom_count = p.inputs.geoms().len() as u32;
+            let prim_counts = p.inputs.counts();
+            self.table.with_mut(p.dst, as_parts, |e| {
+                e.built = true;
+                e.build_flags = p.flags;
+                e.geom_count = geom_count;
+                if e.prim_counts.as_slice() != prim_counts {
+                    e.prim_counts.clear();
+                    e.prim_counts.extend_from_slice(prim_counts);
+                }
+            });
+        }
+    }
+
+    fn memory_barrier(
+        &self,
+        cmd: vk::CommandBuffer,
+        src: (vk::PipelineStageFlags2, vk::AccessFlags2),
+        dst: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    ) {
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(src.0)
+            .src_access_mask(src.1)
+            .dst_stage_mask(dst.0)
+            .dst_access_mask(dst.1);
+        let dep = vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier));
+        unsafe {
+            self.device.raw.cmd_pipeline_barrier2(cmd, &dep);
         }
     }
 
@@ -513,63 +655,39 @@ impl RtManager {
         dst: BufferId,
         dst_offset: u64,
     ) {
-        let Some(entry) = self.table.get(accel, as_parts) else {
+        if matches!(kind, RtPostbuildInfoKind::CompactedSize) {
+            self.cmd_write_accel_struct_compacted_sizes(cmd, &[accel], dst, dst_offset);
+            return;
+        }
+        let Some((handle, size)) = self.table.with(accel, as_parts, |e| (e.handle, e.size)) else {
             return;
         };
-        self.emit_postbuild_entry(cmd, &entry, kind, dst, dst_offset);
-    }
-
-    fn emit_postbuild_entry(
-        &self,
-        cmd: vk::CommandBuffer,
-        entry: &AccelStructEntry,
-        kind: RtPostbuildInfoKind,
-        dst: BufferId,
-        dst_offset: u64,
-    ) {
         let Some(dst_buf) = self.resources.get_buffer(dst) else {
             return;
         };
+        let raw = &self.device.raw;
         if matches!(
             kind,
             RtPostbuildInfoKind::CurrentSize | RtPostbuildInfoKind::ToolsVisualization
         ) {
-            let bytes = entry.size.to_le_bytes();
             unsafe {
-                self.device
-                    .raw
-                    .cmd_update_buffer(cmd, dst_buf.buffer, dst_offset, &bytes);
+                raw.cmd_update_buffer(cmd, dst_buf.buffer, dst_offset, &size.to_le_bytes());
             }
             return;
         }
         let Some(ext) = self.device.ext_accel_struct.as_ref() else {
             return;
         };
-        let (pool, slot, query_type) = match self.acquire_postbuild_slot(kind) {
-            Some(v) => v,
-            None => return,
+        let Some((pool, start, query_type)) = self.acquire_postbuild_slots(kind, 1) else {
+            return;
         };
-        let raw = &self.device.raw;
-        let pre_barrier = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
-            .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
-            .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
-            .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR);
-        let pre_dep =
-            vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&pre_barrier));
-        let post_barrier = vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::COPY)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ);
-        let post_dep =
-            vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&post_barrier));
+        let slot = start % POSTBUILD_RING_SLOTS;
+        self.postbuild_pre_barrier(cmd);
         unsafe {
-            raw.cmd_pipeline_barrier2(cmd, &pre_dep);
             raw.cmd_reset_query_pool(cmd, pool, slot, 1);
             ext.cmd_write_acceleration_structures_properties(
                 cmd,
-                std::slice::from_ref(&entry.handle),
+                std::slice::from_ref(&handle),
                 query_type,
                 pool,
                 slot,
@@ -584,13 +702,100 @@ impl RtManager {
                 8,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             );
-            raw.cmd_pipeline_barrier2(cmd, &post_dep);
         }
+        self.postbuild_post_barrier(cmd);
     }
 
-    fn acquire_postbuild_slot(
+    pub fn cmd_write_accel_struct_compacted_sizes(
+        &self,
+        cmd: vk::CommandBuffer,
+        accels: &[AccelStructHandle],
+        dst: BufferId,
+        dst_offset: u64,
+    ) {
+        let Some(ext) = self.device.ext_accel_struct.as_ref() else {
+            return;
+        };
+        // VUID-vkCmdWriteAccelerationStructuresPropertiesKHR-accelerationStructures-03431
+        let handles: Vec<vk::AccelerationStructureKHR> = accels
+            .iter()
+            .map(|&a| {
+                self.table
+                    .with(a, as_parts, |e| {
+                        let compactable = e.built
+                            && e.build_flags
+                                .contains(vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION);
+                        compactable.then_some(e.handle)
+                    })
+                    .flatten()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let valid: Vec<bool> = handles
+            .iter()
+            .map(|h| *h != vk::AccelerationStructureKHR::null())
+            .collect();
+        let total = valid.iter().filter(|&&v| v).count();
+        if total == 0 {
+            return;
+        }
+        let Some(dst_buf) = self.resources.get_buffer(dst) else {
+            return;
+        };
+        let n = u32::try_from(total).unwrap_or(u32::MAX);
+        let Some((pool, start, query_type)) =
+            self.acquire_postbuild_slots(RtPostbuildInfoKind::CompactedSize, n)
+        else {
+            return;
+        };
+        let raw = &self.device.raw;
+        self.postbuild_pre_barrier(cmd);
+        for chunk in plan_query_chunks(&valid, start, POSTBUILD_RING_SLOTS) {
+            if chunk.new_cycle {
+                let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+                let rw = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+                self.memory_barrier(cmd, COPY_WRITE, (all, rw));
+            }
+            let range = chunk.first..chunk.first + chunk.len as usize;
+            unsafe {
+                raw.cmd_reset_query_pool(cmd, pool, chunk.slot, chunk.len);
+                ext.cmd_write_acceleration_structures_properties(
+                    cmd,
+                    &handles[range],
+                    query_type,
+                    pool,
+                    chunk.slot,
+                );
+                raw.cmd_copy_query_pool_results(
+                    cmd,
+                    pool,
+                    chunk.slot,
+                    chunk.len,
+                    dst_buf.buffer,
+                    dst_offset + 8 * chunk.first as u64,
+                    8,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                );
+            }
+        }
+        self.postbuild_post_barrier(cmd);
+    }
+
+    fn postbuild_pre_barrier(&self, cmd: vk::CommandBuffer) {
+        self.memory_barrier(cmd, (AS_BUILD, AS_WRITE), (AS_BUILD, AS_READ));
+    }
+
+    fn postbuild_post_barrier(&self, cmd: vk::CommandBuffer) {
+        let host_or_all = vk::PipelineStageFlags2::HOST | vk::PipelineStageFlags2::ALL_COMMANDS;
+        let reads = vk::AccessFlags2::HOST_READ | vk::AccessFlags2::MEMORY_READ;
+        self.memory_barrier(cmd, COPY_WRITE, (host_or_all, reads));
+    }
+
+    // Returns the raw cursor value of `n` consecutive ring slots; slot = raw % POSTBUILD_RING_SLOTS.
+    fn acquire_postbuild_slots(
         &self,
         kind: RtPostbuildInfoKind,
+        n: u32,
     ) -> Option<(vk::QueryPool, u32, vk::QueryType)> {
         let mut guard = self.postbuild.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
@@ -616,20 +821,22 @@ impl RtManager {
             });
         }
         let pools = guard.as_ref()?;
-        let slot = pools.cursor.fetch_add(1, Ordering::Relaxed) % POSTBUILD_RING_SLOTS;
-        match kind {
-            RtPostbuildInfoKind::CompactedSize => Some((
+        let (pool, query_type) = match kind {
+            RtPostbuildInfoKind::CompactedSize => (
                 pools.compacted,
-                slot,
                 vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-            )),
-            RtPostbuildInfoKind::Serialization => Some((
+            ),
+            RtPostbuildInfoKind::Serialization => (
                 pools.serialized,
-                slot,
                 vk::QueryType::ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR,
-            )),
-            _ => None,
-        }
+            ),
+            _ => return None,
+        };
+        Some((
+            pool,
+            pools.cursor.fetch_add(n, Ordering::Relaxed),
+            query_type,
+        ))
     }
 }
 
@@ -655,5 +862,96 @@ impl Drop for RtManager {
                 self.device.raw.destroy_query_pool(pools.serialized, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(valid: &[bool], start: u32) -> Vec<(usize, u32, u32, bool)> {
+        let chunks = plan_query_chunks(valid, start, 8);
+        chunks
+            .iter()
+            .map(|c| (c.first, c.len, c.slot, c.new_cycle))
+            .collect()
+    }
+
+    #[test]
+    fn run_splits_on_duplicate_dst() {
+        assert!(aliases_run(&[(1, 0)], 1, 0));
+        assert!(aliases_run(&[(1, 1)], 1, 1));
+    }
+
+    #[test]
+    fn run_splits_when_src_is_an_earlier_dst() {
+        assert!(aliases_run(&[(1, 0), (2, 0)], 3, 2));
+    }
+
+    #[test]
+    fn run_splits_when_dst_is_an_earlier_src() {
+        assert!(aliases_run(&[(1, 7)], 7, 0));
+        assert!(aliases_run(&[(1, 7)], 7, 7));
+    }
+
+    #[test]
+    fn in_place_updates_and_shared_sources_stay_in_one_run() {
+        assert!(!aliases_run(&[], 5, 5));
+        assert!(!aliases_run(&[(1, 1), (2, 0)], 3, 3));
+        assert!(!aliases_run(&[(1, 9)], 2, 9));
+        assert!(!aliases_run(&[(1, 0), (2, 0)], 3, 0));
+    }
+
+    #[test]
+    fn valid_segments_are_maximal_and_contiguous() {
+        assert!(valid_segments(&[]).is_empty());
+        assert!(valid_segments(&[false, false]).is_empty());
+        assert_eq!(valid_segments(&[true, true, true]), vec![0..3]);
+        assert_eq!(
+            valid_segments(&[false, true, true, false, false, true, false, true]),
+            vec![1..3, 5..6, 7..8]
+        );
+    }
+
+    #[test]
+    fn query_chunks_empty_when_nothing_valid() {
+        assert!(plan(&[], 0).is_empty());
+        assert!(plan(&[false; 4], 3).is_empty());
+    }
+
+    #[test]
+    fn query_chunks_split_at_ring_end() {
+        assert_eq!(plan(&[true; 5], 6), [(0, 2, 6, false), (2, 3, 0, false)]);
+        assert_eq!(
+            plan(&[true; 4], u32::MAX - 1),
+            [(0, 2, 6, false), (2, 2, 0, false)]
+        );
+    }
+
+    #[test]
+    fn query_chunks_follow_segments_on_consecutive_slots() {
+        let expected = [(0, 1, 7, false), (1, 1, 0, false), (3, 1, 1, false)];
+        assert_eq!(plan(&[true, true, false, true], 7), expected);
+    }
+
+    #[test]
+    fn query_chunks_beyond_capacity_mark_each_new_cycle() {
+        let expected = [(0, 5, 3, false), (5, 3, 0, false), (8, 5, 3, true)];
+        let tail = [(13, 3, 0, false), (16, 4, 3, true)];
+        assert_eq!(plan(&[true; 20], 3), [&expected[..], &tail[..]].concat());
+    }
+
+    #[test]
+    fn query_chunks_cover_every_valid_entry_within_the_production_ring() {
+        assert_eq!((1u64 << 32) % u64::from(POSTBUILD_RING_SLOTS), 0);
+        let n = POSTBUILD_RING_SLOTS as usize * 2 + 5;
+        let mut valid = vec![true; n];
+        valid[100] = false;
+        let chunks = plan_query_chunks(&valid, POSTBUILD_RING_SLOTS - 10, POSTBUILD_RING_SLOTS);
+        let covered: usize = chunks.iter().map(|c| c.len as usize).sum();
+        assert_eq!(covered, n - 1);
+        let in_ring = |c: &QueryChunk| c.len > 0 && c.slot + c.len <= POSTBUILD_RING_SLOTS;
+        assert!(chunks.iter().all(in_ring));
+        assert_eq!(chunks.iter().filter(|c| c.new_cycle).count(), 2);
     }
 }

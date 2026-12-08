@@ -1,4 +1,4 @@
-use larp_gpu_abi::RetilePassDesc;
+use larp_gpu_abi::{AccelStructBuild, RetilePassDesc};
 
 use super::*;
 
@@ -315,7 +315,21 @@ impl CmdManager {
         scratch_va: u64,
         postbuild: Option<(BufferId, u64)>,
     ) {
-        if self.device.ext_accel_struct.is_none() {
+        let build = AccelStructBuild {
+            dst,
+            src,
+            inputs,
+            flags,
+            scratch_va,
+        };
+        self.cmd_build_accel_structs(cmd, std::slice::from_ref(&build));
+        if let Some((post_buf, post_offset)) = postbuild {
+            self.cmd_write_accel_struct_compacted_sizes(cmd, &[dst], post_buf, post_offset);
+        }
+    }
+
+    pub fn cmd_build_accel_structs(&self, cmd: CmdListHandle, builds: &[AccelStructBuild<'_>]) {
+        if builds.is_empty() || self.device.ext_accel_struct.is_none() {
             return;
         }
         let Some(slot_arc) = self.get_slot(cmd) else {
@@ -323,21 +337,20 @@ impl CmdManager {
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
-        let as_kind = match inputs {
-            AccelStructInputs::TopLevel { .. } => {
-                crate::prof::inc_tlas_builds();
-                StampKind::TlasBuild
+        let mut as_kind = StampKind::BlasBuild;
+        for build in builds {
+            match build.inputs {
+                AccelStructInputs::TopLevel { .. } => {
+                    crate::prof::inc_tlas_builds();
+                    as_kind = StampKind::TlasBuild;
+                }
+                AccelStructInputs::BottomLevel { .. } => crate::prof::inc_blas_builds(),
             }
-            AccelStructInputs::BottomLevel { .. } => {
-                crate::prof::inc_blas_builds();
-                StampKind::BlasBuild
-            }
-        };
+        }
         let q_build = self
             .prof
             .begin_scope(slot.buf, slot.queue, slot.rendering_active);
-        self.rt
-            .cmd_build_accel_struct(slot.buf, dst, src, inputs, flags, scratch_va, None);
+        self.rt.cmd_build_accel_structs(slot.buf, builds);
         self.prof.end_scope(
             slot.buf,
             slot.queue,
@@ -347,28 +360,38 @@ impl CmdManager {
             0,
             0,
         );
-        if let Some((post_buf, post_offset)) = postbuild {
-            crate::prof::inc_as_queries();
-            let q_qry = self
-                .prof
-                .begin_scope(slot.buf, slot.queue, slot.rendering_active);
-            self.rt.cmd_emit_accel_struct_postbuild_info(
-                slot.buf,
-                dst,
-                RtPostbuildInfoKind::CompactedSize,
-                post_buf,
-                post_offset,
-            );
-            self.prof.end_scope(
-                slot.buf,
-                slot.queue,
-                slot.rendering_active,
-                q_qry,
-                StampKind::AsQuery,
-                0,
-                0,
-            );
+    }
+
+    pub fn cmd_write_accel_struct_compacted_sizes(
+        &self,
+        cmd: CmdListHandle,
+        accels: &[AccelStructHandle],
+        dst: BufferId,
+        dst_offset: u64,
+    ) {
+        if accels.is_empty() || self.device.ext_accel_struct.is_none() {
+            return;
         }
+        let Some(slot_arc) = self.get_slot(cmd) else {
+            return;
+        };
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.end_rendering_slot(&mut slot);
+        crate::prof::inc_as_queries();
+        let q_qry = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+        self.rt
+            .cmd_write_accel_struct_compacted_sizes(slot.buf, accels, dst, dst_offset);
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_qry,
+            StampKind::AsQuery,
+            0,
+            0,
+        );
     }
 
     pub fn cmd_copy_accel_struct(

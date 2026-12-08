@@ -92,7 +92,12 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
                 );
             }
         };
+        // lobomfz/PengVIn #1322 (dawgs0n): one pooled readback buffer, one slot per compaction-posting build.
+        let post_slots = raw_blas.iter().chain(raw_tlas.iter()).filter(|(_, h, _, posts)| !posts.is_empty() && (h.flags & ALLOW_COMPACTION) != 0).count() as u64;
+        let shared_post = if post_slots > 0 { PostBuild::zeroed(backend, post_slots) } else { None };
+        let mut next_slot = 0u32;
         for (dest, mut h, source, posts) in raw_blas.into_iter().chain(raw_tlas.into_iter()) {
+            let wants_post = !posts.is_empty() && (h.flags & ALLOW_COMPACTION) != 0;
             let mut geometries = Vec::new();
             let mut instance_va = 0u64;
             let mut tlas_range: Option<Arc<Range>> = None;
@@ -318,17 +323,12 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
             let scratch_offset = scratch_len;
             scratch_len += need;
 
-            let post = if !posts.is_empty() && (h.flags & ALLOW_COMPACTION) != 0 {
-                backend
-                    .create_buffer(MemoryKind::ReadBack, MemoryPool::RayTracing, 8, false, false)
-                    .ok()
-                    .and_then(|pb| {
-                        let ptr = backend.buffer_mapped_ptr(pb)?;
-                        unsafe { std::ptr::write_bytes(ptr, 0, 8) };
-                        Some((Arc::new(PostBuild { buf: pb, data: ptr.cast() }), 0u32))
-                    })
-            } else {
-                None
+            let post = match &shared_post {
+                Some(shared) if wants_post => {
+                    next_slot += 1;
+                    Some((shared.clone(), next_slot - 1))
+                }
+                _ => None,
             };
 
             let mut tri_range = None;
@@ -433,13 +433,11 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
                             }
                         }
                     }
-                    let mut has_blas = false;
-                    let mut emitted_tlas_barrier = false;
-                    let mut written_dests = BTreeSet::new();
-                    for job in &pending {
-                        if job.top && has_blas && !emitted_tlas_barrier {
-                            emitted_tlas_barrier = true;
-                            emit_barrier(
+                    let keys: Vec<(u64, u64, bool)> = pending.iter().map(|j| (j.dest, j.source, j.top)).collect();
+                    for (run, barrier) in plan_build_runs(&keys) {
+                        match barrier {
+                            RunBarrier::None => {}
+                            RunBarrier::BlasToTlas => emit_barrier(
                                 backend,
                                 l.list,
                                 BarrierSync::BUILD_RTAS.0,
@@ -448,56 +446,63 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
                                 BarrierAccess::RTAS_READ.0
                                     | BarrierAccess::RTAS_WRITE.0
                                     | BarrierAccess::SHADER_RESOURCE.0,
-                            );
-                            written_dests.clear();
-                        } else if written_dests.contains(&job.dest)
-                            || (job.source != 0 && written_dests.contains(&job.source))
-                        {
-                            emit_barrier(
+                            ),
+                            RunBarrier::Conflict => emit_barrier(
                                 backend,
                                 l.list,
                                 BarrierSync::BUILD_RTAS.0,
                                 BarrierAccess::RTAS_WRITE.0,
                                 BarrierSync::BUILD_RTAS.0,
                                 BarrierAccess::RTAS_READ.0 | BarrierAccess::RTAS_WRITE.0,
-                            );
-                            written_dests.clear();
+                            ),
                         }
-                        let scratch_va = scratch_base + job.scratch_offset;
-                        let post_arg = job.post.as_ref().map(|(pb, slot)| (pb.buf, u64::from(*slot) * 8));
+                        let jobs = &pending[run];
                         if trace_ops() {
-                            l.note_pipeline(&format!(
-                                "[bvh build top={} count={} flags={:#x} scratch_va={:#x} posts={}]",
-                                job.top, job.count, job.flags, scratch_va, job.posts.len()
-                            ));
-                        }
-                        if crate::host::breadcrumbs_on() {
-                            let kind = if job.top { "tlas" } else { "blas" };
-                            backend.cmd_set_marker(l.list, &format!("rt:build:{kind} count={} flags={:#x}", job.count, job.flags));
-                        }
-                        backend.cmd_build_accel_struct(
-                            l.list,
-                            job.handle,
-                            job.src_handle,
-                            &job.inputs,
-                            job.flags,
-                            scratch_va,
-                            post_arg,
-                        );
-                        if let Some((pb, slot)) = &job.post {
-                            let mut pm = POST_MAP.lock().unwrap_or_else(|e| e.into_inner());
-                            for &post_addr in &job.posts {
-                                pm.insert(post_addr as usize, (pb.clone(), *slot));
+                            for job in jobs {
+                                l.note_pipeline(&format!(
+                                    "[bvh build top={} count={} flags={:#x} scratch_va={:#x} posts={}]",
+                                    job.top, job.count, job.flags, scratch_base + job.scratch_offset, job.posts.len()
+                                ));
                             }
                         }
-                        written_dests.insert(job.dest);
-                        if !job.top {
-                            has_blas = true;
-                            BLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            TLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+                        if crate::host::breadcrumbs_on() {
+                            let kind = if jobs[0].top { "tlas" } else { "blas" };
+                            backend.cmd_set_marker(l.list, &format!("rt:build:{kind} batch={} flags={:#x}", jobs.len(), jobs[0].flags));
                         }
-                        BUILDS.fetch_add(1, Ordering::Relaxed);
+                        let builds: Vec<AccelStructBuild> = jobs
+                            .iter()
+                            .map(|job| AccelStructBuild {
+                                dst: job.handle,
+                                src: job.src_handle,
+                                inputs: &job.inputs,
+                                flags: job.flags,
+                                scratch_va: scratch_base + job.scratch_offset,
+                            })
+                            .collect();
+                        backend.cmd_build_accel_structs(l.list, &builds);
+                        // The size query runs per run so a dest rebuilt by a later run still reports this build's size.
+                        let posted: Vec<(AccelStructHandle, BufferId, u32)> =
+                            jobs.iter().filter_map(|j| j.post.as_ref().map(|(pb, slot)| (j.handle, pb.buf, *slot))).collect();
+                        let slots: Vec<u32> = posted.iter().map(|p| p.2).collect();
+                        for seg in slot_segments(&slots) {
+                            let handles: Vec<AccelStructHandle> = posted[seg.clone()].iter().map(|p| p.0).collect();
+                            let (_, buf, first_slot) = posted[seg.start];
+                            backend.cmd_write_accel_struct_compacted_sizes(l.list, &handles, buf, 8 * u64::from(first_slot));
+                        }
+                        for job in jobs {
+                            if let Some((pb, slot)) = &job.post {
+                                let mut pm = POST_MAP.lock().unwrap_or_else(|e| e.into_inner());
+                                for &post_addr in &job.posts {
+                                    pm.insert(post_addr as usize, (pb.clone(), *slot));
+                                }
+                            }
+                            if job.top {
+                                TLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                BLAS_BUILDS.fetch_add(1, Ordering::Relaxed);
+                            }
+                            BUILDS.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     emit_barrier(
                         backend,
@@ -540,4 +545,138 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
             l.hold(Box::new(PooledTempBufs(held_bufs)));
         }
     });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RunBarrier {
+    None,
+    BlasToTlas,
+    Conflict,
+}
+
+// keys are (dest, source with 0 = none, top) in build order; returns each independent run and the barrier emitted before it.
+pub(super) fn plan_build_runs(keys: &[(u64, u64, bool)]) -> Vec<(std::ops::Range<usize>, RunBarrier)> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    let mut barrier = RunBarrier::None;
+    let mut seen_blas = false;
+    let mut tlas_barrier_done = false;
+    let mut written = BTreeSet::new();
+    let mut read = BTreeSet::new();
+    for (j, &(dest, source, top)) in keys.iter().enumerate() {
+        let cut = if top && seen_blas && !tlas_barrier_done {
+            // The first TLAS reads every BLAS recorded so far.
+            tlas_barrier_done = true;
+            Some(RunBarrier::BlasToTlas)
+        } else if written.contains(&dest) || (source != 0 && written.contains(&source)) || read.contains(&dest) {
+            // WAW on dest, RAW on source, or WAR when dest is a source an earlier build of this run still reads.
+            Some(RunBarrier::Conflict)
+        } else {
+            None
+        };
+        if let Some(next) = cut {
+            runs.push((start..j, barrier));
+            start = j;
+            barrier = next;
+            written.clear();
+            read.clear();
+        }
+        written.insert(dest);
+        // An in-place update (source == dest) reads and writes one structure inside a single build.
+        if source != 0 && source != dest {
+            read.insert(source);
+        }
+        seen_blas |= !top;
+    }
+    if start < keys.len() {
+        runs.push((start..keys.len(), barrier));
+    }
+    runs
+}
+
+// Splits ascending readback slots into maximal consecutive segments, as index ranges into `slots`.
+pub(super) fn slot_segments(slots: &[u32]) -> Vec<std::ops::Range<usize>> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for i in 1..=slots.len() {
+        if i == slots.len() || slots[i] != slots[i - 1] + 1 {
+            if start < i {
+                segments.push(start..i);
+            }
+            start = i;
+        }
+    }
+    segments
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::{plan_build_runs, slot_segments, RunBarrier};
+
+    #[test]
+    fn independent_blases_form_one_run() {
+        let keys = [(1, 0, false), (2, 0, false), (3, 0, false)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..3, RunBarrier::None)]);
+    }
+
+    #[test]
+    fn blas_then_tlas_splits_with_blas_to_tlas_barrier() {
+        let keys = [(1, 0, false), (2, 0, false), (10, 0, true), (11, 0, true)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..2, RunBarrier::None), (2..4, RunBarrier::BlasToTlas)]);
+    }
+
+    #[test]
+    fn tlas_only_batch_is_one_run() {
+        let keys = [(10, 0, true), (11, 0, true)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..2, RunBarrier::None)]);
+    }
+
+    #[test]
+    fn duplicate_dest_splits() {
+        let keys = [(1, 0, false), (2, 0, false), (1, 0, false)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..2, RunBarrier::None), (2..3, RunBarrier::Conflict)]);
+    }
+
+    #[test]
+    fn source_written_earlier_splits() {
+        let keys = [(1, 0, false), (2, 1, false)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..1, RunBarrier::None), (1..2, RunBarrier::Conflict)]);
+    }
+
+    #[test]
+    fn dest_equal_to_earlier_source_splits() {
+        let keys = [(2, 1, false), (1, 0, false)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..1, RunBarrier::None), (1..2, RunBarrier::Conflict)]);
+    }
+
+    #[test]
+    fn in_place_update_stays_in_one_run() {
+        let keys = [(1, 1, false), (2, 2, false), (3, 0, false)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..3, RunBarrier::None)]);
+    }
+
+    #[test]
+    fn conflict_barrier_resets_hazard_tracking() {
+        let keys = [(1, 0, false), (1, 0, false), (2, 0, false)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..1, RunBarrier::None), (1..3, RunBarrier::Conflict)]);
+    }
+
+    #[test]
+    fn tlas_barrier_is_emitted_once() {
+        let keys = [(1, 0, false), (10, 0, true), (11, 0, true)];
+        assert_eq!(plan_build_runs(&keys), vec![(0..1, RunBarrier::None), (1..3, RunBarrier::BlasToTlas)]);
+    }
+
+    #[test]
+    fn empty_plan() {
+        assert!(plan_build_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn slot_segments_split_on_gaps() {
+        assert_eq!(slot_segments(&[3, 4, 5]), vec![0..3]);
+        assert_eq!(slot_segments(&[0, 1, 3, 4, 7]), vec![0..2, 2..4, 4..5]);
+        assert_eq!(slot_segments(&[2]), vec![0..1]);
+        assert!(slot_segments(&[]).is_empty());
+    }
 }

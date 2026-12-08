@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use larp_gpu_abi::{
-    AccelStructCopyMode, AccelStructHandle, AccelStructInputs, AccelStructLevel,
+    AccelStructBuild, AccelStructCopyMode, AccelStructHandle, AccelStructInputs, AccelStructLevel,
     AccelStructPrebuildInfo, BackendResult, Box3d, BufferBarrier, BufferId, BufferSrvDesc,
     BufferUavDesc, CardComparePassDesc, CardFetchPassDesc, CbvDesc, ClearValue, CmdListHandle,
     CmdSigHandle, ComputePipelineDesc, CopyBufferRegion, DescHeapHandle, DescHeapInfo,
@@ -807,6 +807,19 @@ impl HostBackend for VulkanBackend {
         mode: AccelStructCopyMode,
     ) {
         self.cmd.cmd_copy_accel_struct(cmd, dst, src, mode);
+    }
+    fn cmd_build_accel_structs(&self, cmd: CmdListHandle, builds: &[AccelStructBuild<'_>]) {
+        self.cmd.cmd_build_accel_structs(cmd, builds);
+    }
+    fn cmd_write_accel_struct_compacted_sizes(
+        &self,
+        cmd: CmdListHandle,
+        accels: &[AccelStructHandle],
+        dst: BufferId,
+        dst_offset: u64,
+    ) {
+        self.cmd
+            .cmd_write_accel_struct_compacted_sizes(cmd, accels, dst, dst_offset);
     }
     fn cmd_emit_accel_struct_postbuild_info(
         &self,
