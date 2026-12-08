@@ -40,6 +40,8 @@ pub(super) struct Store {
     pub(super) looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     pub(super) limit: u64,
+    /// What the handles' lock let go (textures, records, upload memory), dropped after it ([`with_mips`]): their drops retire host objects under the host's submission lock.
+    pub(super) gone: Vec<Box<dyn Send>>,
 }
 
 impl Store {
@@ -89,7 +91,9 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(superseded) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes }) {
+            self.gone.push(Box::new(superseded));
+        }
         true
     }
 
@@ -103,7 +107,9 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(unmade) = self.by_name.remove(&name) {
+                self.gone.push(Box::new(unmade));
+            }
             return;
         };
         self.tick += 1;
@@ -180,7 +186,9 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        let bytes = s.bytes;
+        self.gone.push(Box::new(s));
+        Some(bytes)
     }
 }
 

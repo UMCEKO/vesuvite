@@ -20,7 +20,8 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    let memory = Memory::zeroed(len as usize);
+    let (change, check) = with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -71,15 +72,17 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
-        m.buffers.insert(
+        (change, check)
+    });
+    let at = memory.at;
+    with_buffers(|buffers| {
+        buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
         );
         BUFFERS.fetch_add(1, Relaxed);
-        at
-    })
+    });
+    at
 }
 
 /// Every read of the handle's open change has been asked for
@@ -226,9 +229,9 @@ pub fn destination(at: usize, len: usize) -> Destination {
         return Destination::Title;
     }
     let end = at.saturating_add(len);
-    let found = with_mips(|m| {
-        let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
-        let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
+    let found = with_buffers(|buffers| {
+        let before = buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
+        let after = buffers.range(at..end).next().filter(|&(&a, _)| a > at);
         match (before, after) {
             (Some((&a, b)), None) if end <= a + b.memory.len => {
                 Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
@@ -272,20 +275,16 @@ pub fn landed(into: Destination, ok: bool) {
     if hold.len == 0 {
         return;
     }
-    // The buffer, once all its bytes have landed, with what its change
-    // needs for the detiling (or, a read for the check, the found texture).
+    // The buffer once all its bytes have landed, with what its change needs for the detiling (or, a read for the check, the found texture).
     enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
-        Check(Box<Check>, Image),
+        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, origin: (Kind, bool) },
+        Check(Box<Check>),
     }
-    type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
-    let complete = with_mips(|m| {
-        // The hold keeps the memory, so no other buffer starts at its
-        // address: the entry there, if any, is the hold's buffer. None: every
-        // byte of it had landed before, all this request's among them.
-        let start = hold.memory.at as usize;
-        let (from, len) = (hold.from, hold.len);
-        let Some(b) = m.buffers.get_mut(&start) else {
+    // The hold keeps the memory, so the entry at its address, if any, is the hold's buffer; none: every byte of it had landed before.
+    let start = hold.memory.at as usize;
+    let (from, len) = (hold.from, hold.len);
+    let complete = with_buffers(|buffers| {
+        let Some(b) = buffers.get_mut(&start) else {
             premise(OUTSIDE, || {
                 format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
             });
@@ -293,8 +292,7 @@ pub fn landed(into: Destination, ok: bool) {
         };
         let size = b.memory.len;
         if from + len > size {
-            // (Not by `destination`, which refuses it: its bytes are not
-            // counted.)
+            // (Not by `destination`, which refuses it: its bytes are not counted.)
             let handle = b.handle;
             premise(OUTSIDE, || {
                 format!("a request of {len:#x} bytes at {from:#x} of handle {handle:#x}'s buffer of {size:#x} runs past it")
@@ -316,40 +314,45 @@ pub fn landed(into: Destination, ok: bool) {
         if b.covered < size {
             return None;
         }
-        let mut b = m.buffers.remove(&start)?;
+        let b = buffers.remove(&start)?;
         BUFFERS.fetch_sub(1, Relaxed);
-        let handle = b.handle;
-        if b.failed {
-            premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
-        }
-        // A read for the check alone: compared whether the handle lives or
-        // not, with no change to wait for it.
-        if let Some(check) = b.check.take() {
-            if b.failed {
-                return None;
-            }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
-            return Some((b, Work::Check(check, image)));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
-        let id = b.change?;
-        let cpu = r.range.cpu_read;
-        let origin = (r.range.kind, r.range.shifted);
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
-        if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
-        }
-        // (Nothing to detile: the change goes on without it.)
-        c.open -= 1;
-        advance(&mut m.store, handle, r);
-        None
+        Some(b)
     });
-    let Some((b, work)) = complete else { return };
+    let Some(mut b) = complete else { return };
     let handle = b.handle;
-    let shifted_image = |image: Image| match image {
-        Some((Some(layout), first)) => Some((layout, first)),
-        Some((None, first)) => {
+    if b.failed {
+        premise(UNLANDED, || format!("a read into handle {handle:#x}'s buffer failed: its levels are not uploaded"));
+    }
+    // A read for the check alone is compared whether the handle lives or not, with no change to wait for it.
+    let (work, shift) = match b.check.take() {
+        Some(_) if b.failed => return,
+        Some(check) => {
+            let shift = (check.shifted && check.first > 0).then_some((check.key, check.first));
+            (Work::Check(check), shift)
+        }
+        None => {
+            let work = with_mips(|m| {
+                let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+                let id = b.change?;
+                let cpu = r.range.cpu_read;
+                let origin = (r.range.kind, r.range.shifted);
+                let c = r.changes.iter_mut().find(|c| c.id == id)?;
+                if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
+                    let shift = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
+                    return Some((Work::Change { id, shape, hosted, new: c.new, cpu, origin }, shift));
+                }
+                // (Nothing to detile: the change goes on without it.)
+                c.open -= 1;
+                advance(&mut m.store, handle, r);
+                None
+            });
+            let Some(work) = work else { return };
+            work
+        }
+    };
+    let image = shift.and_then(|(key, first)| match shifted_layout(&key, first) {
+        Some(layout) => Some((layout, first)),
+        None => {
             premise(PLACE, || {
                 format!(
                     "the layout library knows no console layout of handle {handle:#x}'s description shifted to level \
@@ -358,20 +361,17 @@ pub fn landed(into: Destination, ok: bool) {
             });
             None
         }
-        None => None,
-    };
+    });
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
     let (id, d, shape, new, origin) = match work {
-        Work::Check(check, image) => {
-            let image = shifted_image(image);
+        Work::Check(check) => {
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            let image = shifted_image(image);
+        Work::Change { id, shape, hosted, new, cpu, origin } => {
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
         }

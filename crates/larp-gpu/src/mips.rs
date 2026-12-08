@@ -78,10 +78,7 @@
 //! new one's copies run before every list that can read it
 //! (`crate::texevents::hold`).
 //!
-//! **Locks.** One lock over the handles and their buffers, taken before the
-//! registry's and the upload queue's, never under either. The detiling runs
-//! with no lock; what it made is queued under the handles' lock, with the
-//! completion that may follow.
+//! **Locks.** In the order at [`MIPS`]; a buffer's zeroing, the detiling and the drops of what the handles' lock let go run with no lock, and what the detiling made is queued under the handles' lock with the completion that may follow.
 //!
 //! **Release.** The record goes, and the entry with it
 //! (`crate::texevents::handle_released`): the slots showing its texture keep
@@ -535,16 +532,45 @@ struct Slot {
 struct Mips {
     slots: Vec<Slot>,
     free: VecDeque<u32>,
-    /// By the address of their bytes.
-    buffers: BTreeMap<usize, Buffer>,
     store: Store,
 }
 
+// Lock order: MIPS (the handles and the store) before OPS before the registry's; TRANSIENT is taken alone, never with MIPS held or under it.
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
+/// The transient buffers, by the address of their bytes.
+static TRANSIENT: Mutex<BTreeMap<usize, Buffer>> = Mutex::new(BTreeMap::new());
+
+/// `f` under the handles' lock; what it let go ([`Store::gone`]) is dropped after the lock.
+#[cfg_attr(test, track_caller)]
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (r, gone) = held(&MIPS, |g| {
+        let m = g.get_or_insert_with(Mips::default);
+        let r = f(m);
+        (r, std::mem::take(&mut m.store.gone))
+    });
+    drop(gone);
+    r
+}
+
+/// `f` under the transient buffers' lock.
+#[cfg_attr(test, track_caller)]
+fn with_buffers<R>(f: impl FnOnce(&mut BTreeMap<usize, Buffer>) -> R) -> R {
+    held(&TRANSIENT, f)
+}
+
+/// `f` on what `lock` guards, its wait and hold timed at the caller's site in test builds.
+#[cfg_attr(test, track_caller)]
+fn held<T, R>(lock: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> R {
+    #[cfg(test)]
+    let asked = std::time::Instant::now();
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    let got = std::time::Instant::now();
+    let r = f(&mut g);
+    #[cfg(test)]
+    lock_tests::note(std::panic::Location::caller(), asked, got);
+    r
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -693,6 +719,7 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
         None => {
             premise(UNKNOWN, || "every handle index is in use: a handle of no record is handed out".into());
             let_go(&mut m.store, &record);
+            m.store.gone.push(Box::new(record));
             return HANDLE;
         }
     };
@@ -715,7 +742,9 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+    if let Some(record) = slot.record.take() {
+        m.store.gone.push(Box::new(record));
+    }
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
     crate::texevents::handle_released(handle);
@@ -781,3 +810,6 @@ pub use plan::*;
 mod stats;
 #[allow(unused_imports)]
 pub use stats::*;
+
+#[cfg(test)]
+mod lock_tests;

@@ -23,10 +23,12 @@ thread_local! {
 /// and its upload memory goes.
 pub(crate) fn sent(handle: u64) {
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
+        if let Ok(r) = record_in(&mut m.slots, handle)
             && let Some(l) = r.loaded.as_mut()
         {
-            l.unsent = None;
+            if let Some(unsent) = l.unsent.take() {
+                m.store.gone.push(Box::new(unsent));
+            }
             l.sent = true;
         }
     });
