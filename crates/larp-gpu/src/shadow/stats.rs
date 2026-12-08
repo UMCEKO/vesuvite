@@ -225,47 +225,165 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    const EVERY_MS: u64 = 500;
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in it goes after the shortest wait.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    let idle = |s: &Shadow| {
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+    };
+    sweep(idle, |s| crate::host::references(&s.buffer));
+}
+
+/// What [`sweep`] does with a window: kept, let go now, or let go once `crate::memory` gives its number back.
+#[derive(Debug, PartialEq, Eq)]
+enum Sweep {
+    Keep,
+    LetGo,
+    Numbered,
+}
+
+/// A window under `keys` keys whose `Arc` has `strong` holders and whose buffer `refs` references; owned ones hold their bytes alone.
+fn sweep_class(strong: usize, keys: usize, refs: u32, owned: bool, idle: bool) -> Sweep {
+    if !idle || owned {
+        return Sweep::Keep;
+    }
+    if strong == keys && refs <= 1 {
+        Sweep::LetGo
+    } else if strong == keys + 1 {
+        // The one more holder may be a numbering, whose heap runs' slots keep the buffer until they are next brought up to date.
+        Sweep::Numbered
+    } else {
+        Sweep::Keep
+    }
+}
+
+/// Whether a window whose number was given back goes: only its keys hold it, and only the `runs` heap runs that showed it keep its buffer.
+fn final_ok(strong: usize, keys: usize, refs: u32, runs: u32, idle: bool) -> bool {
+    idle && strong == keys && refs <= 1 + runs
+}
+
+/// Under [`LOOSE`]: moves the windows to let go now into `let_go`, and gives the numbered ones to ask `crate::memory` about, each with its keys.
+fn sweep_candidates(
+    map: &mut LooseMap,
+    idle: impl Fn(&Shadow) -> bool,
+    refs: impl Fn(&Shadow) -> u32,
+    let_go: &mut Vec<Arc<Shadow>>,
+) -> Vec<(usize, Vec<(u64, u64)>)> {
+    let mut by_copy: std::collections::BTreeMap<usize, Vec<(u64, u64)>> = Default::default();
+    for (key, s) in map.iter() {
+        by_copy.entry(Arc::as_ptr(s) as usize).or_default().push(*key);
+    }
+    let mut candidates = Vec::new();
+    for (copy, keys) in by_copy {
+        let Some(s) = map.get(&keys[0]) else { continue };
+        match sweep_class(Arc::strong_count(s), keys.len(), refs(s), s.owned, idle(s)) {
+            Sweep::Keep => {}
+            Sweep::LetGo => let_go.extend(take_keys(map, &keys)),
+            Sweep::Numbered => candidates.push((copy, keys)),
+        }
+    }
+    candidates
+}
+
+/// Under [`LOOSE`]: of the `candidates` whose numbers `given` lists (with the heap runs that showed each), moves those [`final_ok`] still allows into `let_go`.
+fn sweep_finish(
+    map: &mut LooseMap,
+    candidates: &[(usize, Vec<(u64, u64)>)],
+    given: &[(usize, u32)],
+    idle: impl Fn(&Shadow) -> bool,
+    refs: impl Fn(&Shadow) -> u32,
+    let_go: &mut Vec<Arc<Shadow>>,
+) {
+    for &(copy, runs) in given {
+        let Some((_, keys)) = candidates.iter().find(|(c, _)| *c == copy) else { continue };
+        let same = |key: &(u64, u64)| map.get(key).is_some_and(|s| Arc::as_ptr(s) as usize == copy);
+        if !keys.iter().all(same) {
+            continue;
+        }
+        let s = &map[&keys[0]];
+        if final_ok(Arc::strong_count(s), keys.len(), refs(s), runs, idle(s)) {
+            let_go.extend(take_keys(map, keys));
+        }
+    }
+}
+
+/// Removes a window's `keys` from the table: its copy, once.
+fn take_keys(map: &mut LooseMap, keys: &[(u64, u64)]) -> Option<Arc<Shadow>> {
+    keys.iter().filter_map(|key| map.remove(key)).reduce(|first, _| first)
+}
+
+/// [`let_go_idle`] past its throttle: the copies of windows let go.
+fn sweep(idle: impl Fn(&Shadow) -> bool, refs: impl Fn(&Shadow) -> u32) -> usize {
+    let mut let_go = Vec::new();
+    // Phase 1, under LOOSE: `loose` hands a copy out under the same lock, so none is handed out in between.
+    let candidates = {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            return 0;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        sweep_candidates(&mut map, &idle, &refs, &mut let_go)
     };
-    if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    // Phase 2, LOOSE let go: the lock order is MEMORY -> LOOSE, so MEMORY is never taken under LOOSE.
+    if !candidates.is_empty() {
+        let counts: Vec<(usize, usize)> = candidates.iter().map(|(copy, keys)| (*copy, keys.len())).collect();
+        let given = crate::memory::give_back_shadows(&counts);
+        // Phase 3, under LOOSE again with MEMORY let go: each window is checked anew.
+        if !given.is_empty() {
+            let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            sweep_finish(&mut map, &candidates, &given, &idle, &refs, &mut let_go);
+        }
+    }
+    let went = let_go.len();
+    if went != 0 {
+        let bytes = let_go.iter().map(|s| s.len).sum::<u64>();
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
-    for shadow in gone {
+    for shadow in let_go {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
+        // Dropped by the reaper once in-flight submissions complete: a numbered window's heap slots may still view it.
         crate::host::retire_release(shadow.len as usize, shadow);
     }
+    went
+}
+
+/// Runs `f` with [`LOOSE`] held, for lock-order tests.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn with_loose_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// [`let_go_idle`] without its throttle, with `idle` deciding which windows nothing asked for lately: the copies let go.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn let_go_idle_for_test(idle: impl Fn(&Shadow) -> bool) -> usize {
+    sweep(idle, |s| crate::host::references(&s.buffer))
+}
+
+/// A window of `len` bytes from `start` put in [`LOOSE`]: the table's `Arc` and the one returned hold it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn loose_window_for_test(start: u64, len: u64) -> Arc<Shadow> {
+    let s = window_for_test(start, len);
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).insert((start, len), s.clone());
+    s
+}
+
+/// A window of `len` bytes from `start` that no table holds.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn window_for_test(start: u64, len: u64) -> Arc<Shadow> {
+    Arc::new(Shadow::new(larp_gpu_abi::BufferId::from_parts(0x5eed, 0x7e57), std::ptr::null_mut(), 0, start, len))
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -382,4 +500,91 @@ pub(crate) fn memory() -> [u64; 6] {
         kept,
         kept_bytes,
     ]
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_class_sorts_windows_by_their_holders() {
+        assert_eq!(sweep_class(1, 1, 1, false, true), Sweep::LetGo);
+        assert_eq!(sweep_class(2, 2, 1, false, true), Sweep::LetGo);
+        assert_eq!(sweep_class(2, 1, 1, false, true), Sweep::Numbered);
+        assert_eq!(sweep_class(2, 1, 3, false, true), Sweep::Numbered);
+        assert_eq!(sweep_class(3, 1, 1, false, true), Sweep::Keep);
+        assert_eq!(sweep_class(1, 1, 2, false, true), Sweep::Keep);
+        assert_eq!(sweep_class(1, 1, 1, true, true), Sweep::Keep);
+        assert_eq!(sweep_class(2, 1, 1, true, true), Sweep::Keep);
+        assert_eq!(sweep_class(1, 1, 1, false, false), Sweep::Keep);
+        assert_eq!(sweep_class(2, 1, 1, false, false), Sweep::Keep);
+    }
+
+    #[test]
+    fn final_ok_allows_only_the_slots_of_runs_that_showed_it() {
+        assert!(final_ok(1, 1, 2, 1, true));
+        assert!(final_ok(1, 1, 1, 0, true));
+        assert!(!final_ok(1, 1, 3, 1, true));
+        assert!(!final_ok(1, 1, 2, 0, true));
+        assert!(!final_ok(2, 1, 1, 0, true));
+        assert!(!final_ok(1, 1, 1, 0, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_numbered_window_goes_once_only_its_keys_hold_it() {
+        const LEN: u64 = 4 << 20;
+        let keys = [(0x1000_0000, LEN), (0x2000_0000, LEN), (0x3000_0000, LEN)];
+        let [a, b, c] = keys.map(|(start, len)| window_for_test(start, len));
+        let ptr = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        let (pa, pb, pc) = (ptr(&a), ptr(&b), ptr(&c));
+        let mut map = LooseMap::new();
+        map.insert(keys[0], a);
+        map.insert(keys[1], b.clone());
+        map.insert(keys[2], c.clone());
+        let c_extra = c.clone();
+        let refs = |_: &Shadow| 1;
+        let mut let_go = Vec::new();
+        let candidates = sweep_candidates(&mut map, |_| true, refs, &mut let_go);
+        assert_eq!(let_go.iter().map(ptr).collect::<Vec<_>>(), [pa]);
+        assert_eq!(candidates, [(pb, vec![keys[1]])]);
+        assert_eq!(map.len(), 2);
+        let mut finished = Vec::new();
+        let b_extra = b.clone();
+        drop(b);
+        sweep_finish(&mut map, &candidates, &[(pb, 0)], |_| true, refs, &mut finished);
+        assert!(finished.is_empty(), "a live clone beside the table keeps it");
+        drop(b_extra);
+        sweep_finish(&mut map, &candidates, &[(pb, 0)], |_| false, refs, &mut finished);
+        assert!(finished.is_empty(), "asked for since: kept");
+        sweep_finish(&mut map, &candidates, &[(pb, 0)], |_| true, |_| 2, &mut finished);
+        assert!(finished.is_empty(), "a slot of no run that showed it keeps the buffer");
+        sweep_finish(&mut map, &candidates, &[(pb, 1)], |_| true, |_| 2, &mut finished);
+        assert_eq!(finished.iter().map(ptr).collect::<Vec<_>>(), [pb]);
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), [keys[2]]);
+        assert_eq!(ptr(&map[&keys[2]]), pc);
+        assert_eq!(Arc::strong_count(&c_extra), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_under_two_keys_goes_once_with_both() {
+        const LEN: u64 = 4 << 20;
+        let s = window_for_test(0x4000_0000, LEN);
+        let mut map = LooseMap::new();
+        map.insert((0x4000_0000, LEN), s.clone());
+        map.insert((0x4000_0000, LEN / 2), s.clone());
+        let mut let_go = Vec::new();
+        let extra = s.clone();
+        assert!(sweep_candidates(&mut map, |_| true, |_| 1, &mut let_go).is_empty());
+        assert!(let_go.is_empty(), "two holders beside the keys keep it");
+        drop(extra);
+        let candidates = sweep_candidates(&mut map, |_| true, |_| 1, &mut let_go);
+        assert_eq!(candidates, [(Arc::as_ptr(&s) as usize, vec![(0x4000_0000, LEN / 2), (0x4000_0000, LEN)])]);
+        drop(s);
+        let candidates = sweep_candidates(&mut map, |_| true, |_| 1, &mut let_go);
+        assert!(candidates.is_empty());
+        assert_eq!(let_go.len(), 1);
+        assert!(map.is_empty());
+    }
 }

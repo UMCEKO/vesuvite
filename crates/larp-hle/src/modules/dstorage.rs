@@ -306,9 +306,27 @@ fn total_ram_gib() -> Option<u64> {
     (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn total_ram_gib() -> Option<u64> {
+    parse_mem_total_gib(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn total_ram_gib() -> Option<u64> {
     None
+}
+
+// Whole GiB rounded down from the `MemTotal` KiB line, like Windows `ullTotalPhys >> 30`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mem_total_gib(meminfo: &str) -> Option<u64> {
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    (kib > 0).then_some(kib >> 20)
 }
 
 /// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
@@ -934,3 +952,44 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod queue_tests;
+
+#[cfg(test)]
+mod ram_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mem_total_rounding_down() {
+        assert_eq!(parse_mem_total_gib("MemTotal:       32768000 kB\n"), Some(31));
+    }
+
+    #[test]
+    fn exact_sixteen_gib() {
+        assert_eq!(parse_mem_total_gib("MemTotal: 16777216 kB\n"), Some(16));
+    }
+
+    #[test]
+    fn rejects_missing_malformed_and_zero() {
+        assert_eq!(parse_mem_total_gib(""), None);
+        assert_eq!(parse_mem_total_gib("MemFree: 1024 kB\n"), None);
+        assert_eq!(parse_mem_total_gib("MemTotal: abc kB"), None);
+        assert_eq!(parse_mem_total_gib("MemTotal: 0 kB"), None);
+    }
+
+    #[test]
+    fn mem_total_after_other_lines() {
+        let sample = "MemFree:         1024 kB\nMemAvailable:    2048 kB\nMemTotal:       33554432 kB\n";
+        assert_eq!(parse_mem_total_gib(sample), Some(32));
+    }
+
+    #[test]
+    fn sample_feeds_worker_tiers() {
+        let sample = "MemTotal:       32768000 kB\n";
+        assert_eq!(dstorage_workers_for(parse_mem_total_gib(sample), 32), 12);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_meminfo_reports_ram() {
+        assert!(total_ram_gib().is_some_and(|g| g >= 1));
+    }
+}

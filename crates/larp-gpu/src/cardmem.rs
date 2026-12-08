@@ -102,6 +102,11 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// The budget the launch asked for (`--card-budget`), in bytes; 0: none.
+pub(crate) fn asked() -> u64 {
+    ASKED.load(Relaxed)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
@@ -164,14 +169,7 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
-    #[cfg(windows)]
-    {
-        l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        l.heaps = 0;
-    }
+    l.heaps = streamed_heaps();
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -236,14 +234,28 @@ pub fn texture_drop_status() -> String {
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
+    within_target(f, streamed_heaps().saturating_sub(at_look), bytes)
+}
+
+/// The bytes of the streamed textures' heaps now.
+fn streamed_heaps() -> u64 {
     #[cfg(windows)]
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+    {
+        crate::texheap::bytes().map_or(0, |[heaps, _]| heaps)
+    }
     #[cfg(target_os = "linux")]
-    let grown = {
-        let _ = at_look;
-        0u64
-    };
-    f.used + grown + bytes <= f.target()
+    {
+        crate::backend::backend().and_then(|b| b.streamed_allocator_stats()).map_or(0, |s| s.heaps_bytes)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0
+    }
+}
+
+/// Whether the use, with `grown` bytes the heaps grew by and `bytes` more, stays at or under the target.
+fn within_target(f: Figures, grown: u64, bytes: u64) -> bool {
+    f.used.saturating_add(grown).saturating_add(bytes) <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -261,11 +273,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
-/// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// Whether the alias pool's host copies share memory (`crate::poolheap`): on a budget at most [`SHARE_AT_MOST`]; `LARP_ALIAS_SHARE=1` or `0` says it for the run.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
@@ -278,15 +286,17 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| shares_by_budget(f.budget))),
     })
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// Whether a budget of `budget` bytes is one the alias pool shares memory on.
+fn shares_by_budget(budget: u64) -> bool {
+    budget <= SHARE_AT_MOST
+}
+
+/// The largest budget on which the alias pool's host copies share memory ([`share_pool`]).
+const SHARE_AT_MOST: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -346,6 +356,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         )
     });
     #[cfg(target_os = "linux")]
+    let heaps = crate::backend::backend().and_then(|b| b.streamed_allocator_stats()).map_or(String::new(), |s| {
+        format!(
+            "; the streamed textures' heaps: {} blocks {} MB, {} MB in textures of their own",
+            s.block_count,
+            mb(s.heaps_bytes),
+            mb(s.taken_bytes.saturating_sub(s.pooled_bytes))
+        )
+    });
+    #[cfg(not(any(windows, target_os = "linux")))]
     let heaps = String::new();
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
@@ -367,4 +386,41 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    fn figures_of(budget: u64, used: u64) -> Figures {
+        Figures { budget, system: budget, used }
+    }
+
+    #[test]
+    fn alias_sharing_includes_exactly_ten_gib() {
+        assert!(shares_by_budget(10 << 30));
+        assert!(!shares_by_budget((10 << 30) + 1));
+        assert!(shares_by_budget(9 << 30));
+        assert!(!shares_by_budget(24 << 30));
+    }
+
+    #[test]
+    fn target_is_budget_less_margin() {
+        assert_eq!(figures_of(8 * GIB, 0).target(), 8 * GIB - 512 * MIB);
+        assert_eq!(figures_of(2 * GIB, 0).target(), 2 * GIB - MARGIN_LEAST);
+    }
+
+    #[test]
+    fn growth_stays_within_target() {
+        assert!(within_target(figures_of(24 * GIB, 6 * GIB), 0, 64 * MIB));
+        let small = figures_of(8 * GIB, 0);
+        let near = Figures { used: small.target() - 32 * MIB, ..small };
+        assert!(!within_target(near, 0, 64 * MIB));
+        let room = Figures { used: small.target() - 128 * MIB, ..small };
+        assert!(within_target(room, 64 * MIB, 64 * MIB));
+        assert!(!within_target(room, 128 * MIB, 64 * MIB));
+    }
 }

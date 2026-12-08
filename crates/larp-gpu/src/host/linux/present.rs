@@ -441,6 +441,7 @@ impl Host {
         } else {
             *win = (Some(tick_now), 0);
         }
+        memory_lines();
         crate::pipeline::save_lists_soon();
         is_black
     }

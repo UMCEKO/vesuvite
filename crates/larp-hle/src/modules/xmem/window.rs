@@ -190,6 +190,7 @@ mod tests {
 
     #[test]
     fn backing_of_follows_map_alias_partial_unmap_remap_and_free() {
+        let _guard = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (first, second) = (reserve(8 * PAGE), reserve(8 * PAGE));
         let mut count = 4usize;
         let mut pages = [0usize; 4];
@@ -228,6 +229,7 @@ mod tests {
 
     #[test]
     fn a_partial_unmap_drops_only_the_cut_pages_and_keeps_both_remainders() {
+        let _guard = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = reserve(8 * PAGE);
         let mut count = 6usize;
         let mut pages = [0usize; 6];

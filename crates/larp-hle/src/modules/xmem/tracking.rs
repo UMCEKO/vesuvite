@@ -54,6 +54,9 @@ pub(super) fn records(kind: u32) -> bool {
 pub(super) static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of physical pages allocated and not freed yet.
 pub(super) static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Serializes the tests that allocate or free physical pages, which share [`PHYSICAL_BYTES`] and the alias pool setting.
+#[cfg(test)]
+pub(super) static PHYSICAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// The committed private bytes of `reservations`; a reservation found
 /// released is forgotten and counts nothing.

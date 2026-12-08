@@ -205,6 +205,7 @@ fn title_memory_walk_forgets_released_but_keeps_one_recorded_since() {
 /// at a time, and a page released twice counts once.
 #[test]
 fn title_memory_counts_physical_pages_while_they_are_held() {
+    let _guard = PHYSICAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = PHYSICAL_BYTES.load(Ordering::Relaxed);
     let mut count = 3usize;
     let mut pages = [0usize; 3];

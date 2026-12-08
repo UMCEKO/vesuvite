@@ -188,3 +188,29 @@ pub(super) static REPORT_HOOK: OnceLock<fn()> = OnceLock::new();
 pub(super) static EVERY_REPORT_HOOK: OnceLock<fn()> = OnceLock::new();
 pub(super) static FRAME_THREAD_HOOK: OnceLock<fn()> = OnceLock::new();
 pub(super) static TRAIL: Mutex<VecDeque<(u64, u32, String)>> = Mutex::new(VecDeque::new());
+
+const MEMORY_LINES_EVERY_MS: u64 = 10_000;
+pub(super) static MEMORY_LINES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(super) fn memory_lines() {
+    MEMORY_LINES[1].fetch_add(1, Ordering::Relaxed);
+    let now = crate::host::now_ms();
+    let due = MEMORY_LINES[0].load(Ordering::Relaxed);
+    if now < due {
+        return;
+    }
+    if MEMORY_LINES[0]
+        .compare_exchange(due, now + MEMORY_LINES_EVERY_MS, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+        || due == 0
+    {
+        return;
+    }
+    let frames = MEMORY_LINES[1].swap(0, Ordering::Relaxed).max(1) as f64;
+    crate::hostmem::second();
+    crate::pager::line(frames);
+    crate::mips::line(frames);
+    crate::shadow::memory_line();
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::log(frames);
+}
