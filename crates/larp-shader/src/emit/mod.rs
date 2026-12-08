@@ -106,6 +106,18 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 pub(crate) mod container;
 mod counted;
+
+pub(crate) struct Counted<'a>(counted::Counted<'a>);
+
+impl<'a> Counted<'a> {
+    pub(crate) fn new(p: &'a crate::ir::Program) -> Self {
+        Self(counted::Counted::new(p))
+    }
+
+    pub(crate) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<u32> {
+        self.0.passes(header, back)
+    }
+}
 #[cfg(all(windows, any(feature = "host", test)))]
 pub mod host;
 pub(crate) mod lower;

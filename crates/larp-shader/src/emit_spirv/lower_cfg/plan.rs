@@ -1,4 +1,5 @@
 use super::*;
+use crate::ir::Program;
 
 #[allow(dead_code)]
 impl CfgPlan {
@@ -28,11 +29,14 @@ impl CfgPlan {
     }
 }
 
-pub(in crate::emit_spirv) fn analyze_cfg(st: &Structured, b: &mut SpvBuilder) -> CfgPlan {
-    analyze_exits(&st.exits, b)
+pub(in crate::emit_spirv) type Passes<'a> = &'a dyn Fn(usize, &dyn Fn(usize) -> bool) -> Option<u32>;
+
+pub(in crate::emit_spirv) fn analyze_cfg(st: &Structured, p: &Program, b: &mut SpvBuilder) -> CfgPlan {
+    let counted = crate::emit::Counted::new(p);
+    analyze_exits(&st.exits, b, &|header, back| counted.passes(header, back))
 }
 
-pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilder) -> CfgPlan {
+pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilder, passes: Passes<'_>) -> CfgPlan {
     let n = exits.len();
     if n == 0 {
         return CfgPlan {
@@ -111,6 +115,17 @@ pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilde
         }
     }
 
+    let mut counted: HashMap<usize, u32> = HashMap::new();
+    for &h in &rpo_order {
+        if latches_by_header.get(&h).is_none_or(|l| l.len() != 1) {
+            continue;
+        }
+        let back = |q: usize| block_map[q].is_some() && rpo_pos[h] <= rpo_pos[q];
+        if let Some(n) = passes(h, &back) {
+            counted.insert(h, n);
+        }
+    }
+
     let has_irreducible = has_irreducible_cycle(n, &rpo_order, &succs, &idom);
     let u32_ty = b.ty_u32();
     let ptr_func_u32 = b.ty_ptr(storage::FUNCTION, u32_ty);
@@ -124,13 +139,14 @@ pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilde
         let dispatch_merge = b.new_block();
         let mut loop_counters = HashMap::new();
         for &h in &rpo_order {
-            if latches_by_header.contains_key(&h) {
+            if latches_by_header.contains_key(&h) && !counted.contains_key(&h) {
                 let cv = b.add_local_var(ptr_func_u32);
                 let ab = b.new_block();
                 loop_counters.insert(h, (cv, ab));
             }
         }
         let global_counter = Some((b.add_local_var(ptr_func_u32), b.new_block()));
+        let counted_scale = dispatch_counted_scale(&counted, &raw_bodies);
         return CfgPlan {
             rpo_order,
             rpo_pos,
@@ -151,6 +167,7 @@ pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilde
                 dispatch_merge,
                 loop_counters,
                 global_counter,
+                counted_scale,
             }),
         };
     }
@@ -211,8 +228,14 @@ pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilde
         let hdr_blk = block_map[h].expect("reachable loop header");
         let latch_block = b.new_block();
         b.terminate_branch(latch_block, hdr_blk);
-        let abort_block = b.new_block();
-        let counter_var = b.add_local_var(ptr_func_u32);
+        let guard = if counted.contains_key(&h) {
+            None
+        } else {
+            Some(LoopGuard {
+                abort_block: b.new_block(),
+                counter_var: b.add_local_var(ptr_func_u32),
+            })
+        };
         let merge_block = b.new_block();
         loops.insert(
             h,
@@ -223,8 +246,7 @@ pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilde
                 merge_ir: None,
                 merge_block,
                 latch_block,
-                abort_block,
-                counter_var,
+                guard,
             },
         );
     }
@@ -309,4 +331,33 @@ pub(in crate::emit_spirv) fn analyze_exits(exits: &[LaneExit], b: &mut SpvBuilde
         block_map,
         dispatch: None,
     }
+}
+
+fn dispatch_counted_scale(
+    counted: &HashMap<usize, u32>,
+    raw_bodies: &HashMap<usize, HashSet<usize>>,
+) -> u32 {
+    if counted.is_empty() {
+        return 1;
+    }
+    let mut order: Vec<usize> = counted.keys().copied().collect();
+    order.sort_by_key(|h| (raw_bodies.get(h).map_or(0, HashSet::len), *h));
+    let mut child_sum: HashMap<usize, u32> = HashMap::new();
+    let mut top_sum = 0u32;
+    for h in order {
+        let own = counted[&h].saturating_mul(child_sum.get(&h).copied().unwrap_or(0).max(1));
+        let parent = counted
+            .keys()
+            .copied()
+            .filter(|&oh| oh != h && raw_bodies.get(&oh).is_some_and(|b| b.contains(&h)))
+            .min_by_key(|oh| (raw_bodies.get(oh).map_or(usize::MAX, HashSet::len), *oh));
+        match parent {
+            Some(p) => {
+                let entry = child_sum.entry(p).or_insert(0);
+                *entry = entry.saturating_add(own);
+            }
+            None => top_sum = top_sum.saturating_add(own),
+        }
+    }
+    top_sum.max(1)
 }

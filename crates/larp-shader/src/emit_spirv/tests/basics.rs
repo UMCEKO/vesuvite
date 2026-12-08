@@ -184,7 +184,7 @@ use super::*;
         let mut b = SpvBuilder::new(exec_model::GL_COMPUTE);
         b.add_exec_mode(exec_mode::LOCAL_SIZE, &[1, 1, 1]);
         let entry = b.new_block();
-        let cfg = lower_cfg::analyze_exits(&exits, &mut b);
+        let cfg = lower_cfg::analyze_exits(&exits, &mut b, &|_, _| None);
         assert!(
             cfg.dispatch.is_none(),
             "reducible multi-exit loop must not use dispatch fallback"
@@ -195,7 +195,8 @@ use super::*;
         for (&h, lp) in &cfg.loops {
             let hdr = cfg.ir_block(h).expect("loop hdr");
             let body = b.new_block();
-            b.emit(entry, op::STORE, &[lp.counter_var, c0]);
+            let guard = lp.guard.expect("uncounted loop keeps its guard");
+            b.emit(entry, op::STORE, &[guard.counter_var, c0]);
             b.terminate_loop_branch(hdr, lp.merge_block, lp.latch_block, None, Some(body));
             if let Some(sel) = cfg.selection_merges.get(&h) {
                 let t = b.new_block();
@@ -754,3 +755,105 @@ use super::*;
         run_spirv_val(&sh.spirv);
     }
 
+
+    fn loop_ps_demotes(body: &[u32], wave32: bool) -> usize {
+        let dxbc = minimal_osg1_dxbc();
+        let c = Container::parse(&dxbc).expect("parse minimal dxbc");
+        let mut words = vec![0xb000_0000];
+        words.extend_from_slice(body);
+        words.extend_from_slice(&[0x7e00_02f2, 0xf800_0801, 0, 0xbf81_0000]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: !wave32,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words_to_bytes(&words),
+        };
+        let p = crate::spill::build(&native).expect("build loop ps ir");
+        let sh = with_host_wave32(wave32, || {
+            translate_spirv_built(&c, &native, &p, &SpirvOptions::default())
+        })
+        .expect("translate loop ps");
+        validate_spirv(&sh.spirv).expect("self-validate loop ps");
+        run_spirv_val(&sh.spirv);
+        count_spv_op(&sh.spirv, op::DEMOTE_TO_HELPER_INVOCATION)
+    }
+
+    #[test]
+    fn ps_loop_counting_to_a_literal_keeps_no_iteration_guard() {
+        let counted = [0x8100_8100, 0xb180_0400, 0xbf84_fffd];
+        for wave32 in [true, false] {
+            assert_eq!(loop_ps_demotes(&counted, wave32), 0, "wave32={wave32}");
+        }
+    }
+
+    #[test]
+    fn ps_loop_ending_on_data_keeps_its_iteration_guard() {
+        let on_data = [0x8100_8100, 0xbf00_0100, 0xbf84_fffd];
+        let never_met = [0x8200_8200, 0xb180_0001, 0xbf84_fffd];
+        for wave32 in [true, false] {
+            assert_eq!(loop_ps_demotes(&on_data, wave32), 1, "data, wave32={wave32}");
+            assert_eq!(loop_ps_demotes(&never_met, wave32), 1, "never met, wave32={wave32}");
+        }
+    }
+
+    #[test]
+    fn dispatch_plan_drops_counted_loop_guard_and_scales_global_budget() {
+        use crate::structure::LaneExit::{Branch, End};
+        let exits = vec![
+            Branch { when: Bool::TRUE, taken: 1, not_taken: 2 },
+            Branch { when: Bool::TRUE, taken: 2, not_taken: 3 },
+            Branch { when: Bool::TRUE, taken: 1, not_taken: 3 },
+            Branch { when: Bool::TRUE, taken: 3, not_taken: 4 },
+            End,
+        ];
+        let plan = |passes: Option<u32>| {
+            let mut b = SpvBuilder::new(exec_model::GL_COMPUTE);
+            lower_cfg::analyze_exits(&exits, &mut b, &|h, _| passes.filter(|_| h == 3))
+        };
+        let guarded = plan(None);
+        let d = guarded.dispatch.as_ref().expect("irreducible cycle uses dispatch");
+        assert!(d.loop_counters.contains_key(&3));
+        assert_eq!(d.counted_scale, 1);
+        let counted = plan(Some(1024));
+        let d = counted.dispatch.as_ref().expect("irreducible cycle uses dispatch");
+        assert!(!d.loop_counters.contains_key(&3));
+        assert_eq!(d.counted_scale, 1024);
+
+        let siblings = vec![
+            Branch { when: Bool::TRUE, taken: 1, not_taken: 2 },
+            Branch { when: Bool::TRUE, taken: 2, not_taken: 3 },
+            Branch { when: Bool::TRUE, taken: 1, not_taken: 3 },
+            Branch { when: Bool::TRUE, taken: 3, not_taken: 4 },
+            Branch { when: Bool::TRUE, taken: 4, not_taken: 5 },
+            End,
+        ];
+        let mut b = SpvBuilder::new(exec_model::GL_COMPUTE);
+        let sp = lower_cfg::analyze_exits(&siblings, &mut b, &|h, _| {
+            matches!(h, 3 | 4).then_some(1024)
+        });
+        assert_eq!(sp.dispatch.as_ref().unwrap().counted_scale, 2048);
+
+        let nested = vec![
+            Branch { when: Bool::TRUE, taken: 1, not_taken: 2 },
+            Branch { when: Bool::TRUE, taken: 2, not_taken: 3 },
+            Branch { when: Bool::TRUE, taken: 1, not_taken: 3 },
+            Branch { when: Bool::TRUE, taken: 4, not_taken: 5 },
+            Branch { when: Bool::TRUE, taken: 4, not_taken: 3 },
+            End,
+        ];
+        let mut b = SpvBuilder::new(exec_model::GL_COMPUTE);
+        let np = lower_cfg::analyze_exits(&nested, &mut b, &|h, _| match h {
+            3 => Some(1024),
+            4 => Some(4),
+            _ => None,
+        });
+        assert_eq!(np.dispatch.as_ref().unwrap().counted_scale, 4096);
+    }

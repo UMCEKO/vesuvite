@@ -30,7 +30,9 @@ pub(in crate::emit_spirv) fn emit_dispatch_skeleton(ctx: &mut LowerCtx<'_>, cfg:
         let cnt = ctx.b.emit_res(guard_blk, op::LOAD, u32_ty, &[gcv]);
         let next = ctx.b.emit_res(guard_blk, op::I_ADD, u32_ty, &[cnt, c1]);
         ctx.b.emit(guard_blk, op::STORE, &[gcv, next]);
-        let limit = stage_loop_limit(ctx).saturating_mul(cfg.rpo_order.len().max(1) as u32);
+        let limit = stage_loop_limit(ctx)
+            .saturating_mul(cfg.rpo_order.len().max(1) as u32)
+            .saturating_mul(d.counted_scale);
         let limit_c = ctx.b.const_u32(limit);
         let ok = ctx
             .b
@@ -117,12 +119,19 @@ pub(in crate::emit_spirv) fn emit_loop_header_guard(ctx: &mut LowerCtx<'_>, cfg:
         return;
     };
     let hdr = ctx.cur();
+    let Some(guard) = lp.guard else {
+        let body_blk = ctx.b.new_block();
+        ctx.b
+            .terminate_loop_branch(hdr, lp.merge_block, lp.latch_block, None, Some(body_blk));
+        ctx.set_cur(body_blk);
+        return;
+    };
     let u32_ty = ctx.b.ty_u32();
     let bool_ty = ctx.b.ty_bool();
     let c0 = ctx.b.const_u32(0);
     let c1 = ctx.b.const_u32(1);
 
-    ctx.b.emit(ctx.entry, op::STORE, &[lp.counter_var, c0]);
+    ctx.b.emit(ctx.entry, op::STORE, &[guard.counter_var, c0]);
 
     let guard_blk = ctx.b.new_block();
     ctx.b.terminate_loop_branch(
@@ -133,9 +142,9 @@ pub(in crate::emit_spirv) fn emit_loop_header_guard(ctx: &mut LowerCtx<'_>, cfg:
         Some(guard_blk),
     );
 
-    let cnt = ctx.b.emit_res(guard_blk, op::LOAD, u32_ty, &[lp.counter_var]);
+    let cnt = ctx.b.emit_res(guard_blk, op::LOAD, u32_ty, &[guard.counter_var]);
     let next = ctx.b.emit_res(guard_blk, op::I_ADD, u32_ty, &[cnt, c1]);
-    ctx.b.emit(guard_blk, op::STORE, &[lp.counter_var, next]);
+    ctx.b.emit(guard_blk, op::STORE, &[guard.counter_var, next]);
 
     let limit = stage_loop_limit(ctx);
     let limit_c = ctx.b.const_u32(limit);
@@ -144,7 +153,7 @@ pub(in crate::emit_spirv) fn emit_loop_header_guard(ctx: &mut LowerCtx<'_>, cfg:
         .emit_res(guard_blk, op::U_LESS_THAN, bool_ty, &[cnt, limit_c]);
 
     let body_blk = ctx.b.new_block();
-    let abort_blk = lp.abort_block;
+    let abort_blk = guard.abort_block;
     ctx.b
         .terminate_selection(guard_blk, ok, body_blk, abort_blk, body_blk);
 

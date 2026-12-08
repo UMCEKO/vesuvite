@@ -20,6 +20,11 @@ pub(super) struct LoopInfo {
     pub merge_ir: Option<usize>,
     pub merge_block: BlockId,
     pub latch_block: BlockId,
+    pub guard: Option<LoopGuard>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LoopGuard {
     pub abort_block: BlockId,
     pub counter_var: SpvId,
 }
@@ -49,6 +54,7 @@ pub(super) struct DispatchPlan {
     pub dispatch_merge: BlockId,
     pub loop_counters: HashMap<usize, (SpvId, BlockId)>,
     pub global_counter: Option<(SpvId, BlockId)>,
+    pub counted_scale: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
