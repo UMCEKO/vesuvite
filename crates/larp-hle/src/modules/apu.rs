@@ -759,6 +759,8 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod tests;
 
 /// Sizes and offsets as the console lays them out.
