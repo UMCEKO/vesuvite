@@ -85,6 +85,37 @@ pub(super) fn diag_backs_take(submission: u64) -> Vec<DiagBackSnap> {
     diag_backs_snaps().lock().unwrap_or_else(|e| e.into_inner()).remove(&submission).unwrap_or_default()
 }
 
+static FAILED_SUBMITS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn drain_failed_signals_and_gpu_writes<S>(
+    signals: &mut Vec<(usize, u64)>,
+    gpu_writes: &mut Vec<(S, usize, usize)>,
+    mut on_signal: impl FnMut(usize, u64),
+    mut on_copy_back_done: impl FnMut(&S, usize, usize),
+) {
+    for (fence, value) in std::mem::take(signals) {
+        on_signal(fence, value);
+    }
+    for (sh, addr, len) in std::mem::take(gpu_writes) {
+        on_copy_back_done(&sh, addr, len);
+    }
+}
+
+pub(super) fn drain_failed_flight_state<FSignal, FCopyDone>(
+    flight: &mut InFlightSubmit,
+    on_signal: FSignal,
+    on_copy_back_done: FCopyDone,
+) where
+    FSignal: FnMut(usize, u64),
+    FCopyDone: FnMut(&Arc<crate::shadow::Shadow>, usize, usize),
+{
+    drain_failed_signals_and_gpu_writes(&mut flight.signals, &mut flight.gpu_writes, on_signal, on_copy_back_done);
+    flight.writes.clear();
+    flight.backs.clear();
+    flight.texture_backs.clear();
+    flight.readback_backs.clear();
+}
+
 pub(super) fn release_lock_then_settle<T>(guard: std::sync::MutexGuard<'_, T>, settle: impl FnOnce()) {
     drop(guard);
     settle();
@@ -227,7 +258,7 @@ impl Host {
             return;
         }
         let t0 = Instant::now();
-        self.execute_inner(ExecBatch::Borrowed(lists));
+        self.execute_inner(ExecBatch::Borrowed(lists), 0);
         async_probe_note(crate::queues::GRAPHICS, lists.len(), t0);
     }
 
@@ -236,7 +267,7 @@ impl Host {
         lists: Vec<crate::list::Detached>,
         order: Vec<usize>,
         queue: usize,
-        _after: [u64; 2],
+        after: [u64; 2],
     ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
@@ -244,60 +275,161 @@ impl Host {
         }
         let n = order.len();
         let t0 = Instant::now();
-        self.execute_inner(ExecBatch::Detached(lists, order));
+        self.execute_inner(ExecBatch::Detached(lists, order), after[0].max(after[1]));
         async_probe_note(queue, n, t0);
     }
 
-    fn finish_inline(
-        &self,
-        mut flight: InFlightSubmit,
-        lists: &[&HostList],
-        this_submission: u64,
-        copy_val: Option<u64>,
-        ok: bool,
-    ) {
-        if ok {
-            self.reap_in_flight();
-            self.run_dump_targets(lists);
-            let had_trailing = {
-                let _guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-                {
-                    let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                    q.reaping = true;
-                }
-                self.finish_entry_work(&mut flight);
-                self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
-                FINISHED.fetch_max(this_submission, Ordering::Release);
-                let had_trailing = drain_trailing_signals(&self.in_flight, |fence, value| {
-                    crate::fence::set(fence as crate::object::This, value);
-                });
-                drop(flight);
-                self.sweep_retired();
-                had_trailing
-            };
-            if had_trailing {
-                poke_late_helper();
-            }
-        } else {
-            if diag_backs_on() {
-                diag_backs_take(this_submission);
-            }
-            if let Some(cv) = copy_val {
-                self.wait_copy_fence(cv);
-            }
-            if let Some(c) = flight.copy_cmd.take() {
-                self.backend.destroy_cmd_list(c);
-            }
-            if let Some(s) = flight.side_cmd.take() {
-                self.backend.destroy_cmd_list(s);
-            }
-            if let Some(b) = flight.behind_cmd.take() {
-                self.backend.destroy_cmd_list(b);
-            }
+    fn stamp_card_fetch(&self, flight: &mut InFlightSubmit) {
+        if let Some(cf) = flight.card_fetch.as_mut() {
+            cf.fetched_after = self.card_send_submitted.load(Ordering::Acquire);
         }
     }
 
-    pub(super) fn execute_inner(&self, batch: ExecBatch<'_>) {
+    fn finish_inline(&self, mut flight: InFlightSubmit, lists: &[&HostList]) {
+        self.reap_in_flight();
+        self.run_dump_targets(lists);
+        let had_trailing = {
+            let _guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                q.reaping = true;
+            }
+            self.finish_entry_work(&mut flight);
+            self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
+            FINISHED.fetch_max(flight.submission, Ordering::Release);
+            let had_trailing = drain_trailing_signals(&self.in_flight, |fence, value| {
+                crate::fence::set(fence as crate::object::This, value);
+            });
+            drop(flight);
+            self.sweep_retired();
+            had_trailing
+        };
+        if had_trailing {
+            poke_late_helper();
+        }
+    }
+
+    fn fail_flight(
+        &self,
+        mut flight: InFlightSubmit,
+        side: &mut SideSendBatch,
+        copy_val: Option<u64>,
+        gfx_settled: bool,
+        err: &str,
+    ) {
+        let failed = FAILED_SUBMITS.fetch_add(1, Ordering::Relaxed) + 1;
+        let abandoned_card_seq = side.card_seq.take();
+        let abandoned_ring_reserve = side.card_ring_reserve.take().is_some();
+        side.slab_copy_dsts.clear();
+        tracing::error!(
+            error = err,
+            submission = flight.submission,
+            fence = flight.fence_val,
+            failed,
+            abandoned_card_seq,
+            abandoned_ring_reserve,
+            removed = ?self.backend.device_removed_reason(),
+            "host: submission failed; flight retired without landing"
+        );
+        if diag_backs_on() {
+            diag_backs_take(flight.submission);
+        }
+        if let Some(cv) = copy_val {
+            self.wait_copy_fence(cv);
+        }
+        let copy_done = copy_val.is_none_or(|cv| self.backend.fence_completed_value(self.copy_fence) >= cv);
+        if let Some(cmd) = flight.copy_cmd.take() {
+            if copy_done {
+                self.backend.destroy_cmd_list(cmd);
+            } else if let Some(cv) = copy_val {
+                self.retired_copy_cmd_lists.lock().unwrap_or_else(|e| e.into_inner()).push_back((cv, cmd));
+            }
+        }
+        let retire_at = (!gfx_settled && flight.fence_val > 0).then_some(flight.fence_val);
+        for cmd in [flight.side_cmd.take(), flight.behind_cmd.take()].into_iter().flatten() {
+            if let Some(v) = retire_at {
+                self.retire_cmds_at(v, &[cmd]);
+            } else {
+                self.backend.destroy_cmd_list(cmd);
+            }
+        }
+        self.discard_card_fetch(&mut flight, retire_at);
+        let mut signals = Vec::new();
+        drain_failed_flight_state(
+            &mut flight,
+            |fence, value| signals.push((fence, value)),
+            |sh, addr, len| sh.copy_back_done(&[(addr, addr.saturating_add(len))]),
+        );
+        if gfx_settled {
+            self.reap_in_flight();
+        }
+        let (unrouted, queue_empty): (Vec<(usize, u64)>, bool) = {
+            let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            let unrouted =
+                signals.into_iter().filter(|&(fence, value)| !route_late_signal(&mut q, fence, value)).collect();
+            (unrouted, q.entries.is_empty() && !q.reaping)
+        };
+        for &(fence, value) in &unrouted {
+            crate::fence::set(fence as crate::object::This, value);
+        }
+        if gfx_settled && queue_empty {
+            if flight.fence_val > 0 {
+                self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
+            }
+            FINISHED.fetch_max(flight.submission, Ordering::Release);
+        }
+        drop(flight);
+        if !unrouted.is_empty() {
+            poke_late_helper();
+        }
+    }
+
+    fn settle_step(&self, v: u64, lists: &[&HostList], what: &str) -> Result<(), String> {
+        let wt = Instant::now();
+        let ok = self.wait_fence_lists(v, lists);
+        PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if ok { Ok(()) } else { Err(format!("{what} wait_fence {v} failed")) }
+    }
+
+    fn run_per_list(
+        &self,
+        flight: &mut InFlightSubmit,
+        side: &mut SideSendBatch,
+        lists: &[&HostList],
+        after_fence: u64,
+    ) -> Result<(), (String, bool)> {
+        let mut after = after_fence;
+        let mut submit = |flight: &mut InFlightSubmit, cmd: CmdListHandle, what: &str| -> Result<u64, (String, bool)> {
+            let v = self
+                .submit_as_after(QueueKind::Graphics, &[cmd], SubmitSource::Main, std::mem::take(&mut after))
+                .map_err(|e| (format!("{what} submit failed: {e}"), true))?;
+            flight.fence_val = flight.fence_val.max(v);
+            Ok(v)
+        };
+        if let Some(scmd) = flight.side_cmd {
+            let v = submit(flight, scmd, "side_cmd")?;
+            self.commit_side_send(side, v);
+            self.settle_step(v, &[], "side_cmd").map_err(|e| (e, false))?;
+        }
+        for (orig_idx, l) in lists.iter().enumerate() {
+            let what = format!("per-list {orig_idx}");
+            let v = submit(flight, l.list, &what)?;
+            l.note_submitted(v);
+            self.settle_step(v, &[*l], &what).map_err(|e| (e, false))?;
+        }
+        if let Some(b) = flight.behind_cmd {
+            let v = submit(flight, b, "behind")?;
+            self.settle_step(v, &[], "behind").map_err(|e| (e, false))?;
+        }
+        if let Some(fcmd) = flight.card_fetch.as_ref().map(|cf| cf.cmd) {
+            self.stamp_card_fetch(flight);
+            let v = submit(flight, fcmd, "card fetch")?;
+            self.settle_step(v, &[], "card fetch").map_err(|e| (e, false))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn execute_inner(&self, batch: ExecBatch<'_>, after_fence: u64) {
         PROF_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
         let exec_guard = self.execute_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.try_reap_in_flight();
@@ -382,6 +514,7 @@ impl Host {
             for l in lists {
                 l.take_for_flight(&mut flight);
             }
+            self.record_card_fetch(&mut flight);
             if diag_backs_on() && !flight.backs.is_empty() {
                 self.diag_backs_snapshot(&flight);
             }
@@ -427,73 +560,10 @@ impl Host {
                 self.destroy_cmds(&staged);
             }
             if settle == SettleMode::PerList {
-                let mut ok = true;
-                let mut last_fence = 0u64;
-                if let Some(scmd) = flight.side_cmd.take() {
-                    match self.submit_as(QueueKind::Graphics, &[scmd], SubmitSource::Main) {
-                        Ok(v) => {
-                            self.commit_side_send(&mut side, v);
-                            last_fence = last_fence.max(v);
-                            let wt = Instant::now();
-                            let waited_ok = self.wait_fence_lists(v, &[]);
-                            PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            if !waited_ok {
-                                tracing::error!(fence = v, "host: side_cmd wait_fence failed");
-                                ok = false;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "host: side_cmd submit failed");
-                            ok = false;
-                        }
-                    }
-                    self.backend.destroy_cmd_list(scmd);
+                match self.run_per_list(&mut flight, &mut side, lists, after_fence) {
+                    Ok(()) => self.finish_inline(flight, lists),
+                    Err((e, gfx_settled)) => self.fail_flight(flight, &mut side, copy_val, gfx_settled, &e),
                 }
-                if ok {
-                    for (orig_idx, l) in lists.iter().enumerate() {
-                        match self.submit_as(QueueKind::Graphics, &[l.list], SubmitSource::Main) {
-                            Ok(v) => {
-                                l.note_submitted(v);
-                                last_fence = last_fence.max(v);
-                                let wt = Instant::now();
-                                let waited_ok = self.wait_fence_lists(v, &[*l]);
-                                PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                                if !waited_ok {
-                                    tracing::error!(fence = v, orig_idx, "host: per-list wait_fence failed");
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, orig_idx, "host: per-list submit failed");
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if ok
-                    && let Some(b) = flight.behind_cmd
-                {
-                    match self.submit_as(QueueKind::Graphics, &[b], SubmitSource::Main) {
-                        Ok(v) => {
-                            last_fence = last_fence.max(v);
-                            let wt = Instant::now();
-                            let waited_ok = self.wait_fence_lists(v, &[]);
-                            PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            if !waited_ok {
-                                tracing::error!(fence = v, "host: behind wait_fence failed");
-                                ok = false;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "host: behind submit failed");
-                            ok = false;
-                        }
-                    }
-                }
-                flight.fence_val = last_fence;
-                self.finish_inline(flight, lists, this_submission, copy_val, ok);
                 None
             } else {
                 let pre_slice: &[CmdListHandle] = if pre == PreBatch::Merge { &staged } else { &[] };
@@ -502,13 +572,15 @@ impl Host {
                     flight.side_cmd,
                     lists.iter().map(|l| l.list),
                     flight.behind_cmd,
+                    flight.card_fetch.as_ref().map(|cf| cf.cmd),
                 );
-                match self.submit_as(QueueKind::Graphics, &handles, SubmitSource::Main) {
+                match self.submit_as_after(QueueKind::Graphics, &handles, SubmitSource::Main, after_fence) {
                     Ok(v) => {
                         if pre == PreBatch::Merge {
                             self.retire_cmds_at(v, &staged);
                         }
                         self.commit_side_send(&mut side, v);
+                        self.stamp_card_fetch(&mut flight);
                         for l in lists {
                             l.note_submitted(v);
                         }
@@ -520,24 +592,20 @@ impl Host {
                                 Some(flight)
                             }
                             SettleMode::Inline => {
-                                let wt = Instant::now();
-                                let ok = self.wait_fence_lists(v, lists);
-                                PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                                if !ok {
-                                    tracing::error!(fence = v, "host: wait_fence failed");
+                                match self.settle_step(v, lists, "inline") {
+                                    Ok(()) => self.finish_inline(flight, lists),
+                                    Err(e) => self.fail_flight(flight, &mut side, copy_val, false, &e),
                                 }
-                                self.finish_inline(flight, lists, this_submission, copy_val, ok);
                                 None
                             }
                             SettleMode::PerList => unreachable!(),
                         }
                     }
                     Err(e) => {
-                        tracing::error!(error = %e, "host: submit failed");
                         if pre == PreBatch::Merge {
                             self.destroy_cmds(&staged);
                         }
-                        self.finish_inline(flight, lists, this_submission, copy_val, false);
+                        self.fail_flight(flight, &mut side, copy_val, true, &format!("submit failed: {e}"));
                         None
                     }
                 }

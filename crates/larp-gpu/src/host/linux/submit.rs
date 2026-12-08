@@ -1,6 +1,8 @@
 #[allow(unused_imports)]
 use super::*;
 
+static AFTER_CLAMPED: AtomicU64 = AtomicU64::new(0);
+
 impl Host {
     pub(super) fn wait_fence_lists(&self, value: u64, lists: &[&HostList]) -> bool {
         let mut ok = true;
@@ -50,20 +52,34 @@ impl Host {
         track_gfx_work: bool,
         source: SubmitSource,
     ) -> BackendResult<u64> {
+        self.submit_graphics_after(queue, lists, wait_copy, track_gfx_work, source, 0)
+    }
+
+    pub(super) fn submit_graphics_after(
+        &self,
+        queue: QueueKind,
+        lists: &[CmdListHandle],
+        wait_copy: bool,
+        track_gfx_work: bool,
+        source: SubmitSource,
+        after: u64,
+    ) -> BackendResult<u64> {
         let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.fence_value.load(Ordering::Acquire);
         let mut last_q = self.last_queue.lock().unwrap_or_else(|e| e.into_inner());
-        let (prev_queue, prev_was_sparse) = *last_q;
         let plan = plan_gfx_submit(GfxSubmitInput {
             queue,
             cur,
-            prev_queue,
-            prev_was_sparse,
+            after,
             pending_copy: self.copy_fence_value.load(Ordering::Acquire),
             waited_copy: self.gfx_waited_copy.load(Ordering::Acquire),
             wait_copy,
             track_gfx_work,
         });
+        if plan.after_clamped {
+            AFTER_CLAMPED.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(after, cur, "submit_graphics_after: after exceeded submitted timeline value; clamped to cur");
+        }
         let mut wait_buf = [(self.fence, 0u64); 2];
         let mut wait_len = 0usize;
         if let Some(value) = plan.wait_timeline {
@@ -96,6 +112,16 @@ impl Host {
 
     pub(super) fn submit_as(&self, queue: QueueKind, lists: &[CmdListHandle], source: SubmitSource) -> BackendResult<u64> {
         self.submit_graphics_tagged(queue, lists, true, true, source)
+    }
+
+    pub(super) fn submit_as_after(
+        &self,
+        queue: QueueKind,
+        lists: &[CmdListHandle],
+        source: SubmitSource,
+        after: u64,
+    ) -> BackendResult<u64> {
+        self.submit_graphics_after(queue, lists, true, true, source, after)
     }
 
     pub(super) fn wait_copy_fence(&self, value: u64) {
@@ -245,13 +271,5 @@ impl Host {
         let v = self.submit_graphics_tagged(QueueKind::Graphics, cmds, false, false, SubmitSource::Staged)?;
         self.retire_cmds_at(v, cmds);
         Ok(v)
-    }
-
-    pub(super) fn submit_and_wait_cmd(&self, cmd: CmdListHandle) {
-        let _ = self.backend.close_cmd_list(cmd);
-        if let Ok(v) = self.submit_as(QueueKind::Graphics, &[cmd], SubmitSource::Wait) {
-            self.wait_fence_raw(v);
-        }
-        self.backend.destroy_cmd_list(cmd);
     }
 }

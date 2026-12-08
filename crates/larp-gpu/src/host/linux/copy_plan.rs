@@ -154,8 +154,7 @@ pub(super) fn plan_copy_sync(input: CopySyncInput) -> CopySyncPlan {
 pub(super) struct GfxSubmitInput {
     pub(super) queue: QueueKind,
     pub(super) cur: u64,
-    pub(super) prev_queue: Option<QueueKind>,
-    pub(super) prev_was_sparse: bool,
+    pub(super) after: u64,
     pub(super) pending_copy: u64,
     pub(super) waited_copy: u64,
     pub(super) wait_copy: bool,
@@ -169,19 +168,23 @@ pub(super) struct GfxSubmitPlan {
     pub(super) wait_copy_value: Option<u64>,
     pub(super) new_gfx_submitted: Option<u64>,
     pub(super) new_waited_copy: Option<u64>,
+    pub(super) after_clamped: bool,
 }
 
 pub(super) fn plan_gfx_submit(input: GfxSubmitInput) -> GfxSubmitPlan {
+    let after_clamped = input.after > input.cur;
+    let eff_after = input.after.min(input.cur);
+    let wait = input.cur.max(eff_after);
     let next = input.cur + 1;
-    let switched = input.prev_was_sparse || input.prev_queue.is_some_and(|prev| prev != input.queue);
     let on_graphics = input.queue == QueueKind::Graphics;
     let copy_wait = (input.wait_copy && on_graphics && input.pending_copy > input.waited_copy).then_some(input.pending_copy);
     GfxSubmitPlan {
         next,
-        wait_timeline: (input.cur > 0 && switched).then_some(input.cur),
+        wait_timeline: (wait > 0).then_some(wait),
         wait_copy_value: copy_wait,
         new_gfx_submitted: (on_graphics && input.track_gfx_work).then_some(next),
         new_waited_copy: copy_wait,
+        after_clamped,
     }
 }
 
@@ -207,12 +210,14 @@ pub(super) fn compose_gfx_batch(
     side: Option<CmdListHandle>,
     lists: impl IntoIterator<Item = CmdListHandle>,
     behind: Option<CmdListHandle>,
+    fetch: Option<CmdListHandle>,
 ) -> Vec<CmdListHandle> {
-    let mut batch = Vec::with_capacity(pre.len() + 2);
+    let mut batch = Vec::with_capacity(pre.len() + 3);
     batch.extend_from_slice(pre);
     batch.extend(side);
     batch.extend(lists);
     batch.extend(behind);
+    batch.extend(fetch);
     batch
 }
 

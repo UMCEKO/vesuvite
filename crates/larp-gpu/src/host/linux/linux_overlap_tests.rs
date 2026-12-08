@@ -1,13 +1,16 @@
 use std::sync::Arc;
 
 use super::{
-    CopyRegionBatcher, CopySyncInput, CopySyncPlan, FenceSettleTarget, GfxSubmitInput, GfxSubmitPlan, HostList,
+    CardFetchLayout, CopyRegionBatcher, CopySyncInput, CopySyncPlan, FenceSettleTarget, GfxSubmitInput, GfxSubmitPlan, HostList,
     InFlightQueue, InFlightSubmit, OwnedBuffer, PreBatch, SettleMode, StagedGfx, SubmitSource, SubmitTally,
     SyncConfig, UploadRingState, backs_span, can_sweep_retired, compose_gfx_batch,
-    compute_drain_target, drain_ready, find_fence_settle_target, intern_pipeline_name, land_back_rows,
-    needs_readback_settle, plan_copy_sync, plan_gfx_submit, plan_pre_batch, plan_settle, release_lock_then_settle,
-    resolve_sync_config, retire_present_lag, retire_ready, route_late_signal, scan_range_hazard, sparse_needs_copy_bridge,
+    compute_drain_target, drain_failed_flight_state, drain_failed_signals_and_gpu_writes, drain_ready,
+    fence_after_in_queue, find_fence_settle_target, intern_pipeline_name, land_back_rows, match_exact_in_flight_at,
+    needs_readback_settle, plan_card_fetch_entries, plan_copy_sync, plan_gfx_submit, plan_pre_batch, plan_settle,
+    release_lock_then_settle, resolve_sync_config, retire_present_lag, retire_ready, route_late_signal,
+    scan_range_hazard, sparse_needs_copy_bridge, take_late_met_exact,
 };
+use crate::queue::Written;
 use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion, DEFAULT_FRAME_LATENCY, QueueKind};
 
 #[test]
@@ -351,8 +354,7 @@ fn gfx_input(wait_copy: bool, track_gfx_work: bool) -> GfxSubmitInput {
     GfxSubmitInput {
         queue: QueueKind::Graphics,
         cur: 7,
-        prev_queue: Some(QueueKind::Graphics),
-        prev_was_sparse: false,
+        after: 0,
         pending_copy: 3,
         waited_copy: 1,
         wait_copy,
@@ -365,7 +367,14 @@ fn async_gfx_submit_neither_waits_on_copy_nor_holds_the_copy_queue() {
     let plan = plan_gfx_submit(gfx_input(false, false));
     assert_eq!(
         plan,
-        GfxSubmitPlan { next: 8, wait_timeline: None, wait_copy_value: None, new_gfx_submitted: None, new_waited_copy: None }
+        GfxSubmitPlan {
+            next: 8,
+            wait_timeline: Some(7),
+            wait_copy_value: None,
+            new_gfx_submitted: None,
+            new_waited_copy: None,
+            after_clamped: false,
+        }
     );
     let copy = plan_copy_sync(CopySyncInput {
         phase_count: 1,
@@ -381,7 +390,7 @@ fn async_gfx_submit_neither_waits_on_copy_nor_holds_the_copy_queue() {
 fn tracked_gfx_submit_absorbs_pending_copy_and_is_waited_by_copy() {
     let plan = plan_gfx_submit(gfx_input(true, true));
     assert_eq!(plan.next, 8);
-    assert_eq!(plan.wait_timeline, None);
+    assert_eq!(plan.wait_timeline, Some(7));
     assert_eq!(plan.wait_copy_value, Some(3));
     assert_eq!(plan.new_gfx_submitted, Some(8));
     assert_eq!(plan.new_waited_copy, Some(3));
@@ -416,17 +425,89 @@ fn async_submit_leaves_copy_wait_for_the_next_tracked_submit() {
 }
 
 #[test]
-fn queue_switch_waits_on_timeline_even_when_async() {
-    let other_queue = plan_gfx_submit(GfxSubmitInput { prev_queue: Some(QueueKind::Copy), ..gfx_input(false, false) });
-    assert_eq!(other_queue.wait_timeline, Some(7));
-    assert_eq!(other_queue.wait_copy_value, None);
-    let after_sparse = plan_gfx_submit(GfxSubmitInput { prev_was_sparse: true, ..gfx_input(false, false) });
-    assert_eq!(after_sparse.wait_timeline, Some(7));
-    let first_ever = plan_gfx_submit(GfxSubmitInput { cur: 0, prev_queue: None, prev_was_sparse: true, ..gfx_input(false, false) });
-    assert_eq!(first_ever.wait_timeline, None);
-    assert_eq!(first_ever.next, 1);
-    let same_queue = plan_gfx_submit(gfx_input(false, false));
-    assert_eq!(same_queue.wait_timeline, None);
+fn consecutive_graphics_submits_wait_on_the_timeline_tail() {
+    let plan = plan_gfx_submit(gfx_input(false, false));
+    assert_eq!(plan.wait_timeline, Some(7));
+    assert_eq!(plan.next, 8);
+    assert!(!plan.after_clamped);
+    assert_eq!(plan.wait_copy_value, None);
+    let chained = plan_gfx_submit(GfxSubmitInput { cur: plan.next, ..gfx_input(false, false) });
+    assert_eq!(chained.wait_timeline, Some(8));
+    assert_eq!(chained.next, 9);
+}
+
+#[test]
+fn gfx_submit_waits_on_both_copy_and_timeline() {
+    let plan = plan_gfx_submit(GfxSubmitInput { pending_copy: 5, waited_copy: 2, ..gfx_input(true, false) });
+    assert_eq!(plan.wait_timeline, Some(7));
+    assert_eq!(plan.wait_copy_value, Some(5));
+    assert_eq!(plan.new_waited_copy, Some(5));
+    assert_eq!(plan.new_gfx_submitted, None);
+    let caught_up = plan_gfx_submit(GfxSubmitInput { pending_copy: 5, waited_copy: 5, ..gfx_input(true, false) });
+    assert_eq!(caught_up.wait_timeline, Some(7));
+    assert_eq!(caught_up.wait_copy_value, None);
+}
+
+#[test]
+fn first_submit_has_no_timeline_wait() {
+    let first = plan_gfx_submit(GfxSubmitInput { cur: 0, ..gfx_input(false, false) });
+    assert_eq!(first.wait_timeline, None);
+    assert_eq!(first.next, 1);
+    assert!(!first.after_clamped);
+    let first_with_copy = plan_gfx_submit(GfxSubmitInput { cur: 0, pending_copy: 4, waited_copy: 0, ..gfx_input(true, true) });
+    assert_eq!(first_with_copy.wait_timeline, None);
+    assert_eq!(first_with_copy.wait_copy_value, Some(4));
+    assert_eq!(first_with_copy.new_gfx_submitted, Some(1));
+}
+
+#[test]
+fn off_graphics_submit_still_waits_on_the_timeline_tail() {
+    for queue in [QueueKind::Compute, QueueKind::Copy] {
+        let plan = plan_gfx_submit(GfxSubmitInput { queue, ..gfx_input(true, true) });
+        assert_eq!(plan.wait_timeline, Some(7), "{queue:?}");
+        assert_eq!(plan.wait_copy_value, None, "{queue:?}");
+        assert_eq!(plan.new_gfx_submitted, None, "{queue:?}");
+    }
+}
+
+#[test]
+fn after_within_cur_does_not_clamp() {
+    for after in [1u64, 3, 6, 7] {
+        let plan = plan_gfx_submit(GfxSubmitInput { after, ..gfx_input(false, false) });
+        assert_eq!(plan.wait_timeline, Some(7), "after={after}");
+        assert!(!plan.after_clamped, "after={after}");
+        assert_eq!(plan.next, 8, "after={after}");
+    }
+}
+
+#[test]
+fn after_beyond_cur_is_clamped_and_never_waits_on_its_own_signal() {
+    for (cur, after) in [(0u64, 1u64), (0, 99), (7, 8), (7, 100), (1, u64::MAX)] {
+        let plan = plan_gfx_submit(GfxSubmitInput { cur, after, ..gfx_input(false, false) });
+        let ctx = format!("cur={cur} after={after}");
+        assert!(plan.after_clamped, "{ctx}");
+        assert_eq!(plan.wait_timeline, (cur > 0).then_some(cur), "{ctx}");
+        assert_eq!(plan.next, cur + 1, "{ctx}");
+        assert!(plan.wait_timeline.is_none_or(|w| w < plan.next), "{ctx}");
+    }
+}
+
+#[test]
+fn gfx_submit_wait_is_always_below_next_across_cur_after_sweep() {
+    for queue in [QueueKind::Graphics, QueueKind::Compute, QueueKind::Copy] {
+        for cur in 0..12u64 {
+            for after in 0..16u64 {
+                for (wait_copy, track) in [(false, false), (true, false), (true, true)] {
+                    let plan = plan_gfx_submit(GfxSubmitInput { queue, cur, after, wait_copy, track_gfx_work: track, ..gfx_input(false, false) });
+                    let ctx = format!("{queue:?} cur={cur} after={after} wait_copy={wait_copy} track={track}");
+                    assert_eq!(plan.next, cur + 1, "{ctx}");
+                    assert_eq!(plan.after_clamped, after > cur, "{ctx}");
+                    assert_eq!(plan.wait_timeline, (cur > 0).then_some(cur), "{ctx}");
+                    assert!(plan.wait_timeline.is_none_or(|w| w < plan.next), "{ctx}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -468,14 +549,40 @@ fn plan_pre_batch_merges_only_without_copy_wait() {
 fn compose_gfx_batch_orders_staged_side_lists_behind() {
     let (pre0, pre1, side, list0, list1, behind) = (cmd(10), cmd(11), cmd(12), cmd(13), cmd(14), cmd(15));
     assert_eq!(
-        compose_gfx_batch(&[pre0, pre1], Some(side), [list0, list1], Some(behind)),
+        compose_gfx_batch(&[pre0, pre1], Some(side), [list0, list1], Some(behind), None),
         vec![pre0, pre1, side, list0, list1, behind]
     );
-    assert_eq!(compose_gfx_batch(&[], Some(side), [list0, list1], Some(behind)), vec![side, list0, list1, behind]);
-    assert_eq!(compose_gfx_batch(&[pre0, pre1], None, [list0, list1], Some(behind)), vec![pre0, pre1, list0, list1, behind]);
-    assert_eq!(compose_gfx_batch(&[pre0, pre1], Some(side), [list0, list1], None), vec![pre0, pre1, side, list0, list1]);
-    assert_eq!(compose_gfx_batch(&[pre0, pre1], Some(side), [], Some(behind)), vec![pre0, pre1, side, behind]);
-    assert_eq!(compose_gfx_batch(&[], None, [], None), Vec::<CmdListHandle>::new());
+    assert_eq!(compose_gfx_batch(&[], Some(side), [list0, list1], Some(behind), None), vec![side, list0, list1, behind]);
+    assert_eq!(
+        compose_gfx_batch(&[pre0, pre1], None, [list0, list1], Some(behind), None),
+        vec![pre0, pre1, list0, list1, behind]
+    );
+    assert_eq!(
+        compose_gfx_batch(&[pre0, pre1], Some(side), [list0, list1], None, None),
+        vec![pre0, pre1, side, list0, list1]
+    );
+    assert_eq!(compose_gfx_batch(&[pre0, pre1], Some(side), [], Some(behind), None), vec![pre0, pre1, side, behind]);
+    assert_eq!(compose_gfx_batch(&[], None, [], None, None), Vec::<CmdListHandle>::new());
+}
+
+#[test]
+fn compose_gfx_batch_places_card_fetch_strictly_last() {
+    let (pre0, pre1, side, list0, list1, behind, fetch) =
+        (cmd(10), cmd(11), cmd(12), cmd(13), cmd(14), cmd(15), cmd(16));
+    assert_eq!(
+        compose_gfx_batch(&[pre0, pre1], Some(side), [list0, list1], Some(behind), Some(fetch)),
+        vec![pre0, pre1, side, list0, list1, behind, fetch]
+    );
+    assert_eq!(
+        compose_gfx_batch(&[pre0], None, [list0], None, Some(fetch)),
+        vec![pre0, list0, fetch]
+    );
+    assert_eq!(compose_gfx_batch(&[], None, [], None, Some(fetch)), vec![fetch]);
+    let without = compose_gfx_batch(&[pre0], Some(side), [list0], Some(behind), None);
+    let with = compose_gfx_batch(&[pre0], Some(side), [list0], Some(behind), Some(fetch));
+    assert_eq!(with.len(), without.len() + 1);
+    assert_eq!(&with[..without.len()], &without[..]);
+    assert_eq!(with.last(), Some(&fetch));
 }
 
 #[test]
@@ -1015,4 +1122,214 @@ mod refresh_batch {
         want.sort_by_key(|r| r.0);
         assert_eq!(runs, want);
     }
+}
+
+fn late_met_exact_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn eq_value(want: u64) -> impl Fn(u64) -> bool {
+    move |v| v == want
+}
+
+#[test]
+fn exact_in_flight_value_hit_returns_entry_fence_and_counts_once() {
+    let _guard = late_met_exact_lock();
+    let mut hit = flight(21, 2);
+    hit.writes.push((0x9000, Written::Value(5), 8));
+    let mut other = flight(22, 3);
+    other.writes.push((0x9000, Written::Value(5), 8));
+    let q = queue_of(vec![flight(20, 1), hit, other]);
+    let _ = take_late_met_exact();
+    assert_eq!(match_exact_in_flight_at(&q, 0x9000, 8, eq_value(5)), Some([21, 0]));
+    assert_eq!(take_late_met_exact(), 1);
+    assert_eq!(take_late_met_exact(), 0);
+}
+
+#[test]
+fn exact_in_flight_hit_accepts_a_wider_write_but_not_a_narrower_one() {
+    let _guard = late_met_exact_lock();
+    let mut wide = flight(31, 1);
+    wide.writes.push((0xa000, Written::Value(9), 16));
+    let q = queue_of(vec![wide]);
+    assert_eq!(match_exact_in_flight_at(&q, 0xa000, 8, eq_value(9)), Some([31, 0]));
+    let mut narrow = flight(32, 1);
+    narrow.writes.push((0xa000, Written::Value(9), 4));
+    assert_eq!(match_exact_in_flight_at(&queue_of(vec![narrow]), 0xa000, 8, eq_value(9)), None);
+    let _ = take_late_met_exact();
+}
+
+#[test]
+fn exact_reaping_write_hit_returns_zero_without_counting() {
+    let _guard = late_met_exact_lock();
+    let mut q = queue_of(vec![flight(40, 1)]);
+    q.reaping = true;
+    q.reaping_writes.push((0xb000, Written::Value(7), 8));
+    let _ = take_late_met_exact();
+    assert_eq!(match_exact_in_flight_at(&q, 0xb000, 8, eq_value(7)), Some([0; 2]));
+    assert_eq!(take_late_met_exact(), 0);
+}
+
+#[test]
+fn exact_match_refuses_wrong_value_wrong_address_and_non_value_writes() {
+    let _guard = late_met_exact_lock();
+    let mut e = flight(50, 1);
+    e.writes.push((0xc000, Written::Value(5), 8));
+    e.writes.push((0xc100, Written::GpuTimestamp, 8));
+    let mut q = queue_of(vec![e]);
+    q.reaping_writes.push((0xc200, Written::Value(5), 8));
+    let _ = take_late_met_exact();
+    assert_eq!(match_exact_in_flight_at(&q, 0xc000, 8, eq_value(6)), None);
+    assert_eq!(match_exact_in_flight_at(&q, 0xc004, 4, eq_value(5)), None);
+    assert_eq!(match_exact_in_flight_at(&q, 0xd000, 8, eq_value(5)), None);
+    assert_eq!(match_exact_in_flight_at(&q, 0xc100, 8, |_| true), None);
+    assert_eq!(match_exact_in_flight_at(&q, 0xc200, 8, eq_value(6)), None);
+    assert_eq!(match_exact_in_flight_at(&InFlightQueue::default(), 0xc000, 8, |_| true), None);
+    assert_eq!(take_late_met_exact(), 0);
+}
+
+#[test]
+fn exact_match_prefers_reaping_hit_over_in_flight_entry() {
+    let _guard = late_met_exact_lock();
+    let mut e = flight(60, 1);
+    e.writes.push((0xe000, Written::Value(3), 8));
+    let mut q = queue_of(vec![e]);
+    q.reaping_writes.push((0xe000, Written::Value(3), 8));
+    let _ = take_late_met_exact();
+    assert_eq!(match_exact_in_flight_at(&q, 0xe000, 8, eq_value(3)), Some([0; 2]));
+    assert_eq!(take_late_met_exact(), 0);
+}
+
+#[test]
+fn fence_after_in_queue_reports_the_entry_that_signals_the_fence() {
+    let mut e1 = flight(70, 1);
+    e1.signals.push((0xf0, 4));
+    let mut e2 = flight(71, 2);
+    e2.signals.push((0xf0, 9));
+    let q = queue_of(vec![e1, e2]);
+    assert_eq!(fence_after_in_queue(&q, 0xf0, 4), [70, 0]);
+    assert_eq!(fence_after_in_queue(&q, 0xf0, 5), [71, 0]);
+    assert_eq!(fence_after_in_queue(&q, 0xf0, 9), [71, 0]);
+}
+
+#[test]
+fn fence_after_in_queue_is_zero_without_a_covering_signal() {
+    let mut e = flight(80, 1);
+    e.signals.push((0xf0, 4));
+    let q = queue_of(vec![e]);
+    assert_eq!(fence_after_in_queue(&q, 0xf0, 5), [0; 2]);
+    assert_eq!(fence_after_in_queue(&q, 0xf8, 1), [0; 2]);
+    assert_eq!(fence_after_in_queue(&InFlightQueue::default(), 0xf0, 1), [0; 2]);
+    let reaping = InFlightQueue { reaping: true, ..InFlightQueue::default() };
+    assert_eq!(fence_after_in_queue(&reaping, 0xf0, 1), [0; 2]);
+    let mut reaping_with_entry = queue_of(vec![flight(81, 2)]);
+    reaping_with_entry.reaping = true;
+    assert_eq!(fence_after_in_queue(&reaping_with_entry, 0xf0, 1), [0; 2]);
+}
+
+#[test]
+fn failed_flight_drain_forwards_every_signal_and_gpu_write_then_clears_state() {
+    let mut signals = vec![(0xf0, 1u64), (0xf8, 2), (0xf0, 3)];
+    let mut gpu_writes = vec![("a", 0x100usize, 8usize), ("b", 0x200, 16)];
+    let mut seen_signals = Vec::new();
+    let mut copied = Vec::new();
+    drain_failed_signals_and_gpu_writes(
+        &mut signals,
+        &mut gpu_writes,
+        |fence, value| seen_signals.push((fence, value)),
+        |s, addr, len| copied.push((*s, addr, len)),
+    );
+    assert_eq!(seen_signals, vec![(0xf0, 1), (0xf8, 2), (0xf0, 3)]);
+    assert_eq!(copied, vec![("a", 0x100, 8), ("b", 0x200, 16)]);
+    assert!(signals.is_empty());
+    assert!(gpu_writes.is_empty());
+
+    let mut fired = Vec::new();
+    let mut none_copied = 0usize;
+    let mut f = flight(91, 2);
+    f.signals = vec![(0xf0, 1), (0xf8, 2)];
+    f.writes.push((0x9000, Written::Value(5), 8));
+    f.backs.push(back(3, 0x1000, [100, 3, 128]));
+    drain_failed_flight_state(&mut f, |fence, value| fired.push((fence, value)), |_, _, _| none_copied += 1);
+    assert_eq!(fired, vec![(0xf0, 1), (0xf8, 2)]);
+    assert_eq!(none_copied, 0);
+    assert!(f.signals.is_empty());
+    assert!(f.gpu_writes.is_empty());
+    assert!(f.writes.is_empty());
+    assert!(f.backs.is_empty());
+    assert!(f.texture_backs.is_empty());
+    assert!(f.readback_backs.is_empty());
+    assert_eq!(f.fence_val, 91);
+    assert_eq!(f.submission, 2);
+}
+
+#[test]
+fn failed_flight_drain_on_an_empty_flight_is_a_no_op() {
+    let mut f = flight(92, 3);
+    let (mut signals, mut copies) = (0usize, 0usize);
+    drain_failed_flight_state(&mut f, |_, _| signals += 1, |_, _, _| copies += 1);
+    assert_eq!((signals, copies), (0, 0));
+    assert!(f.signals.is_empty() && f.writes.is_empty() && f.backs.is_empty());
+}
+
+type Entry = (u32, usize, usize);
+type Tagged = ((u32, bool), usize, usize);
+
+fn span_by_id(item: &(u32, bool), addr: usize, end: usize) -> Option<(usize, usize)> {
+    match item.0 {
+        0 => None,
+        1 => Some((addr - 0x1000, end - 0x1000)),
+        _ => Some((0, end - addr)),
+    }
+}
+
+fn layout_of(entries: &[Tagged]) -> CardFetchLayout<(u32, bool)> {
+    plan_card_fetch_entries(entries, |item| item.1, span_by_id)
+}
+
+#[test]
+fn card_fetch_plan_is_empty_for_no_writes() {
+    let layout = layout_of(&[]);
+    assert!(layout.spans.is_empty());
+    assert!(layout.unspanned.is_empty());
+    assert_eq!(layout.total_bytes, 0);
+}
+
+#[test]
+fn card_fetch_plan_ignores_non_carded_entries() {
+    let layout = layout_of(&[((1, false), 0x1100, 0x40), ((2, false), 0x2000, 0x10)]);
+    assert!(layout.spans.is_empty());
+    assert!(layout.unspanned.is_empty());
+    assert_eq!(layout.total_bytes, 0);
+}
+
+#[test]
+fn card_fetch_plan_packs_spans_sequentially_without_touching_the_input() {
+    let entries: Vec<Tagged> =
+        vec![((1, true), 0x1100, 0x40), ((1, false), 0x1200, 0x99), ((2, true), 0x2000, 0x10), ((1, true), 0x1400, 0x20)];
+    let before = entries.clone();
+    let layout = layout_of(&entries);
+    assert_eq!(entries, before);
+    let got: Vec<(u32, usize, usize, usize, usize, u64)> =
+        layout.spans.iter().map(|s| (s.item.0, s.addr, s.len, s.from, s.n, s.off)).collect();
+    assert_eq!(got, vec![(1, 0x1100, 0x40, 0x100, 0x40, 0), (2, 0x2000, 0x10, 0, 0x10, 0x40), (1, 0x1400, 0x20, 0x400, 0x20, 0x50)]);
+    assert!(layout.unspanned.is_empty());
+    assert_eq!(layout.total_bytes, 0x40 + 0x10 + 0x20);
+    assert_eq!(layout.total_bytes, layout.spans.iter().map(|s| s.n as u64).sum::<u64>());
+    for pair in layout.spans.windows(2) {
+        assert_eq!(pair[1].off, pair[0].off + pair[0].n as u64);
+    }
+}
+
+#[test]
+fn card_fetch_plan_routes_empty_or_missing_spans_to_unspanned() {
+    let entries: Vec<Tagged> = vec![((0, true), 0x3000, 0x20), ((1, true), 0x1000, 0), ((2, true), 0x2000, 0x8)];
+    let layout = layout_of(&entries);
+    let unspanned: Vec<Entry> = layout.unspanned.iter().map(|(i, a, l)| (i.0, *a, *l)).collect();
+    assert_eq!(unspanned, vec![(0, 0x3000, 0x20), (1, 0x1000, 0)]);
+    assert_eq!(layout.spans.len(), 1);
+    assert_eq!(layout.spans[0].item.0, 2);
+    assert_eq!(layout.spans[0].off, 0);
+    assert_eq!(layout.total_bytes, 8);
 }

@@ -404,6 +404,8 @@ impl Host {
                 let idle_c = PROF_WAIT_IDLE_CNT.swap(0, Ordering::Relaxed);
                 let haz_c = PROF_HAZARD_CNT.swap(0, Ordering::Relaxed);
                 let lsig_c = PROF_LATE_SIGNALS.swap(0, Ordering::Relaxed);
+                let order_exact = take_late_met_exact();
+                let [order_ffw, order_fvw] = crate::queue::take_forced();
                 let (dw, dr, dfw, dfs) = self.backend.descriptor_frame_stats();
                 static PREV_DESC_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
                 let desc_writes = dw.saturating_sub(PREV_DESC_STATS[0].swap(dw, Ordering::Relaxed));
@@ -416,7 +418,7 @@ impl Host {
                 let (sub_main, sub_copy, sub_pre, sub_present) = (per_frame(SubmitSource::Main), per_frame(SubmitSource::Copy), per_frame(SubmitSource::Staged), per_frame(SubmitSource::Present));
                 let (sub_wait, sub_bridge, sub_sparse, sub_other) = (per_frame(SubmitSource::Wait), per_frame(SubmitSource::Bridge), per_frame(SubmitSource::Sparse), per_frame(SubmitSource::Other));
                 tracing::info!(
-                    "fps_telemetry: frame={frame} fps={fps:.1} frame_ms={frame_ms:.2} rss_mb={rss_mb:.0} in_flight={in_flight} exec_calls={exec_calls:.1} prep_ms={prep_ms:.2} submit_ms={submit_ms:.2} sync_ms={sync_ms:.2} hazard_ms={hazard_ms:.2} late_met_ms={late_met_ms:.2} reset_ms={reset_ms:.2} idle_ms={idle_ms:.2} present_wait_ms={present_wait_ms:.2} reap_ms={reap_ms:.2} sync_cnts=[b={b},m={m},c={c},o={o},idle={idle_c},haz={haz_c},lsig={lsig_c}] desc_writes={desc_writes} desc_replayed={desc_replayed} desc_flip_waits={desc_flip_waits} desc_flip_skips={desc_flip_skips} race_copies={race_copies} race_bytes={race_bytes} submits=[main={sub_main:.1},copy={sub_copy:.1},pre={sub_pre:.1},present={sub_present:.1},wait={sub_wait:.1},bridge={sub_bridge:.1},sparse={sub_sparse:.1},other={sub_other:.1}]"
+                    "fps_telemetry: frame={frame} fps={fps:.1} frame_ms={frame_ms:.2} rss_mb={rss_mb:.0} in_flight={in_flight} exec_calls={exec_calls:.1} prep_ms={prep_ms:.2} submit_ms={submit_ms:.2} sync_ms={sync_ms:.2} hazard_ms={hazard_ms:.2} late_met_ms={late_met_ms:.2} reset_ms={reset_ms:.2} idle_ms={idle_ms:.2} present_wait_ms={present_wait_ms:.2} reap_ms={reap_ms:.2} sync_cnts=[b={b},m={m},c={c},o={o},idle={idle_c},haz={haz_c},lsig={lsig_c}] desc_writes={desc_writes} desc_replayed={desc_replayed} desc_flip_waits={desc_flip_waits} desc_flip_skips={desc_flip_skips} race_copies={race_copies} race_bytes={race_bytes} submits=[main={sub_main:.1},copy={sub_copy:.1},pre={sub_pre:.1},present={sub_present:.1},wait={sub_wait:.1},bridge={sub_bridge:.1},sparse={sub_sparse:.1},other={sub_other:.1}] order=[exact={order_exact},ffw={order_ffw},fvw={order_fvw}]"
                 );
                 if vk_stats_on() {
                     let mb_per_frame = |bytes: u64| (bytes as f64) / (1024.0 * 1024.0) / n;
