@@ -1,6 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+mod dyn_slots;
+pub(super) use dyn_slots::DynSlots;
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -79,9 +82,7 @@ impl HostHeap {
             write_lock: RwLock::new(()),
             slot_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
-            free: AtomicU32::new(dynamic.saturating_sub(fixed)),
-            too_long: AtomicU32::new(u32::MAX),
+            dyn_slots: DynSlots::new(dynamic_base, dynamic, fixed),
             strides,
             shifts,
             buffers: Mutex::default(),
@@ -111,100 +112,45 @@ impl HostHeap {
 
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
-        if n == 0 || n > self.dynamic || self.free.load(Relaxed) < n || n >= self.too_long.load(Relaxed) {
-            if n > 0 {
-                let c = EXHAUSTED.fetch_add(1, Relaxed) + 1;
-                if c <= 8 || c.is_power_of_two() {
-                    tracing::warn!(
-                        count = c,
-                        requested = n,
-                        free = self.free.load(Relaxed),
-                        capacity = self.dynamic,
-                        too_long = self.too_long.load(Relaxed),
-                        "host descriptor dynamic slots exhausted"
-                    );
-                }
-            }
-            return None;
-        }
-        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (cursor, taken) = &mut *next;
-        let len = taken.len() as u32;
-        let mut run = 0u32;
-        let mut start = *cursor;
-        for step in 0..len {
-            let i = (*cursor + step) % len;
-            if i == 0 {
-                run = 0;
-                start = 0;
-            }
-            if taken[i as usize] {
-                run = 0;
-                start = (i + 1) % len;
-            } else {
-                if run == 0 {
-                    start = i;
-                }
-                run += 1;
-                if run == n {
-                    for k in 0..n {
-                        taken[(start + k) as usize] = true;
-                    }
-                    *cursor = (start + n) % len;
-                    self.free.fetch_sub(n, Relaxed);
-                    return Some(self.dynamic_base + start);
-                }
+        let got = if n == 0 || n > self.dynamic { None } else { self.dyn_slots.take(n) };
+        if got.is_none() && n > 0 {
+            let c = EXHAUSTED.fetch_add(1, Relaxed) + 1;
+            if c <= 8 || c.is_power_of_two() {
+                tracing::warn!(
+                    count = c,
+                    requested = n,
+                    free = self.dyn_slots.free_count(),
+                    capacity = self.dynamic,
+                    too_long = self.dyn_slots.too_long(),
+                    "host descriptor dynamic slots exhausted"
+                );
             }
         }
-        self.too_long.fetch_min(n, Relaxed);
-        None
+        got
     }
 
     pub(crate) fn release(&self, first: u32, n: u32) {
-        if n == 0 || first < self.dynamic_base {
+        if first < self.dynamic_base {
             return;
         }
-        let start = first - self.dynamic_base;
-        if start >= self.dynamic {
-            return;
-        }
-        let end = start.saturating_add(n).min(self.dynamic);
         let mut old = Vec::new();
-        let mut freed = 0u32;
-        {
-            let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
-            let (_, taken) = &mut *next;
-            for k in start..end {
-                let Some(slot_taken) = taken.get_mut(k as usize) else {
-                    continue;
-                };
-                if !*slot_taken {
-                    continue;
+        self.dyn_slots.give(first, n, |slot| {
+            let idx = slot as usize;
+            if let Some(kept_slot) = self.kept.get(idx)
+                && self.keeps(slot)
+            {
+                let mut guard = kept_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(prev) = guard.take() {
+                    old.push(prev);
                 }
-                let slot = self.dynamic_base + k;
-                let idx = slot as usize;
-                if let Some(kept_slot) = self.kept.get(idx)
-                    && self.keeps(slot)
-                {
-                    let mut guard = kept_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(prev) = guard.take() {
-                        old.push(prev);
-                    }
-                    if let Some(w) = self.kept_bits.get(idx / 64) {
-                        w.fetch_and(!(1u64 << (slot % 64)), Release);
-                    }
+                if let Some(w) = self.kept_bits.get(idx / 64) {
+                    w.fetch_and(!(1u64 << (slot % 64)), Release);
                 }
-                self.set_shift(slot, 0);
-                self.set_buffer_shadow(slot, None);
-                *slot_taken = false;
-                freed += 1;
             }
-        }
+            self.set_shift(slot, 0);
+            self.set_buffer_shadow(slot, None);
+        });
         drop(old);
-        if freed != 0 {
-            self.free.fetch_add(freed, Relaxed);
-            self.too_long.store(u32::MAX, Relaxed);
-        }
     }
 
     pub(crate) fn apart<R>(&self, _index: u32, f: impl FnOnce() -> R) -> R {

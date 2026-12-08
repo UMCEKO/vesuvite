@@ -71,17 +71,15 @@ impl State {
             }
             let check_ended = ended != last.ended && last.has_direct_resource_views;
             let check_seq = seq != last.seq && last.has_direct_addr_deps;
-            for cs in &last.direct_view_slots {
-                if !validate_cached_slot(
-                    cs,
-                    last.seq,
-                    check_ended,
-                    check_seq,
-                    &mut |slot| vh.handle(slot),
-                    &mut |slot| (slot < host_count).then(|| (host.made_key(slot), host.keeps(slot))),
-                ) {
-                    return false;
-                }
+            if !validate_slots(
+                &last.direct_view_slots,
+                last.seq,
+                check_ended,
+                check_seq,
+                |slot| vh.handle(slot),
+                |slot| (slot < host_count).then(|| (host.made_key(slot), host.keeps(slot))),
+            ) {
+                return false;
             }
         }
         for ss in &last.sampler_slots {
@@ -106,21 +104,14 @@ impl State {
         true
     }
 
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let _t_bind = DumpTimer::start(&DUMP_BIND_TOTAL_NS);
-        if list.pass_state_left() {
-            self.after_foreign(list);
-        }
-        let list_id = list.id();
-        let seq = crate::descriptor::stage::seq();
-        let ended = crate::descriptor::ended_count();
-        let opened = crate::bufobj::opened();
-        let frame = crate::frame::current();
+    /// Drops what a bind keeps per host list when `list_id` is another list, and the per-`seq` refresh marks when `seq` moved.
+    pub(super) fn enter_list(&mut self, list_id: u64, seq: u64) {
         if list_id != self.seen_refresh_list_id {
             self.seen_refresh_ro.clear();
             self.seen_refresh_rw.clear();
             self.failed_mirrors.clear();
             self.clear_built_tables();
+            self.view_facts.clear();
             self.tlas_slots.clear();
             self.bda_local.clear();
             self.invalidate_binds();
@@ -136,6 +127,19 @@ impl State {
             self.failed_mirrors.clear();
             self.seen_refresh_seq = seq;
         }
+    }
+
+    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let _t_bind = DumpTimer::start(&DUMP_BIND_TOTAL_NS);
+        if list.pass_state_left() {
+            self.after_foreign(list);
+        }
+        let list_id = list.id();
+        let seq = crate::descriptor::stage::seq();
+        let ended = crate::descriptor::ended_count();
+        let opened = crate::bufobj::opened();
+        let frame = crate::frame::current();
+        self.enter_list(list_id, seq);
         if !probe_pbr_enabled() && self.try_skip_bind(list_id, p, compute, seq, ended, opened, frame) {
             return true;
         }

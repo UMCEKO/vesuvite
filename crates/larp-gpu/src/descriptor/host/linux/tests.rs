@@ -22,9 +22,7 @@ fn test_heap(count: u32) -> HostHeap {
         write_lock: RwLock::new(()),
         slot_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
         kept: (0..count).map(|_| Mutex::new(None)).collect(),
-        next: Mutex::new((0, Vec::new())),
-        free: AtomicU32::new(0),
-        too_long: AtomicU32::new(u32::MAX),
+        dyn_slots: DynSlots::new(count, 0, 0),
         strides: None,
         shifts: None,
         buffers: Mutex::default(),
@@ -120,6 +118,33 @@ fn freed_unmade_buffer_slot_is_removed_from_buffer_slots() {
     let empty_record = [0u32; 8];
     assert!(heap.mirror_if_needed(3, empty_record.as_ptr() as u64).is_none());
     assert!(heap.buffer_slots().is_empty());
+}
+
+#[test]
+fn released_dynamic_slot_is_cleared_before_it_can_be_taken_again() {
+    let mut heap = test_heap(256);
+    (heap.dynamic, heap.dynamic_base) = (64, 128);
+    heap.dyn_slots = DynSlots::new(128, 64, 1);
+    let heap = &heap;
+    let image = KeptResource::Image(ImageId(std::num::NonZeroU64::new(7).unwrap()));
+    let (to_release, released) = std::sync::mpsc::channel::<u32>();
+    std::thread::scope(|s| {
+        s.spawn(move || released.iter().for_each(|slot| heap.release(slot, 1)));
+        let mut taken = 0;
+        while taken < 50_000 {
+            let Some(slot) = heap.dynamic(1) else {
+                std::hint::spin_loop();
+                continue;
+            };
+            assert!(!heap.keeps(slot), "slot {slot} taken again before its release cleared it");
+            heap.keep(slot, Some(image.clone()));
+            to_release.send(slot).unwrap();
+            taken += 1;
+        }
+        drop(to_release);
+    });
+    assert_eq!(heap.dyn_slots.free_count(), 63);
+    assert!((129..192).all(|slot| !heap.keeps(slot)));
 }
 
 #[test]
