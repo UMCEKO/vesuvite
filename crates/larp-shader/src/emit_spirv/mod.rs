@@ -259,6 +259,8 @@ pub(super) struct LowerCtx<'a> {
     pub pair: Option<SpvId>,
     pub no_barrier: HashSet<usize>,
     pub flat_tid: Option<SpvId>,
+    pub(crate) guard_scope: ctx_eval::GuardScope,
+    pub(crate) vote_memo: lower_mem::VoteMemo,
     pub input_semantics: Vec<IoSemantic>,
     pub output_semantics: Vec<IoSemantic>,
     pub prim_output_semantics: Vec<IoSemantic>,

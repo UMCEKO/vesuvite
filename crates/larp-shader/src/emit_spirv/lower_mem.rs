@@ -94,6 +94,8 @@ mod vote_uses;
 use self::vote_uses::*;
 mod vote_defs;
 use self::vote_defs::*;
+mod vote_index;
+pub(super) use self::vote_index::VoteMemo;
 pub(super) use self::entry::lower_smem;
 pub(super) use self::entry::lower_buffer;
 pub(super) use self::entry::lower_image;

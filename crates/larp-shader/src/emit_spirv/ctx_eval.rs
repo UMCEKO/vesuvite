@@ -1,5 +1,85 @@
 use super::*;
 
+pub(crate) const GUARD_UP_MAX: usize = 16;
+
+/// Proven immediate-dominator links between guarded-selection blocks, for reusing a header's lane guards in its arms.
+#[derive(Default)]
+pub(crate) struct GuardScope {
+    up: HashMap<BlockId, BlockId>,
+    pinned: HashSet<(BlockId, Bool)>,
+    invariant: HashMap<Bool, bool>,
+}
+
+impl GuardScope {
+    pub(crate) fn record_child(&mut self, child: BlockId, parent: BlockId) {
+        if child != parent {
+            self.up.insert(child, parent);
+        }
+    }
+
+    pub(crate) fn has_parent(&self, at: BlockId) -> bool {
+        self.up.contains_key(&at)
+    }
+
+    pub(crate) fn ancestors(&self, from: BlockId) -> impl Iterator<Item = BlockId> + '_ {
+        let mut at = from;
+        std::iter::from_fn(move || {
+            let parent = *self.up.get(&at)?;
+            if parent == at || parent == from {
+                return None;
+            }
+            at = parent;
+            Some(parent)
+        })
+        .take(GUARD_UP_MAX)
+    }
+
+    pub(crate) fn pin(&mut self, at: BlockId, cond: Bool) {
+        self.pinned.insert((at, cond));
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        cache: &HashMap<(BlockId, bool, Bool), SpvId>,
+        at: BlockId,
+        cond: Bool,
+        cross: bool,
+    ) -> Option<SpvId> {
+        if let Some(&id) = cache.get(&(at, false, cond)) {
+            return Some(id);
+        }
+        if !cross {
+            return None;
+        }
+        self.ancestors(at)
+            .filter(|&anc| !self.pinned.contains(&(anc, cond)))
+            .find_map(|anc| cache.get(&(anc, false, cond)).copied())
+    }
+
+    fn block_invariant(&mut self, bools: &crate::structure::Bools, cond: Bool) -> bool {
+        *self
+            .invariant
+            .entry(cond)
+            .or_insert_with(|| bools.support(cond).into_iter().all(atom_block_invariant))
+    }
+}
+
+/// Whether an atom lowers to the same lane bit in every block its selection header dominates.
+pub(crate) fn atom_block_invariant(atom: Atom) -> bool {
+    match atom {
+        Atom::Lane(_) | Atom::Uniform(_) | Atom::Phi(_) | Atom::Opaque(..) | Atom::Constant(_) => {
+            true
+        }
+        Atom::Quad(_) | Atom::QuadLive(_) => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GUARD_REUSE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static GUARD_REUSE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<'a> LowerCtx<'a> {
     pub fn as_f32(&mut self, id: SpvId) -> SpvId {
         let f32_ty = self.b.ty_f32();
@@ -69,7 +149,7 @@ impl<'a> LowerCtx<'a> {
         if cond == Bool::FALSE {
             return self.b.const_bool(false);
         }
-        if let Some(&cached) = self.bools.get(&(self.cur, false, cond)) {
+        if let Some(cached) = self.cached_bool(cond) {
             return cached;
         }
         let res = match self.st.bools.node(cond) {
@@ -99,7 +179,23 @@ impl<'a> LowerCtx<'a> {
             }
         };
         self.bools.insert((self.cur, false, cond), res);
+        if self.unguarded {
+            self.guard_scope.pin(self.cur, cond);
+        }
         res
+    }
+
+    fn cached_bool(&mut self, cond: Bool) -> Option<SpvId> {
+        let cross = !self.unguarded
+            && self.guard_scope.has_parent(self.cur)
+            && guard_reuse_on()
+            && self.guard_scope.block_invariant(&self.st.bools, cond);
+        let hit = self.guard_scope.lookup(&self.bools, self.cur, cond, cross);
+        #[cfg(test)]
+        if hit.is_some() && !self.bools.contains_key(&(self.cur, false, cond)) {
+            GUARD_REUSE_HITS.with(|h| h.set(h.get() + 1));
+        }
+        hit
     }
 
     pub(super) fn eval_atom(&mut self, atom: Atom) -> SpvId {
@@ -261,6 +357,8 @@ impl<'a> LowerCtx<'a> {
         let merge_blk = self.b.new_block();
         self.b
             .terminate_selection(self.cur, guard, then_blk, merge_blk, merge_blk);
+        self.guard_scope.record_child(then_blk, self.cur);
+        self.guard_scope.record_child(merge_blk, self.cur);
         self.cur = then_blk;
         (then_blk, merge_blk)
     }
@@ -320,4 +418,14 @@ impl<'a> LowerCtx<'a> {
         self.b
             .emit_res(block, op::BITWISE_OR, u64_ty, &[lo64, hi_sh])
     }
+}
+
+#[cfg(test)]
+fn guard_reuse_on() -> bool {
+    !GUARD_REUSE_OFF.with(|o| o.get())
+}
+
+#[cfg(not(test))]
+fn guard_reuse_on() -> bool {
+    true
 }

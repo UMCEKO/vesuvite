@@ -1,4 +1,118 @@
 use super::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Common {
+    Node(usize),
+    Disjoint,
+    NonForward,
+}
+
+// Min-RPO node reachable from both `t` and `f` inside `in_set`; cost is O(visited · log) because edges are RPO-forward.
+pub(super) fn first_common_in_rpo<'a>(
+    succs: impl Fn(usize) -> &'a [usize],
+    in_set: impl Fn(usize) -> bool,
+    rpo_pos: &[usize],
+    t: usize,
+    f: usize,
+) -> (Common, usize) {
+    let mut color: HashMap<usize, u8> = HashMap::new();
+    let mut heap = BinaryHeap::new();
+    for (s, bit) in [(t, 1u8), (f, 2u8)] {
+        if in_set(s) {
+            let c = color.entry(s).or_insert(0);
+            if *c == 0 {
+                heap.push(Reverse((rpo_pos[s], s)));
+            }
+            *c |= bit;
+        }
+    }
+    let mut pops = 0;
+    while let Some(Reverse((px, x))) = heap.pop() {
+        pops += 1;
+        let cx = color[&x];
+        if cx == 3 {
+            return (Common::Node(x), pops);
+        }
+        for &y in succs(x) {
+            if !in_set(y) {
+                continue;
+            }
+            if rpo_pos[y] <= px {
+                return (Common::NonForward, pops);
+            }
+            let cy = color.entry(y).or_insert(0);
+            if *cy == 0 {
+                heap.push(Reverse((rpo_pos[y], y)));
+            }
+            *cy |= cx;
+        }
+    }
+    (Common::Disjoint, pops)
+}
+
+// Whether `start` reaches any of `targets` inside `in_set`, exploring only RPO positions below the last target.
+pub(super) fn reaches_any<'a>(
+    succs: impl Fn(usize) -> &'a [usize],
+    in_set: impl Fn(usize) -> bool,
+    rpo_pos: &[usize],
+    start: usize,
+    targets: &HashSet<usize>,
+) -> bool {
+    if !in_set(start) {
+        return false;
+    }
+    if targets.contains(&start) {
+        return true;
+    }
+    let Some(limit) = targets.iter().map(|&x| rpo_pos[x]).max() else {
+        return false;
+    };
+    if limit < rpo_pos[start] {
+        return false;
+    }
+    let mut vis = HashSet::from([start]);
+    let mut work = vec![start];
+    while let Some(x) = work.pop() {
+        for &y in succs(x) {
+            if !in_set(y) {
+                continue;
+            }
+            if rpo_pos[y] <= rpo_pos[x] {
+                return reaches_any_unpruned(&succs, &in_set, start, targets);
+            }
+            if targets.contains(&y) {
+                return true;
+            }
+            if rpo_pos[y] < limit && vis.insert(y) {
+                work.push(y);
+            }
+        }
+    }
+    false
+}
+
+fn reaches_any_unpruned<'a>(
+    succs: &impl Fn(usize) -> &'a [usize],
+    in_set: &impl Fn(usize) -> bool,
+    start: usize,
+    targets: &HashSet<usize>,
+) -> bool {
+    let mut vis = HashSet::from([start]);
+    let mut work = vec![start];
+    while let Some(x) = work.pop() {
+        if targets.contains(&x) {
+            return true;
+        }
+        for &y in succs(x) {
+            if in_set(y) && vis.insert(y) {
+                work.push(y);
+            }
+        }
+    }
+    false
+}
 
 impl RegionEnv {
     pub(in crate::emit_spirv) fn route(&self, target: usize) -> EdgeStep {
@@ -268,12 +382,29 @@ impl<'a> Structurizer<'a> {
                     not_taken: f,
                     ..
                 } => {
-                    let reach_t = self.reachable_in(scope, &rem, t);
-                    let reach_f = self.reachable_in(scope, &rem, f);
-                    let mut overlap: Vec<usize> = reach_t.intersection(&reach_f).copied().collect();
-                    overlap.sort_by_key(|&x| self.rpo_pos[x]);
+                    let (common, _) = first_common_in_rpo(
+                        |x| self.dag_succs(scope, x),
+                        |x| rem.contains(&x),
+                        self.rpo_pos,
+                        t,
+                        f,
+                    );
+                    let first = match common {
+                        Common::Node(m) => Some(m),
+                        Common::Disjoint => None,
+                        Common::NonForward => {
+                            let reach_t = self.reachable_in(scope, &rem, t);
+                            let reach_f = self.reachable_in(scope, &rem, f);
+                            reach_t
+                                .intersection(&reach_f)
+                                .copied()
+                                .min_by_key(|&x| self.rpo_pos[x])
+                        }
+                    };
 
-                    if overlap.is_empty() {
+                    let Some(m) = first else {
+                        let reach_t = self.reachable_in(scope, &rem, t);
+                        let reach_f = self.reachable_in(scope, &rem, f);
                         let mut union_tf = reach_t.clone();
                         union_tf.extend(&reach_f);
                         let used_sel = self.collect_sel_exits(scope, &union_tf, &[t, f], env);
@@ -347,21 +478,25 @@ impl<'a> Structurizer<'a> {
                             self.emit_region(scope, &reach_f, f, &child_env);
                         }
                         return;
-                    }
+                    };
 
-                    let m = overlap[0];
                     let sub_t = self.reachable_in_without(scope, &rem, t, m);
                     let sub_f = self.reachable_in_without(scope, &rem, f, m);
                     let mut sub_both = sub_t.clone();
                     sub_both.extend(&sub_f);
-                    let reach_m = self.reachable_in(scope, &rem, m);
-                    let after_m: HashSet<usize> = rem.difference(&sub_both).copied().collect();
+                    let after_m = |y: usize| rem.contains(&y) && !sub_both.contains(&y);
 
-                    let mut clean_diamond =
-                        sub_t.is_disjoint(&sub_f) && sub_both.is_disjoint(&reach_m);
+                    let mut clean_diamond = sub_t.is_disjoint(&sub_f)
+                        && !reaches_any(
+                            |x| self.dag_succs(scope, x),
+                            |x| rem.contains(&x),
+                            self.rpo_pos,
+                            m,
+                            &sub_both,
+                        );
                     if clean_diamond {
                         for &y in &[t, f] {
-                            if after_m.contains(&y) && y != m {
+                            if after_m(y) && y != m {
                                 clean_diamond = false;
                             }
                         }
@@ -369,7 +504,7 @@ impl<'a> Structurizer<'a> {
                     if clean_diamond {
                         'chk: for &x in &sub_both {
                             for &y in self.dag_succs(scope, x) {
-                                if after_m.contains(&y) && y != m {
+                                if after_m(y) && y != m {
                                     clean_diamond = false;
                                     break 'chk;
                                 }
@@ -378,6 +513,9 @@ impl<'a> Structurizer<'a> {
                     }
 
                     if clean_diamond {
+                        for x in &sub_both {
+                            rem.remove(x);
+                        }
                         let used_sel = self.collect_sel_exits(scope, &sub_both, &[t, f], env);
                         if used_sel.is_empty() {
                             let m_blk = self.block_map[m].expect("m blk");
@@ -440,7 +578,6 @@ impl<'a> Structurizer<'a> {
                             if sub_f.contains(&f) {
                                 self.emit_region(scope, &sub_f, f, &child_env);
                             }
-                            rem = after_m;
                             cur = m;
                             continue;
                         }
@@ -502,7 +639,7 @@ impl<'a> Structurizer<'a> {
                         if sub_f.contains(&f) {
                             self.emit_region(scope, &sub_f, f, &child_env);
                         }
-                        self.emit_routed_dispatch(scope, &after_m, sel_merge, var, &targets, env);
+                        self.emit_routed_dispatch(scope, &rem, sel_merge, var, &targets, env);
                         return;
                     }
 

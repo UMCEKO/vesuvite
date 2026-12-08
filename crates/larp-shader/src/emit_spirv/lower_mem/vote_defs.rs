@@ -1,6 +1,18 @@
 use super::*;
+use super::vote_index::{DefEv, UseEv, VoteIndex, cached, inst_at};
+use crate::ir::Program;
 
 pub(super) fn infer_values_from_uses_votes(ctx: &LowerCtx<'_>, seeds: &[Value], d16: bool) -> ScalarVotes {
+    if seeds.is_empty() {
+        return ScalarVotes::default();
+    }
+    let memo = &ctx.vote_memo;
+    cached(&memo.uses, (seeds.to_vec(), d16), || {
+        uses_votes_scan(ctx.p, memo.index(ctx.p), seeds, d16)
+    })
+}
+
+pub(super) fn uses_votes_scan(p: &Program, index: &VoteIndex, seeds: &[Value], d16: bool) -> ScalarVotes {
     if seeds.is_empty() {
         return ScalarVotes::default();
     }
@@ -17,27 +29,27 @@ pub(super) fn infer_values_from_uses_votes(ctx: &LowerCtx<'_>, seeds: &[Value], 
     while idx < direct_queue.len() && visited.len() < 64 {
         let cur = direct_queue[idx];
         idx += 1;
-        for blk in &ctx.p.blocks {
-            for phi in &blk.phis {
-                if phi.args.contains(&cur) {
-                    phi_seeds.push(phi.value);
+        for ev in index.uses_of(cur) {
+            let inst = match *ev {
+                UseEv::Phi(v) => {
+                    phi_seeds.push(v);
+                    continue;
                 }
+                UseEv::Inst(b, i) => inst_at(p, b, i),
+            };
+            if !inst_uses_val_as_src(inst, cur) {
+                continue;
             }
-            for inst in &blk.insts {
-                if !inst.reads.iter().any(|&(_, v)| v == cur) || !inst_uses_val_as_src(inst, cur) {
-                    continue;
-                }
-                if is_passthrough_use(inst, cur, d16) {
-                    for &(_, w) in &inst.writes {
-                        if visited.insert(w) {
-                            direct_queue.push(w);
-                        }
+            if is_passthrough_use(inst, cur, d16) {
+                for &(_, w) in &inst.writes {
+                    if visited.insert(w) {
+                        direct_queue.push(w);
                     }
-                    continue;
                 }
-                if let Some(vote) = classify_use_inst(inst, cur) {
-                    direct_votes.record_vote(vote);
-                }
+                continue;
+            }
+            if let Some(vote) = classify_use_inst(inst, cur) {
+                direct_votes.record_vote(vote);
             }
         }
     }
@@ -55,27 +67,29 @@ pub(super) fn infer_values_from_uses_votes(ctx: &LowerCtx<'_>, seeds: &[Value], 
     while pidx < phi_queue.len() && visited.len() < 64 {
         let cur = phi_queue[pidx];
         pidx += 1;
-        for blk in &ctx.p.blocks {
-            for phi in &blk.phis {
-                if phi.args.contains(&cur) && visited.insert(phi.value) {
-                    phi_queue.push(phi.value);
-                }
-            }
-            for inst in &blk.insts {
-                if !inst.reads.iter().any(|&(_, v)| v == cur) || !inst_uses_val_as_src(inst, cur) {
-                    continue;
-                }
-                if is_passthrough_use(inst, cur, d16) {
-                    for &(_, w) in &inst.writes {
-                        if visited.insert(w) {
-                            phi_queue.push(w);
-                        }
+        for ev in index.uses_of(cur) {
+            let inst = match *ev {
+                UseEv::Phi(v) => {
+                    if visited.insert(v) {
+                        phi_queue.push(v);
                     }
                     continue;
                 }
-                if let Some(vote) = classify_use_inst(inst, cur) {
-                    phi_votes.record_vote(vote);
+                UseEv::Inst(b, i) => inst_at(p, b, i),
+            };
+            if !inst_uses_val_as_src(inst, cur) {
+                continue;
+            }
+            if is_passthrough_use(inst, cur, d16) {
+                for &(_, w) in &inst.writes {
+                    if visited.insert(w) {
+                        phi_queue.push(w);
+                    }
                 }
+                continue;
+            }
+            if let Some(vote) = classify_use_inst(inst, cur) {
+                phi_votes.record_vote(vote);
             }
         }
     }
@@ -228,6 +242,16 @@ pub(super) fn infer_values_from_defs_votes(ctx: &LowerCtx<'_>, seeds: &[Value], 
     if seeds.is_empty() {
         return ScalarVotes::default();
     }
+    let memo = &ctx.vote_memo;
+    cached(&memo.defs, (seeds.to_vec(), d16), || {
+        defs_votes_scan(ctx.p, memo.index(ctx.p), seeds, d16)
+    })
+}
+
+pub(super) fn defs_votes_scan(p: &Program, index: &VoteIndex, seeds: &[Value], d16: bool) -> ScalarVotes {
+    if seeds.is_empty() {
+        return ScalarVotes::default();
+    }
     let mut visited: HashSet<Value> = HashSet::new();
     let mut queue: Vec<Value> = Vec::new();
     for &v in seeds {
@@ -240,74 +264,44 @@ pub(super) fn infer_values_from_defs_votes(ctx: &LowerCtx<'_>, seeds: &[Value], 
     while idx < queue.len() && visited.len() < 64 {
         let cur = queue[idx];
         idx += 1;
-        for blk in &ctx.p.blocks {
-            for phi in &blk.phis {
-                if phi.value == cur {
-                    for &arg in &phi.args {
+        for ev in index.defs_of(cur) {
+            let inst = match *ev {
+                DefEv::Phi(b, k) => {
+                    for &arg in &p.blocks[b as usize].phis[k as usize].args {
                         if visited.insert(arg) {
                             queue.push(arg);
                         }
                     }
-                }
-            }
-            for inst in &blk.insts {
-                if !inst.writes.iter().any(|&(_, w)| w == cur) {
                     continue;
                 }
-                let name = inst.name();
-                if matches!(name, "v_mov_b32" | "s_mov_b32") {
-                    let src_op = match &inst.fields {
-                        Fields::Valu(v) => v.src.first(),
-                        Fields::Sop { src, .. } => src.first(),
-                        _ => None,
-                    };
-                    if let Some(op) = src_op {
+                DefEv::Inst(b, i) => inst_at(p, b, i),
+            };
+            let name = inst.name();
+            if matches!(name, "v_mov_b32" | "s_mov_b32") {
+                let src_op = match &inst.fields {
+                    Fields::Valu(v) => v.src.first(),
+                    Fields::Sop { src, .. } => src.first(),
+                    _ => None,
+                };
+                if let Some(op) = src_op {
+                    if let Some(vote) = classify_const_operand(op) {
+                        votes.record_vote(vote);
+                    } else {
+                        for v in operand_vals(inst, op) {
+                            if visited.insert(v) {
+                                queue.push(v);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if name == "v_cndmask_b32" {
+                if let Fields::Valu(v) = &inst.fields {
+                    for op in v.src.iter().take(2) {
                         if let Some(vote) = classify_const_operand(op) {
                             votes.record_vote(vote);
                         } else {
-                            for v in operand_vals(inst, op) {
-                                if visited.insert(v) {
-                                    queue.push(v);
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if name == "v_cndmask_b32" {
-                    if let Fields::Valu(v) = &inst.fields {
-                        for op in v.src.iter().take(2) {
-                            if let Some(vote) = classify_const_operand(op) {
-                                votes.record_vote(vote);
-                            } else {
-                                for r in operand_vals(inst, op) {
-                                    if visited.insert(r) {
-                                        queue.push(r);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if matches!(
-                    name,
-                    "v_readfirstlane_b32"
-                        | "v_readlane_b32"
-                        | "s_cselect_b32"
-                        | "s_cmov_b32"
-                ) || (d16 && matches!(name, "v_lshl_or_b32" | "v_or_b32" | "v_bfi_b32"))
-                {
-                    if let Fields::Valu(v) = &inst.fields {
-                        for op in &v.src {
-                            for r in operand_vals(inst, op) {
-                                if visited.insert(r) {
-                                    queue.push(r);
-                                }
-                            }
-                        }
-                    } else if let Fields::Sop { src, .. } = &inst.fields {
-                        for op in src {
                             for r in operand_vals(inst, op) {
                                 if visited.insert(r) {
                                     queue.push(r);
@@ -315,11 +309,38 @@ pub(super) fn infer_values_from_defs_votes(ctx: &LowerCtx<'_>, seeds: &[Value], 
                             }
                         }
                     }
-                    continue;
                 }
-                if let Some(vote) = classify_def_inst(inst) {
-                    votes.record_vote(vote);
+                continue;
+            }
+            if matches!(
+                name,
+                "v_readfirstlane_b32"
+                    | "v_readlane_b32"
+                    | "s_cselect_b32"
+                    | "s_cmov_b32"
+            ) || (d16 && matches!(name, "v_lshl_or_b32" | "v_or_b32" | "v_bfi_b32"))
+            {
+                if let Fields::Valu(v) = &inst.fields {
+                    for op in &v.src {
+                        for r in operand_vals(inst, op) {
+                            if visited.insert(r) {
+                                queue.push(r);
+                            }
+                        }
+                    }
+                } else if let Fields::Sop { src, .. } = &inst.fields {
+                    for op in src {
+                        for r in operand_vals(inst, op) {
+                            if visited.insert(r) {
+                                queue.push(r);
+                            }
+                        }
+                    }
                 }
+                continue;
+            }
+            if let Some(vote) = classify_def_inst(inst) {
+                votes.record_vote(vote);
             }
         }
     }
@@ -327,6 +348,10 @@ pub(super) fn infer_values_from_defs_votes(ctx: &LowerCtx<'_>, seeds: &[Value], 
 }
 
 pub(super) fn def_reaches_untyped_ds_read(ctx: &LowerCtx<'_>, seeds: &[Value]) -> bool {
+    reaches_ds_read_scan(ctx.p, ctx.vote_memo.index(ctx.p), seeds)
+}
+
+pub(super) fn reaches_ds_read_scan(p: &Program, index: &VoteIndex, seeds: &[Value]) -> bool {
     if seeds.is_empty() {
         return false;
     }
@@ -341,64 +366,61 @@ pub(super) fn def_reaches_untyped_ds_read(ctx: &LowerCtx<'_>, seeds: &[Value]) -
     while idx < queue.len() && visited.len() < 64 {
         let cur = queue[idx];
         idx += 1;
-        for blk in &ctx.p.blocks {
-            for phi in &blk.phis {
-                if phi.value == cur {
-                    for &arg in &phi.args {
+        for ev in index.defs_of(cur) {
+            let inst = match *ev {
+                DefEv::Phi(b, k) => {
+                    for &arg in &p.blocks[b as usize].phis[k as usize].args {
                         if visited.insert(arg) {
                             queue.push(arg);
                         }
                     }
-                }
-            }
-            for inst in &blk.insts {
-                if !inst.writes.iter().any(|&(_, w)| w == cur) {
                     continue;
                 }
-                let name = inst.name();
-                if matches!(
-                    name,
-                    "ds_read_b32"
-                        | "ds_read2_b32"
-                        | "ds_read2st64_b32"
-                        | "ds_read_b64"
-                        | "ds_read_b96"
-                        | "ds_read_b128"
-                ) {
-                    return true;
-                }
-                if matches!(
-                    name,
-                    "v_mov_b32"
-                        | "s_mov_b32"
-                        | "v_cndmask_b32"
-                        | "v_readfirstlane_b32"
-                        | "v_readlane_b32"
-                        | "s_cselect_b32"
-                        | "s_cmov_b32"
-                ) {
-                    match &inst.fields {
-                        Fields::Valu(v) => {
-                            let limit = if name == "v_cndmask_b32" { 2 } else { v.src.len() };
-                            for op in v.src.iter().take(limit) {
-                                for r in operand_vals(inst, op) {
-                                    if visited.insert(r) {
-                                        queue.push(r);
-                                    }
+                DefEv::Inst(b, i) => inst_at(p, b, i),
+            };
+            let name = inst.name();
+            if matches!(
+                name,
+                "ds_read_b32"
+                    | "ds_read2_b32"
+                    | "ds_read2st64_b32"
+                    | "ds_read_b64"
+                    | "ds_read_b96"
+                    | "ds_read_b128"
+            ) {
+                return true;
+            }
+            if matches!(
+                name,
+                "v_mov_b32"
+                    | "s_mov_b32"
+                    | "v_cndmask_b32"
+                    | "v_readfirstlane_b32"
+                    | "v_readlane_b32"
+                    | "s_cselect_b32"
+                    | "s_cmov_b32"
+            ) {
+                match &inst.fields {
+                    Fields::Valu(v) => {
+                        let limit = if name == "v_cndmask_b32" { 2 } else { v.src.len() };
+                        for op in v.src.iter().take(limit) {
+                            for r in operand_vals(inst, op) {
+                                if visited.insert(r) {
+                                    queue.push(r);
                                 }
                             }
                         }
-                        Fields::Sop { src, .. } => {
-                            for op in src {
-                                for r in operand_vals(inst, op) {
-                                    if visited.insert(r) {
-                                        queue.push(r);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
                     }
+                    Fields::Sop { src, .. } => {
+                        for op in src {
+                            for r in operand_vals(inst, op) {
+                                if visited.insert(r) {
+                                    queue.push(r);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -410,8 +432,14 @@ pub(super) fn infer_lds_read_store_votes(ctx: &LowerCtx<'_>, seeds: &[Value]) ->
     if !def_reaches_untyped_ds_read(ctx, seeds) {
         return ScalarVotes::default();
     }
+    *ctx.vote_memo
+        .lds_store_votes
+        .get_or_init(|| lds_store_votes_scan(ctx.p, |wvals| infer_values_from_defs_votes(ctx, wvals, false)))
+}
+
+pub(super) fn lds_store_votes_scan(p: &Program, mut defs: impl FnMut(&[Value]) -> ScalarVotes) -> ScalarVotes {
     let mut votes = ScalarVotes::default();
-    for blk in &ctx.p.blocks {
+    for blk in &p.blocks {
         for inst in &blk.insts {
             let Fields::Ds { data, .. } = &inst.fields else {
                 continue;
@@ -431,7 +459,7 @@ pub(super) fn infer_lds_read_store_votes(ctx: &LowerCtx<'_>, seeds: &[Value]) ->
                         votes.record_vote(vote);
                     } else {
                         let wvals = operand_vals(inst, op);
-                        votes.merge(infer_values_from_defs_votes(ctx, &wvals, false));
+                        votes.merge(defs(&wvals));
                     }
                 }
             }

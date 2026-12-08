@@ -101,3 +101,7 @@ mod cfg_mem;
 mod licm_bda;
 #[cfg(test)]
 mod sweep;
+#[cfg(test)]
+mod precise;
+#[cfg(test)]
+mod ssa_default;

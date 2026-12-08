@@ -1,6 +1,8 @@
 use super::*;
 
 mod basics;
+mod bench;
+mod guard_reuse;
 mod images;
 mod sweeps;
 mod wave_barriers;

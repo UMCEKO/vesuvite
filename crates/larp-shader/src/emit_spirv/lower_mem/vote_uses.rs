@@ -1,4 +1,5 @@
 use super::*;
+use super::vote_index::cached;
 
 impl ScalarVotes {
     pub(super) fn record(&mut self, ty: ScalarTy) {
@@ -43,6 +44,11 @@ impl ScalarVotes {
 }
 
 pub(super) fn infer_source_atomic_ty(ctx: &LowerCtx<'_>, src: &Source) -> Option<ScalarTy> {
+    let key = std::ptr::from_ref(src) as usize;
+    cached(&ctx.vote_memo.src_atomic, key, || source_atomic_votes(ctx, src)).resolve_strong()
+}
+
+fn source_atomic_votes(ctx: &LowerCtx<'_>, src: &Source) -> ScalarVotes {
     let mut votes = ScalarVotes::default();
     for (&(site, is_sampler), &other_src) in &ctx.descriptors {
         if is_sampler || other_src != src {
@@ -61,7 +67,7 @@ pub(super) fn infer_source_atomic_ty(ctx: &LowerCtx<'_>, src: &Source) -> Option
             });
         }
     }
-    votes.resolve_strong()
+    votes
 }
 
 pub(super) fn infer_image_load_ty(
@@ -152,6 +158,11 @@ pub(super) fn image_store_read_vals(inst: &Inst, data: &Operand, d16: bool) -> V
 }
 
 pub(super) fn infer_source_image_votes(ctx: &LowerCtx<'_>, src: &Source) -> ScalarVotes {
+    let key = std::ptr::from_ref(src) as usize;
+    cached(&ctx.vote_memo.src_image, key, || source_image_votes(ctx, src))
+}
+
+fn source_image_votes(ctx: &LowerCtx<'_>, src: &Source) -> ScalarVotes {
     let mut votes = ScalarVotes::default();
     for (&(site, is_sampler), &other_src) in &ctx.descriptors {
         if is_sampler || other_src != src {
