@@ -78,13 +78,14 @@ fn compute_pso(backend: &VulkanBackend, words: &[u32], id: u64, label: &str) -> 
         .unwrap_or_else(|e| panic!("create_compute_pipeline {label} failed: {e:?}"))
 }
 
-fn graphics_pso(backend: &VulkanBackend, depth: bool) -> PipelineId {
+fn graphics_pso(backend: &VulkanBackend, ps: Option<(&[u32], u64)>, fmt: DxgiFormat) -> PipelineId {
+    let (depth, key) = (ps.is_none(), HASH_BASE + 0x100 + ps.map_or(0x11, |p| p.1));
     let mut rt_formats = RtFormatArray::default();
     rt_formats.num_render_targets = 1;
-    rt_formats.rt_formats[0] = DxgiFormat::R8G8B8A8_UNORM;
+    rt_formats.rt_formats[0] = fmt;
     let mut blend = BlendDesc::default();
     blend.render_target[0].render_target_write_mask = 0x0F;
-    let ps = (!depth).then(|| shader(ShaderStage::Pixel, PS_COLOR, 6, "ps_color"));
+    let ps = ps.map(|(w, id)| shader(ShaderStage::Pixel, w, id, "ps"));
     let depth_stencil = if depth {
         DepthStencilDesc1 {
             base: DepthStencilDesc {
@@ -122,7 +123,7 @@ fn graphics_pso(backend: &VulkanBackend, depth: bool) -> PipelineId {
             dsv_format: if depth { DxgiFormat::D32_FLOAT } else { DxgiFormat::UNKNOWN },
             sample_desc: SampleDesc::default(),
             quad_mask: None,
-            cache_key: HASH_BASE + if depth { 0x11 } else { 0x12 },
+            cache_key: key,
         })
         .expect("create_graphics_pipeline failed")
 }
@@ -278,7 +279,7 @@ fn vk_multipass_cs_uav_srv_chain_and_ps_srv_in_one_cmdlist() {
     let pso_p2 = compute_pso(backend, CS_P2, 2, "cs_p2");
     let pso_p3 = compute_pso(backend, CS_P3, 3, "cs_p3");
     let pso_color = compute_pso(backend, CS_COLOR, 4, "cs_color");
-    let pso_gfx = graphics_pso(backend, false);
+    let pso_gfx = graphics_pso(backend, Some((PS_COLOR, 6)), DxgiFormat::R8G8B8A8_UNORM);
 
     let buf_a = card_buffer(backend, (N * 4) as u64);
     let buf_b = card_buffer(backend, (N * 4) as u64);
@@ -390,7 +391,7 @@ fn vk_multipass_cs_uav_srv_chain_and_ps_srv_in_one_cmdlist() {
 #[test]
 fn vk_multipass_depth_write_barrier_cs_depth_srv_sample() {
     let backend = shared_backend();
-    let pso_depth = graphics_pso(backend, true);
+    let pso_depth = graphics_pso(backend, None, DxgiFormat::R8G8B8A8_UNORM);
     let pso_cs = compute_pso(backend, CS_DEPTH, 7, "cs_depth");
     let depth_desc = ResourceDesc {
         format: DxgiFormat::D32_FLOAT,
@@ -943,3 +944,135 @@ const CS_INDIRECT: &[u32] = &[
     0x0000004F, 0x0000000C, 0x00000012, 0x0000000C, 0x000200F9, 0x00000042, 0x000200F8, 0x00000042,
     0x000100FD, 0x00010038,
 ];
+
+
+fn put(p: &mut [u8], at: usize, v: u64, n: usize) {
+    p[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
+}
+
+// A wave32 pixel-shader container (DXBC > DXIL XDAT > XBCH zlib-stored > FSSM) around `code`, as stall_guard_lds builds for compute.
+fn ps_container(code: &[u32]) -> Vec<u8> {
+    const REC: usize = 0x80;
+    const PATCH_BYTES: usize = 4 + 10 * 10 * 4;
+    let code_at = REC + 0x54 + 0x14c + 8 * PATCH_BYTES;
+    let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut p = vec![0u8; code_at + bytes.len()];
+    put(&mut p, 0, 6, 8);
+    for off in [0x08, 0x10, 0x18, 0x20, 0x28, 0x48, 0x60] {
+        put(&mut p, off, 0xDEAD_BEEF_DEAD_BEEF, 8);
+    }
+    for (at, v, n) in [(0x30, REC, 8), (REC, code_at, 8), (REC + 8, bytes.len(), 8), (REC + 0x14, 1 << 5, 4), (REC + 0x50, 4, 4)] {
+        put(&mut p, at, v as u64, n);
+    }
+    for mrt in 0..8 {
+        put(&mut p, REC + 0x54 + 0x14c + mrt * PATCH_BYTES, u64::from(u32::MAX), 4);
+    }
+    p[code_at..].copy_from_slice(&bytes);
+    let mut fssm = b"FSSM".to_vec();
+    fssm.extend_from_slice(&0x101u32.to_le_bytes());
+    fssm.extend_from_slice(&(p.len() as u64).to_le_bytes());
+    fssm.extend_from_slice(&p);
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &fssm {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let n = u16::try_from(fssm.len()).expect("stored deflate block holds at most 64 KiB");
+    let mut z = vec![0x78, 0x01, 0x01];
+    z.extend_from_slice(&n.to_le_bytes());
+    z.extend_from_slice(&(!n).to_le_bytes());
+    z.extend_from_slice(&fssm);
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut blob = b"XBCH".to_vec();
+    for v in [3u32, z.len() as u32, 0, fssm.len() as u32, 0] {
+        blob.extend_from_slice(&v.to_le_bytes());
+    }
+    blob.extend_from_slice(&z);
+    let mut dxil = vec![0u8; 0x30];
+    dxil[0x18..0x1c].copy_from_slice(b"XDAT");
+    for (at, v) in [(0x1c, 1u32), (0x20, 0x24), (0x24, 0x0d), (0x28, 0x30), (0x2c, blob.len() as u32)] {
+        dxil[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    dxil.extend_from_slice(&blob);
+    // Without this SV_Target row the translator drops every `exp mrt0` and the shader writes nothing.
+    let mut osg1 = Vec::new();
+    for v in [1u32, 8, 0, 8 + 32, 0, 64, 3, 0, 0x0f | 0x0f << 8, 0] {
+        osg1.extend_from_slice(&v.to_le_bytes());
+    }
+    osg1.extend_from_slice(b"SV_Target\0");
+    let dxil_at = 0x28u32;
+    let osg1_at = dxil_at + 8 + dxil.len() as u32;
+    let mut c = b"DXBC".to_vec();
+    c.extend_from_slice(&[0u8; 16]);
+    c.extend_from_slice(&1u32.to_le_bytes());
+    for v in [osg1_at + 8 + osg1.len() as u32, 2, dxil_at, osg1_at] {
+        c.extend_from_slice(&v.to_le_bytes());
+    }
+    for (tag, part) in [(b"DXIL", &dxil), (b"OSG1", &osg1)] {
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        c.extend_from_slice(part);
+    }
+    c
+}
+
+// s0 = 0; v0 = 0; do { v0 += 2^-10; s0 += 1 } while (s0 != 1024); export (v0, 2, 4, 1) so v0 = 1.0 only after all 1024 passes.
+fn counted_loop_ps() -> Vec<u32> {
+    let vmov = |dst: u32, src: u32| (0x3f << 25) | (dst << 17) | (1 << 9) | src;
+    vec![
+        0xb000_0000,
+        vmov(0, 128),
+        vmov(1, 244),
+        vmov(2, 246),
+        vmov(3, 242),
+        (3 << 25) | 255,
+        0x3a80_0000,
+        0x8100_8100,
+        0xb180_0400,
+        0xbf84_fffb,
+        0xf800_180f,
+        0x0302_0100,
+        0xbf81_0000,
+    ]
+}
+
+#[test]
+fn vk_ps_1024_iteration_loop_fills_rgba16f_target() {
+    const DIM: u32 = 256;
+    let backend = shared_backend();
+    let fmt = DxgiFormat::R16G16B16A16_FLOAT;
+    let desc = ResourceDesc { width: u64::from(DIM), height: DIM, format: fmt, ..rt_desc() };
+    let rtv = RtvDesc { format: fmt, ..rtv_desc() };
+    larp_shader::emit::set_host_max_wave(backend.capabilities().max_wave_size.max(32));
+    let ps = larp_shader::emit_spirv::translate_spirv(&ps_container(&counted_loop_ps())).expect("counted-loop PS translation failed");
+    let pso = graphics_pso(backend, Some((&ps.spirv, 13)), fmt);
+    let rt = backend.create_image(MemoryPool::Textures, &desc, BarrierLayout::UNDEFINED.0, &[], None).expect("create rt failed");
+    let mut fp = [PlacedSubresourceFootprint::default(); 1];
+    let rb = readback_buffer(backend, backend.copyable_footprints(&desc, 0, 1, 0, &mut fp));
+    let cmd = backend.create_cmd_list(QueueKind::Graphics, true).expect("create_cmd_list failed");
+    backend.cmd_barrier(cmd, &[], &[rt_discard_barrier(rt)], &[]);
+    backend.cmd_clear_rtv(cmd, rt, &rtv, [0.5; 4], &[]);
+    backend.cmd_set_render_targets(cmd, &[(rt, rtv)], None);
+    let (w, h) = (DIM as f32, DIM as i32);
+    backend.cmd_set_viewports(cmd, &[Viewport { top_left_x: 0.0, top_left_y: 0.0, width: w, height: w, min_depth: 0.0, max_depth: 1.0 }]);
+    backend.cmd_set_scissors(cmd, &[Rect { left: 0, top: 0, right: h, bottom: h }]);
+    backend.cmd_set_primitive_topology(cmd, PrimitiveTopology::TRIANGLELIST.0);
+    backend.cmd_set_pipeline(cmd, pso);
+    backend.cmd_draw_instanced(cmd, 3, 1, 0, 0);
+    let to_copy = LegacyBarrier::ImageTransition { image: rt, subresource: u32::MAX, before: ResourceState::RENDER_TARGET.0, after: ResourceState::COPY_SOURCE.0 };
+    backend.cmd_legacy_barriers(cmd, &[to_copy]);
+    let (dst, src) = (TextureCopyLocation::PlacedFootprint { buffer: rb, footprint: fp[0] }, TextureCopyLocation::SubresourceIndex { image: rt, subresource: 0 });
+    backend.cmd_copy_texture_region(cmd, &dst, [0, 0, 0], &src, None);
+    submit_and_wait(backend, QueueKind::Graphics, cmd);
+
+    let base = backend.buffer_mapped_ptr(rb).expect("rb mapped");
+    for y in 0..DIM as usize {
+        let row = unsafe { std::slice::from_raw_parts(base.add(y * fp[0].footprint.row_pitch as usize).cast::<u16>(), DIM as usize * 4) };
+        let bad = row.chunks(4).position(|px| px != [0x3C00, 0x4000, 0x4400, 0x3C00]);
+        assert!(bad.is_none(), "row {y} px {bad:?}: want (1,2,4,1) after 1024 passes, not the 0.5 clear or a cut-short 0.125 sum: {:x?}", &row[bad.unwrap_or(0) * 4..][..4]);
+    }
+    backend.destroy_cmd_list(cmd);
+    backend.destroy_pipeline(pso);
+    backend.destroy_buffer(rb);
+    backend.destroy_image(rt);
+}

@@ -101,7 +101,7 @@ pub(super) fn emit_spirv_program(
         lower_mesh::declare_mesh_outputs(&mut ctx).map_err(|w| unsup(0, w))?;
     }
 
-    let cfg = lower_cfg::analyze_cfg(st, &mut ctx.b);
+    let cfg = lower_cfg::analyze_cfg(st, p, &mut ctx.b);
     ctx.block_map = cfg.block_map.clone();
 
     for b in 0..p.blocks.len() {

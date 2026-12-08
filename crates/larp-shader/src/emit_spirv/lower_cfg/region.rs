@@ -91,7 +91,8 @@ impl<'a> Structurizer<'a> {
         self.loops
             .get(&to)
             .filter(|_| !dominates_with(self.idom, to, from))
-            .map(|lp| lp.counter_var)
+            .and_then(|lp| lp.guard)
+            .map(|g| g.counter_var)
     }
 
     pub(in crate::emit_spirv) fn emit_step_on_block(&mut self, blk: BlockId, step: EdgeStep) {
@@ -107,9 +108,9 @@ impl<'a> Structurizer<'a> {
     }
 
     pub(in crate::emit_spirv) fn emit_enter_ir(&mut self, from_blk: BlockId, target_ir: usize) {
-        if let Some(lp) = self.loops.get(&target_ir) {
+        if let Some(g) = self.loops.get(&target_ir).and_then(|lp| lp.guard) {
             let c0 = self.b.const_u32(0);
-            self.b.emit(from_blk, op::STORE, &[lp.counter_var, c0]);
+            self.b.emit(from_blk, op::STORE, &[g.counter_var, c0]);
         }
         self.b
             .terminate_branch(from_blk, self.block_map[target_ir].expect("ir blk"));
