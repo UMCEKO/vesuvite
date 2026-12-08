@@ -40,6 +40,17 @@
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
+//!
+//!   On native Linux, a process that spans two or more CCDs (L3 cache
+//!   domains), one of at least twelve processors and another of at least
+//!   eight, is split between them instead ([`ccd`]): the title's threads and
+//!   the layer's frame threads are bound to one CCD (the cache CCD of an X3D
+//!   part, else CCD0), and the layer's background workers (pipeline
+//!   compiles, the refresh workers, storage) are pinned to the rest as each
+//!   starts (`larp_gpu::ccd`), so they take neither the title's cores nor its
+//!   L3; pipeline compiles take every processor while the title is held at
+//!   its menu. A Linux thread starts with its creator's mask, so each worker
+//!   pins itself. `LARP_CCD_SPLIT=0` turns the split off.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -62,6 +73,9 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
+
+#[cfg(target_os = "linux")]
+mod ccd;
 
 /// `GROUP_AFFINITY`.
 #[repr(C)]
@@ -205,28 +219,32 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// The processors of the host's fastest class of core, and (size, the
+/// processors under it) of each of its third-level caches. `None` where the
+/// host does not describe its cores or has several processor groups.
+fn fast_and_caches() -> Option<(u64, Vec<(u64, u64)>)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
     let cores = classed_cores().ok()?;
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
     let caches: Vec<(u64, u64)> = described(CACHE)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    Some((fast, caches))
+}
+
+/// The host's better cores, as a mask of their processors: of its cores of
+/// the fastest class (`fast`), those under the largest third-level cache
+/// where cache sizes differ, or one sufficiently large domain when
+/// equal-sized L3 caches span multiple CCDs; otherwise all of that class.
+fn better(fast: u64, caches: &[(u64, u64)]) -> u64 {
+    let under = largest_cache_mask(caches, fast);
+    if under & fast != 0 { under & fast } else { fast }
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -285,12 +303,16 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some((fast, caches)) = fast_and_caches() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
+    #[cfg(target_os = "linux")]
+    if let Some(title) = ccd::chosen(&caches, fast, allowed as u64) {
+        return Some(title as usize);
+    }
     // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
+    let wanted = better(fast, &caches) & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),
@@ -356,16 +378,28 @@ fn frame_thread() {
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 5]> = Mutex::new([0; 5]);
+    let (pinned, refused) = larp_gpu::ccd::background_pins();
+    let now: [u64; 5] = [
+        BOUND_THREADS[0].load(Relaxed),
+        BOUND_THREADS[1].load(Relaxed),
+        BOUND_THREADS[2].load(Relaxed),
+        pinned,
+        refused,
+    ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
+    let pins = if larp_gpu::ccd::split_processors().is_some() {
+        format!("; background worker pins on the split CCDs: {} made, {} refused", now[3], now[4])
+    } else {
+        String::new()
+    };
     tracing::debug!(
         "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
+         {} binds refused{pins}",
         now[0],
         now[1],
         now[2]
