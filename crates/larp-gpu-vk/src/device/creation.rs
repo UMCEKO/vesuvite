@@ -50,6 +50,8 @@ impl VkDevice {
         let has_vertex_divisor_ext = !has_vertex_divisor_khr
             && has_ext(&avail_exts, vk::EXT_VERTEX_ATTRIBUTE_DIVISOR_NAME);
         let has_vertex_divisor = has_vertex_divisor_khr || has_vertex_divisor_ext;
+        let has_external_memory_host =
+            has_ext(&avail_exts, ash::ext::external_memory_host::NAME);
 
         let mut ext_names: Vec<&CStr> = vec![vk::KHR_SWAPCHAIN_NAME];
         let mut add_ext = |cond: bool, name: &'static CStr| {
@@ -100,6 +102,10 @@ impl VkDevice {
         add_ext(
             has_vertex_divisor_ext,
             vk::EXT_VERTEX_ATTRIBUTE_DIVISOR_NAME,
+        );
+        add_ext(
+            has_external_memory_host,
+            ash::ext::external_memory_host::NAME,
         );
 
         let mut all_ext_names: Vec<&CStr> = ext_names.clone();
@@ -616,12 +622,16 @@ impl VkDevice {
         let mut desc_buf_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
         let mut desc_idx_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
         let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+        let mut host_ptr_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut desc_idx_props);
         if desc_buf_enabled {
             props2 = props2.push_next(&mut desc_buf_props);
         }
         if accel_enabled {
             props2 = props2.push_next(&mut accel_props);
+        }
+        if has_external_memory_host {
+            props2 = props2.push_next(&mut host_ptr_props);
         }
         unsafe { vk_inst.get_physical_device_properties2(pdevice, &mut props2) };
 
@@ -646,6 +656,11 @@ impl VkDevice {
                 .device_name
                 .to_ascii_lowercase()
                 .contains("llvmpipe");
+        let min_imported_host_pointer_alignment = if has_external_memory_host {
+            host_ptr_props.min_imported_host_pointer_alignment
+        } else {
+            0
+        };
         let small_desc_space =
             desc_buf_enabled && desc_buf_props.descriptor_buffer_address_space_size < (256 << 20);
         let base_cap = if is_lavapipe || small_desc_space {
@@ -747,6 +762,16 @@ impl VkDevice {
             .then(|| ash::nv::device_diagnostic_checkpoints::Device::new(vk_inst, &raw));
         let ext_device_fault =
             device_fault_enabled.then(|| ash::ext::device_fault::Device::new(vk_inst, &raw));
+        let ext_external_memory_host = has_external_memory_host
+            .then(|| ash::ext::external_memory_host::Device::new(vk_inst, &raw));
+        if has_external_memory_host {
+            tracing::info!(
+                min_imported_host_pointer_alignment,
+                "VK_EXT_external_memory_host enabled"
+            );
+        } else {
+            tracing::info!("VK_EXT_external_memory_host absent; host-pointer import unavailable");
+        }
         let diag = BreadcrumbTracker::new(vk_inst, pdevice, &raw);
         let busy_tracker = GpuBusyTracker::new();
 
@@ -790,6 +815,9 @@ impl VkDevice {
             ext_calibrated_ts_khr,
             ext_diag_checkpoints,
             ext_device_fault,
+            ext_external_memory_host,
+            has_external_memory_host,
+            min_imported_host_pointer_alignment,
             has_gpl: gpl_enabled,
             has_ray_query: ray_query_enabled,
             has_memory_budget,

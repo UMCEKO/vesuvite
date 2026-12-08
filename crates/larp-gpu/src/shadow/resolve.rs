@@ -245,6 +245,8 @@ pub(super) fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
+            #[cfg(target_os = "linux")]
+            crate::memory::invalidate_slab_pages(key.0, seen.end - key.0);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
                 None if first => no_upload(&copy),
@@ -529,6 +531,9 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
         note(&shadow);
         map.insert((start, len), shadow.clone());
         crate::descriptor::stage::changed(start, start + len);
+        drop(map);
+        #[cfg(target_os = "linux")]
+        crate::memory::invalidate_slab_pages(start, len);
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
@@ -605,7 +610,33 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
     note(&shadow);
     map.insert((start, len), shadow.clone());
     crate::descriptor::stage::changed(start, start + len);
+    drop(map);
+    #[cfg(target_os = "linux")]
+    crate::memory::invalidate_slab_pages(start, len);
     Some(shadow)
+}
+
+/// Whether `[start, start + len)` answers to a copy (made or to be made) rather than a title slab; makes none.
+#[cfg(target_os = "linux")]
+pub(crate) fn page_uses_shadow(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    let (at, n) = (start as usize, len as usize);
+    if crate::pieces::holds(start, len)
+        || crate::regions::owned(at, n)
+        || (crate::regions::in_graphics_heap(at, end as usize) && crate::heapfeed::feeding(start, len))
+        || crate::regions::touches_taken(at, n)
+    {
+        return true;
+    }
+    let in_buffer = {
+        let map = buffers();
+        let mut below = map.range(..(end, 0));
+        match (below.next(), below.next_back()) {
+            (Some((&first, e)), last) => e.end.max(map.index.range_max_end(first, last.map_or(first, |(&k, _)| k))) > start,
+            (None, _) => false,
+        }
+    };
+    in_buffer || LOOSE.lock().unwrap_or_else(|e| e.into_inner()).range(..(end, 0)).any(|(&(s, n), _)| s + n > start)
 }
 
 /// For device-removed reports: the copy of title memory whose host range

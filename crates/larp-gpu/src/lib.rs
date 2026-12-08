@@ -118,7 +118,7 @@ pub mod shader_replace;
 pub mod sharpen;
 mod memory;
 mod retile;
-mod titleslab;
+pub mod titleslab;
 mod shadow;
 mod safecopy;
 mod staging;

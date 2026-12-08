@@ -93,6 +93,16 @@ impl Shadow {
         if from < to {
             crate::regions::read(from, to);
         }
+        #[cfg(target_os = "linux")]
+        if from < to && crate::titleslab::enabled() {
+            if self.can_zero_copy_refresh() {
+                self.copy_from_slabs(from, to);
+                return to - from;
+            }
+            crate::titleslab::record_fallback((to - from) as u64);
+        }
+        #[cfg(target_os = "linux")]
+        self.settle_slab_gpu_copies();
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         #[cfg(target_os = "linux")]
@@ -102,6 +112,52 @@ impl Shadow {
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] as GPU copies queued from imported slabs; the CPU side stays stale there until settled.
+    #[cfg(target_os = "linux")]
+    fn copy_from_slabs(&self, from: usize, to: usize) {
+        use crate::titleslab::{CopyPiece, SlabCopyOp, queue_slab_copy, split_copy_range};
+        let start = self.start as usize;
+        let pieces = split_copy_range(from, from - start, to - from);
+        if pieces.iter().any(|p| matches!(p, CopyPiece::Fallback { .. })) {
+            self.settle_slab_gpu_copies();
+        }
+        for piece in &pieces {
+            if let &CopyPiece::Fallback { title_addr, dst_offset, len } = piece {
+                record_read_race(self.read_in.load(Ordering::Acquire), crate::host::finished(), len);
+                // SAFETY: the pieces lie within `[from, to)`, inside the mapping.
+                let at = unsafe { self.data.add(dst_offset) };
+                crate::host::copy_mapped(at, title_addr as *const u8, len, false);
+            }
+        }
+        for piece in pieces {
+            if let CopyPiece::Slab { src, src_offset, dst_offset, len, slab } = piece {
+                queue_slab_copy(SlabCopyOp { dst: self.buffer, dst_offset: dst_offset as u64, src, src_offset, size: len as u64, slab });
+                self.slab_gpu_copied.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Before the CPU reads or writes `data`: the slab copies into the copy have landed there, run or applied here.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_slab_gpu_copies(&self) {
+        if !self.slab_gpu_copied.load(Ordering::Acquire) || !self.slab_gpu_copied.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let unrecorded = crate::titleslab::drain_pending_for_dst(self.buffer);
+        if let Some(b) = crate::backend::backend() {
+            b.wait_idle();
+        }
+        for op in unrecorded {
+            if op.slab.host_ptr.is_null() || self.data.is_null() || op.dst_offset + op.size > self.len {
+                continue;
+            }
+            // SAFETY: the source lies in the slab's live mapping, the destination inside the copy's.
+            unsafe {
+                std::ptr::copy_nonoverlapping(op.slab.host_ptr.add(op.src_offset as usize), self.data.add(op.dst_offset as usize), op.size as usize)
+            };
+        }
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -370,5 +426,96 @@ impl Shadow {
             return 0;
         }
         store_runs(start + at, title, &runs)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod zero_copy_tests {
+    use super::*;
+    use crate::host::CopyRegionBatcher;
+    use crate::shadow::writes::gpu_write_within;
+    use larp_gpu_abi::CopyBufferRegion;
+
+    fn plain() -> Shadow {
+        Shadow::new(BufferId::from_parts(1, 1), std::ptr::null_mut(), 0, 0x10_0000, 0x2_0000)
+    }
+
+    #[test]
+    fn gpu_write_window_is_the_frame_and_the_two_before() {
+        assert!(!gpu_write_within(0, 1));
+        assert!(!gpu_write_within(0, u64::MAX));
+        assert!(gpu_write_within(10, 10));
+        assert!(gpu_write_within(8, 10));
+        assert!(!gpu_write_within(7, 10));
+        assert!(gpu_write_within(u64::MAX, 1));
+        assert!(gpu_write_within(u64::MAX - 1, u64::MAX));
+    }
+
+    #[test]
+    fn declared_writes_block_zero_copy_for_the_current_frame() {
+        let s = plain();
+        assert!(!s.gpu_write_recent());
+        s.last_gpu_write_frame.store(crate::frame::current().max(1), Ordering::Release);
+        assert!(s.gpu_write_recent());
+        assert!(!s.can_zero_copy_refresh());
+    }
+
+    #[test]
+    fn eligibility_follows_cards_pending_writes_and_the_switch() {
+        let s = plain();
+        assert_eq!(s.can_zero_copy_refresh(), crate::titleslab::enabled());
+        s.pending.lock().unwrap().push((0x10_0000, 0x10_1000));
+        assert!(s.writes_pending());
+        assert!(!s.can_zero_copy_refresh());
+
+        let mut carded = plain();
+        carded.card = Some(Card {
+            staging: BufferId::from_parts(2, 1),
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            size: 0x2_0000,
+            dirty_queued: AtomicBool::new(false),
+            self_weak: std::sync::OnceLock::new(),
+        });
+        assert!(!carded.can_zero_copy_refresh());
+    }
+
+    #[test]
+    fn settling_applies_the_unrecorded_slab_copies_of_this_copy_only() {
+        let _g = crate::titleslab::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::titleslab::take_pending_copies();
+        let mut title: Vec<u8> = (0..64).collect();
+        let mut held = vec![0u8; 64];
+        let s = Shadow::new(BufferId::from_parts(30, 1), held.as_mut_ptr(), 0, 0x10_0000, 64);
+        let slab = crate::titleslab::test_slab(31, title.as_mut_ptr(), 64);
+        let op = |dst, dst_offset, src_offset, size| crate::titleslab::SlabCopyOp { dst, dst_offset, src: slab.buffer, src_offset, size, slab: slab.clone() };
+        let other = BufferId::from_parts(32, 1);
+        crate::titleslab::queue_slab_copy(op(s.buffer, 0, 8, 4));
+        crate::titleslab::queue_slab_copy(op(other, 0, 0, 4));
+        crate::titleslab::queue_slab_copy(op(s.buffer, 2, 40, 4));
+        s.settle_slab_gpu_copies();
+        assert_eq!(held[..8], [0; 8], "nothing applied while no slab copy was noted");
+        s.slab_gpu_copied.store(true, Ordering::Release);
+        s.settle_slab_gpu_copies();
+        assert!(!s.slab_gpu_copied.load(Ordering::Acquire));
+        assert_eq!(held[..8], [8, 9, 40, 41, 42, 43, 0, 0]);
+        let left = crate::titleslab::take_pending_copies();
+        assert_eq!(left.iter().map(|o| o.dst).collect::<Vec<_>>(), [other]);
+        drop(s);
+    }
+
+    #[test]
+    fn slab_copies_to_one_pair_batch_into_one_emit() {
+        let (dst, src, other) = (BufferId::from_parts(1, 1), BufferId::from_parts(2, 1), BufferId::from_parts(3, 1));
+        let region = |at| CopyBufferRegion { dst_offset: at, src_offset: at + 8, size: 16 };
+        let mut emitted: Vec<(BufferId, BufferId, usize)> = Vec::new();
+        let mut emit = |d, s, r: &[CopyBufferRegion]| emitted.push((d, s, r.len()));
+        let mut batcher = CopyRegionBatcher::new();
+        batcher.push(dst, src, region(0), &mut emit);
+        batcher.push(dst, src, region(64), &mut emit);
+        batcher.push(dst, other, region(128), &mut emit);
+        batcher.flush(&mut emit);
+        assert_eq!(emitted, [(dst, src, 2), (dst, other, 1)]);
     }
 }
