@@ -241,6 +241,9 @@ pub(super) fn read_mask_bit(
     if let Some(&b) = ctx.lane_bits.get(&val) {
         return Ok(b);
     }
+    if ctx.local {
+        return Err("a constant lane mask in a half-wave");
+    }
     let lo = ctx
         .u32_of(val)
         .map_err(|_| "a select on an untracked mask")?;

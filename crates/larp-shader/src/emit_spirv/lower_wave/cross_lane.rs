@@ -529,7 +529,10 @@ pub(super) fn lower_readlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), 
     let Some(Operand::Scalar { code, .. }) = v.dst else {
         return Err("a readlane result");
     };
-    if is_split_exchange(ctx) {
+    if ctx.local && !ctx.local_any {
+        return Err("a lane read in a half-wave");
+    }
+    if is_split_exchange(ctx) && !ctx.local {
         if !all_lanes(ctx, ctx.cur_ir) {
             dxil_lower::need(ctx.cur_ir);
             return Err("a lane read where not every lane runs");
@@ -630,7 +633,12 @@ pub(super) fn lower_readlane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(), 
     let a = read_operand(ctx, inst, v.src.first().ok_or("a readlane source")?)?;
     let lane_op = v.src.get(1).ok_or("a readlane lane")?;
     let lane = read_operand(ctx, inst, lane_op)?;
-    let r = if matches!(lane_op, Operand::Const(_) | Operand::Literal(_)) {
+    let r = if ctx.local {
+        let u32_ty = ctx.b.ty_u32();
+        let c31 = ctx.b.const_u32(31);
+        let here = ctx.b.emit_res(ctx.cur, op::BITWISE_AND, u32_ty, &[lane, c31]);
+        shuffle(ctx, ctx.cur, a, here)
+    } else if matches!(lane_op, Operand::Const(_) | Operand::Literal(_)) {
         ctx.b.require_cap(cap::GROUP_NON_UNIFORM);
         ctx.b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
         let u32_ty = ctx.b.ty_u32();
@@ -661,6 +669,9 @@ pub(super) fn lower_writelane(ctx: &mut LowerCtx<'_>, inst: &Inst) -> Result<(),
         Some(o) => ctx.u32_of(o)?,
         None => ctx.b.const_u32(0),
     };
+    if ctx.local && !ctx.local_any {
+        return Err("a lane write in a half-wave");
+    }
     let c = ctx.cur;
     let me = console_lane_in(ctx, c);
     let bool_ty = ctx.b.ty_bool();

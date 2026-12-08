@@ -817,6 +817,7 @@ pub(crate) use self::waves::with_local_waves_any;
 pub(super) use self::waves::with_idle_lds_reads;
 pub(crate) use self::waves::with_local_waves;
 pub(crate) use self::waves::local_waves;
+pub(crate) use self::waves::local_waves_any;
 pub(super) use self::waves::with_measured_descriptors;
 pub(crate) use self::waves::with_quad_mask;
 pub(crate) use self::waves::with_lane_pairs;

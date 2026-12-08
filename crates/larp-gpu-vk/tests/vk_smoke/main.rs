@@ -64,6 +64,7 @@ mod frames_pools;
 mod uploads_transfer;
 mod retile;
 mod lane_pairs;
+mod stall_guard_lds;
 mod title_zero_copy;
 
 fn minimal_frag_spv() -> Vec<u8> {

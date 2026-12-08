@@ -720,3 +720,125 @@
         super::super::instruction::lower_made_instruction(&mut ctx_miss, 0, 1).expect("lower made");
         assert!(!ctx_miss.read_vals.contains(&old_v1));
     }
+
+    fn emit_cs_words(words: &[u32], threads: [u32; 3], rsrc2: u32) -> Result<crate::emit_spirv::SpirvShader, crate::ShaderError> {
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { threads, rsrc2 }),
+            code,
+        };
+        let p = crate::spill::build(&native).expect("build cs ir");
+        let st = crate::structure::structure(&p).expect("structure cs");
+        let io = crate::io::raise(&p, &native).expect("raise cs io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("track cs resources");
+        let dxbc = crate::emit_spirv::tests::minimal_osg1_dxbc();
+        let c = crate::Container::parse(&dxbc).expect("parse minimal dxbc");
+        crate::emit_spirv::program::emit_spirv_program(&c, &native, &p, &st, &io, &res, &SpirvOptions::default())
+    }
+
+    #[test]
+    fn local_waves_refuses_cndmask_on_numeric_mask() {
+        let words: &[u32] = &[
+            sop1(S_MOV_B32, 4, int(5)),
+            sop1(S_MOV_B32, 5, int(0)),
+            0xd501_0001,
+            (4 << 18) | (v(0) << 9) | int(1),
+            sop1(0x10, 6, EXEC_LO),
+            vop1(V_MOV_B32, 2, 6),
+            0xd834_0000,
+            0x0000_0102,
+            S_ENDPGM,
+        ];
+        assert_disasm(
+            words,
+            &[
+                "s_mov_b32 s4, 5",
+                "s_mov_b32 s5, 0",
+                "v_cndmask_b32 v1, 1, v0, s[4:5]",
+                "s_bcnt1_i32_b64 s6, exec",
+                "v_mov_b32 v2, s6",
+                "ds_write_b32 v2, v1",
+                "s_endpgm",
+            ],
+        );
+        with_host_wave32(true, || {
+            let err = dxil_lower::with_local_waves(|| emit_cs_words(words, [64, 1, 1], 1 << 15))
+                .expect_err("numeric mask v_cndmask must fail under local_waves");
+            match err {
+                crate::ShaderError::Unsupported { what, .. } => {
+                    assert_eq!(what, "a constant lane mask in a half-wave");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn local_waves_refuses_cached_ballot_read_by_disallowed_op() {
+        let words: &[u32] = &[
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(0x10, 4, VCC),
+            sop2(0x0e, 5, VCC, 4),
+            vop1(V_MOV_B32, 1, 5),
+            vop1(V_MOV_B32, 2, int(0)),
+            0xd834_0000,
+            0x0000_0102,
+            S_ENDPGM,
+        ];
+        assert_disasm(
+            words,
+            &[
+                "v_cmp_gt_u32 vcc, 4, v0",
+                "s_bcnt1_i32_b64 s4, vcc",
+                "s_and_b32 s5, vcc_lo, s4",
+                "v_mov_b32 v1, s5",
+                "v_mov_b32 v2, 0",
+                "ds_write_b32 v2, v1",
+                "s_endpgm",
+            ],
+        );
+        with_host_wave32(true, || {
+            let err = dxil_lower::with_local_waves(|| emit_cs_words(words, [64, 1, 1], 1 << 15))
+                .expect_err("cached ballot read by s_and_b32 must fail under local_waves");
+            match err {
+                crate::ShaderError::Unsupported { what, .. } => {
+                    assert_eq!(what, "a lane mask read as data in a half-wave");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+            let ok = dxil_lower::with_local_waves_any(|| emit_cs_words(words, [64, 1, 1], 1 << 15))
+                .expect("local_waves_any allows mask data reads");
+            assert_eq!(ok.required_subgroup_size, Some(32));
+        });
+    }
+
+    #[test]
+    fn non_waterfall_readfirstlane_only_with_unbarriered_lds_does_not_stick_at_64() {
+        let words: &[u32] = &[
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x20),
+            vop1(V_MOV_B32, 2, int(0)),
+            0xd834_0000,
+            0x0000_0002,
+            0xd8d8_0000,
+            0x0300_0002,
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            vop1(V_READFIRSTLANE_B32, 4, v(0)),
+            S_ENDPGM,
+        ];
+        with_host_wave32(true, || {
+            let (_, plan) = plan_cs(words, true, [128, 1, 1], 1 << 15);
+            assert!(!plan.split_wave64);
+            assert_eq!(plan.required_subgroup_size, None);
+        });
+    }
