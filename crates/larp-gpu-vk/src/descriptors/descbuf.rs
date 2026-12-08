@@ -1,14 +1,18 @@
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::{PoisonError, RwLock};
 
 use ash::vk;
-use larp_gpu_abi::{BackendError, BackendResult, MemoryKind};
+use larp_gpu_abi::{BackendError, BackendResult, ImageId, MemoryKind};
 
 use super::DescBufferBinding;
 use super::geometry::{Set0Geometry, set0_descriptor_type};
 use super::helpers::vk_err;
-use super::raw::{Set0Copy, Set0Src, Set0Write};
+use super::raw::{Set0Copy, Set0Src, Set0Write, WRITE_CHUNK};
 use crate::device::VkDevice;
 use crate::memory::select_memory_type_from_props;
 
@@ -38,6 +42,7 @@ impl Shadow {
 }
 
 // SAFETY: the caller holds the lock covering (binding, elem) and `producer` never touches `shadow`.
+#[cfg(test)]
 pub(super) unsafe fn encode_into(
     shadow: &Shadow,
     geom: &Set0Geometry,
@@ -55,6 +60,7 @@ pub(super) unsafe fn encode_into(
 }
 
 // SAFETY: the caller holds the locks covering the source and destination slots of `copy`.
+#[cfg(test)]
 pub(super) unsafe fn copy_into(
     shadow: &Shadow,
     geom: &Set0Geometry,
@@ -126,13 +132,13 @@ unsafe fn get_descriptor(
     let sampler;
     let address;
     let data = match (ty, *src) {
-        (T::SAMPLED_IMAGE, Set0Src::Image { view }) => {
+        (T::SAMPLED_IMAGE, Set0Src::Image { view, .. }) => {
             image = image_info(view, null_desc);
             vk::DescriptorDataEXT {
                 p_sampled_image: &image,
             }
         }
-        (T::STORAGE_IMAGE, Set0Src::Image { view }) => {
+        (T::STORAGE_IMAGE, Set0Src::Image { view, .. }) => {
             image = image_info(view, null_desc);
             vk::DescriptorDataEXT {
                 p_storage_image: &image,
@@ -216,6 +222,272 @@ unsafe fn get_descriptor(
     unsafe { ext.get_descriptor(&info, out) };
 }
 
+pub(super) const DESC_BYTES_MAX: usize = 256;
+pub(super) const IMAGE_CACHE_MAX_BYTES: usize = 64;
+const IMAGE_CACHE_ENTRIES: usize = 4096;
+const IMAGE_CACHE_WORDS: usize = IMAGE_CACHE_MAX_BYTES / 8;
+pub(super) const COALESCE_GAP_BYTES: usize = 128;
+
+#[derive(Clone, Copy)]
+pub(super) struct DescBytes {
+    len: u16,
+    bytes: [u8; DESC_BYTES_MAX],
+}
+
+impl DescBytes {
+    fn zeroed(len: usize) -> Self {
+        assert!(
+            len <= DESC_BYTES_MAX,
+            "descriptor of {len} B exceeds {DESC_BYTES_MAX}"
+        );
+        Self {
+            len: len as u16,
+            bytes: [0; DESC_BYTES_MAX],
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_slice(src: &[u8]) -> Self {
+        let mut out = Self::zeroed(src.len());
+        out.bytes[..src.len()].copy_from_slice(src);
+        out
+    }
+
+    fn encode(desc_size: usize, encode: impl FnOnce(&mut [u8])) -> Self {
+        let mut out = Self::zeroed(desc_size);
+        encode(&mut out.bytes[..desc_size]);
+        out
+    }
+}
+
+pub(super) struct EncodedWrite {
+    pub binding: u32,
+    pub elem: u32,
+    pub bytes: DescBytes,
+}
+
+// Stack buffer of encoded writes, filled before any set0 lock is taken.
+pub(super) struct EncodedBatch {
+    len: usize,
+    items: [MaybeUninit<EncodedWrite>; WRITE_CHUNK],
+}
+
+impl EncodedBatch {
+    pub(super) fn new() -> Self {
+        Self {
+            len: 0,
+            items: [const { MaybeUninit::uninit() }; WRITE_CHUNK],
+        }
+    }
+
+    pub(super) fn push(&mut self, w: EncodedWrite) {
+        assert!(self.len < WRITE_CHUNK, "EncodedBatch holds {WRITE_CHUNK} writes");
+        self.items[self.len].write(w);
+        self.len += 1;
+    }
+
+    pub(super) fn as_slice(&self) -> &[EncodedWrite] {
+        // SAFETY: items[..len] were initialized by push; EncodedWrite is plain data with no Drop.
+        unsafe { std::slice::from_raw_parts(self.items.as_ptr().cast(), self.len) }
+    }
+}
+
+pub(super) fn validate_desc_sizes(geom: &Set0Geometry) -> BackendResult<()> {
+    match geom
+        .desc_size
+        .iter()
+        .enumerate()
+        .find(|&(_, &size)| size > DESC_BYTES_MAX as u64)
+    {
+        Some((binding, size)) => Err(BackendError::Unsupported(format!(
+            "set0 binding {binding} descriptor is {size} B, above the {DESC_BYTES_MAX} B host encode limit"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[repr(align(64))]
+struct ImageCacheEntry {
+    seq: AtomicU64,
+    image_raw: AtomicU64,
+    view_raw: AtomicU64,
+    binding_and_len: AtomicU64,
+    words: [AtomicU64; IMAGE_CACHE_WORDS],
+}
+
+impl ImageCacheEntry {
+    fn empty() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            image_raw: AtomicU64::new(0),
+            view_raw: AtomicU64::new(0),
+            binding_and_len: AtomicU64::new(0),
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+// Lock-free seqlock cache of image-view descriptor bytes keyed by (ImageId raw, view, binding); every payload field is atomic.
+pub(super) struct ImageDescCache {
+    entries: Box<[ImageCacheEntry]>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl ImageDescCache {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: (0..IMAGE_CACHE_ENTRIES)
+                .map(|_| ImageCacheEntry::empty())
+                .collect(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn slot_index(image_raw: u64, view_raw: u64, binding: u32) -> usize {
+        let h =
+            mix64(image_raw ^ mix64(view_raw ^ mix64(u64::from(binding) ^ 0x9e37_79b9_7f4a_7c15)));
+        (h as usize) & (IMAGE_CACHE_ENTRIES - 1)
+    }
+
+    pub(super) fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    fn read(
+        entry: &ImageCacheEntry,
+        image_raw: u64,
+        view_raw: u64,
+        binding_and_len: u64,
+        desc_size: usize,
+    ) -> Option<DescBytes> {
+        let s1 = entry.seq.load(Ordering::Acquire);
+        if s1 == 0 || s1 & 1 != 0 {
+            return None;
+        }
+        if entry.image_raw.load(Ordering::Relaxed) != image_raw
+            || entry.view_raw.load(Ordering::Relaxed) != view_raw
+            || entry.binding_and_len.load(Ordering::Relaxed) != binding_and_len
+        {
+            return None;
+        }
+        let mut words = [0u64; IMAGE_CACHE_WORDS];
+        let word_count = desc_size.div_ceil(8);
+        for (dst, src) in words.iter_mut().zip(&entry.words).take(word_count) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        fence(Ordering::Acquire);
+        if entry.seq.load(Ordering::Relaxed) != s1 {
+            return None;
+        }
+        let mut out = DescBytes::zeroed(desc_size);
+        for (chunk, word) in out.bytes.chunks_mut(8).zip(&words).take(word_count) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        Some(out)
+    }
+
+    fn write(
+        entry: &ImageCacheEntry,
+        image_raw: u64,
+        view_raw: u64,
+        binding_and_len: u64,
+        bytes: &DescBytes,
+    ) {
+        let s = entry.seq.load(Ordering::Relaxed);
+        if s & 1 != 0
+            || entry
+                .seq
+                .compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        fence(Ordering::Release);
+        entry.image_raw.store(image_raw, Ordering::Relaxed);
+        entry.view_raw.store(view_raw, Ordering::Relaxed);
+        entry
+            .binding_and_len
+            .store(binding_and_len, Ordering::Relaxed);
+        for (dst, chunk) in entry.words.iter().zip(bytes.as_slice().chunks(8)) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            dst.store(u64::from_le_bytes(word), Ordering::Relaxed);
+        }
+        let next = match s.wrapping_add(2) {
+            0 => 2,
+            n => n,
+        };
+        entry.seq.store(next, Ordering::Release);
+    }
+
+    pub(super) fn lookup_or_encode(
+        &self,
+        image_raw: u64,
+        view_raw: u64,
+        binding: u32,
+        desc_size: usize,
+        encode: impl FnOnce(&mut [u8]),
+    ) -> DescBytes {
+        if desc_size > IMAGE_CACHE_MAX_BYTES {
+            return DescBytes::encode(desc_size, encode);
+        }
+        let entry = &self.entries[Self::slot_index(image_raw, view_raw, binding)];
+        let binding_and_len = (u64::from(binding) << 32) | desc_size as u64;
+        if let Some(bytes) = Self::read(entry, image_raw, view_raw, binding_and_len, desc_size) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return bytes;
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let bytes = DescBytes::encode(desc_size, encode);
+        Self::write(entry, image_raw, view_raw, binding_and_len, &bytes);
+        bytes
+    }
+}
+
+// Merges set0 runs into sorted byte ranges, bridging gaps up to `max_gap` bytes.
+pub(super) fn coalesce_byte_ranges(
+    geom: &Set0Geometry,
+    runs: &[(u32, u32, u32)],
+    max_gap: usize,
+    out: &mut Vec<Range<usize>>,
+) {
+    out.clear();
+    out.extend(
+        runs.iter()
+            .filter_map(|&(binding, start, count)| geom.slot_range(binding, start, count))
+            .filter(|r| !r.is_empty()),
+    );
+    out.sort_unstable_by_key(|r| r.start);
+    let mut last = 0;
+    for i in 1..out.len() {
+        let next = out[i].clone();
+        if next.start <= out[last].end.saturating_add(max_gap) {
+            out[last].end = out[last].end.max(next.end);
+        } else {
+            last += 1;
+            out[last] = next;
+        }
+    }
+    out.truncate(if out.is_empty() { 0 } else { last + 1 });
+}
+
 pub(super) struct DescBufSet0 {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -227,9 +499,13 @@ pub(super) struct DescBufSet0 {
     shadow: Shadow,
     tlas_is_accel: bool,
     null_desc: bool,
+    sampler_bytes: RwLock<HashMap<u64, DescBytes>>,
+    sampler_hits: AtomicU64,
+    sampler_misses: AtomicU64,
+    image_cache: ImageDescCache,
 }
 
-// SAFETY: lock invariant: encode/copy/replay_run/fill_regions_from_shadow callers hold the set0 stripe locks covering every touched slot (direct mode) or the frame-sets mutex (ring mode).
+// SAFETY: lock invariant: commit/copy_checked hold the stripes of every touched slot (plus ring read in ring mode); replay_runs holds ring write; fill runs before sharing.
 unsafe impl Send for DescBufSet0 {}
 unsafe impl Sync for DescBufSet0 {}
 
@@ -335,6 +611,7 @@ impl DescBufSet0 {
                 "set0 descriptor buffer needs VK_EXT_descriptor_buffer".into(),
             )
         })?;
+        validate_desc_sizes(&geom)?;
         let too_big = || {
             BackendError::InvalidArgument(format!(
                 "set0 descriptor buffer: {regions} regions of {} B",
@@ -399,7 +676,37 @@ impl DescBufSet0 {
             shadow: Shadow::zeroed(shadow_len),
             tlas_is_accel: device.has_ray_query,
             null_desc: device.has_robustness2,
+            sampler_bytes: RwLock::new(HashMap::new()),
+            sampler_hits: AtomicU64::new(0),
+            sampler_misses: AtomicU64::new(0),
+            image_cache: ImageDescCache::new(),
         })
+    }
+
+    // SAFETY: `mapped` must stay valid for `geom.stride * regions` bytes for the life of the returned value.
+    #[cfg(test)]
+    pub(super) unsafe fn for_test(geom: Set0Geometry, regions: u32, mapped: *mut u8) -> Self {
+        Self {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            mapped,
+            address: 0,
+            usage: vk::BufferUsageFlags::empty(),
+            shadow: Shadow::zeroed(geom.stride as usize),
+            geom,
+            regions,
+            tlas_is_accel: true,
+            null_desc: true,
+            sampler_bytes: RwLock::new(HashMap::new()),
+            sampler_hits: AtomicU64::new(0),
+            sampler_misses: AtomicU64::new(0),
+            image_cache: ImageDescCache::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn shadow_bytes(&self) -> Vec<u8> {
+        self.shadow.to_vec()
     }
 
     // SAFETY: the GPU no longer reads the buffer.
@@ -453,43 +760,149 @@ impl DescBufSet0 {
         }
     }
 
-    pub fn encode(&self, device: &VkDevice, write: &Set0Write, region: u32) {
+    pub(super) fn cache_stats(&self) -> (u64, u64, u64, u64) {
+        let (image_hits, image_misses) = self.image_cache.stats();
+        (
+            self.sampler_hits.load(Ordering::Relaxed),
+            self.sampler_misses.load(Ordering::Relaxed),
+            image_hits,
+            image_misses,
+        )
+    }
+
+    // Published vk::Sampler handles live until DescriptorManager::drop, so the raw handle is ABA-safe.
+    pub(super) fn lookup_or_encode_sampler(
+        &self,
+        sampler_raw: u64,
+        desc_size: usize,
+        encode: impl FnOnce(&mut [u8]),
+    ) -> DescBytes {
+        let cached = self
+            .sampler_bytes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&sampler_raw)
+            .copied();
+        if let Some(bytes) = cached {
+            self.sampler_hits.fetch_add(1, Ordering::Relaxed);
+            return bytes;
+        }
+        self.sampler_misses.fetch_add(1, Ordering::Relaxed);
+        let bytes = DescBytes::encode(desc_size, encode);
+        *self
+            .sampler_bytes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(sampler_raw)
+            .or_insert(bytes)
+    }
+
+    // Encodes one write without touching the shadow; call it before taking any set0 lock.
+    pub(super) fn prepare(&self, device: &VkDevice, w: &Set0Write) -> EncodedWrite {
         let caps = device
             .desc_buffer
             .as_ref()
             .expect("DescBufSet0 exists only with VK_EXT_descriptor_buffer");
-        let ty = set0_descriptor_type(write.binding, self.tlas_is_accel)
-            .unwrap_or_else(|| panic!("set0 write to unknown binding {}", write.binding));
+        let ty = set0_descriptor_type(w.binding, self.tlas_is_accel)
+            .unwrap_or_else(|| panic!("set0 write to unknown binding {}", w.binding));
+        let desc_size = self.geom.desc_size[w.binding as usize] as usize;
         let ssbo_align = device.min_storage_buffer_offset_alignment;
         let null_desc = self.null_desc;
         let producer = |out: &mut [u8]| unsafe {
-            get_descriptor(&caps.ext, ty, &write.src, null_desc, ssbo_align, out)
+            get_descriptor(&caps.ext, ty, &w.src, null_desc, ssbo_align, out)
         };
-        let range = unsafe {
-            encode_into(
-                &self.shadow,
-                &self.geom,
-                write.binding,
-                write.elem,
+        let bytes = match w.src {
+            Set0Src::Sampler(sampler) => {
+                self.lookup_or_encode_sampler(ash::vk::Handle::as_raw(sampler), desc_size, producer)
+            }
+            Set0Src::Image { view, image_id } => self.image_cache.lookup_or_encode(
+                image_id.map_or(0, ImageId::raw),
+                ash::vk::Handle::as_raw(view),
+                w.binding,
+                desc_size,
                 producer,
-            )
+            ),
+            _ => DescBytes::encode(desc_size, producer),
+        };
+        EncodedWrite {
+            binding: w.binding,
+            elem: w.elem,
+            bytes,
         }
-        .unwrap_or_else(|| panic!("set0 write {}[{}] out of range", write.binding, write.elem));
+    }
+
+    // Returns whether the shadow changed and the region was written; never reads `mapped`.
+    pub(super) fn commit(&self, w: &EncodedWrite, region: u32) -> bool {
+        let Some(range) = self.geom.slot_range(w.binding, w.elem, 1) else {
+            return false;
+        };
+        let bytes = w.bytes.as_slice();
+        assert!(
+            range.end <= self.shadow.len(),
+            "set0 slot {range:?} outside shadow"
+        );
+        assert_eq!(range.len(), bytes.len(), "set0 descriptor size mismatch");
+        // SAFETY: the caller holds the lock covering this slot, so nobody else touches these shadow bytes.
+        let slot = unsafe {
+            std::slice::from_raw_parts_mut(self.shadow.ptr().add(range.start), range.len())
+        };
+        if slot == bytes {
+            return false;
+        }
+        slot.copy_from_slice(bytes);
         self.write_region(region, range);
+        true
     }
 
-    pub fn copy(&self, copy: &Set0Copy, region: u32) {
-        let dst = unsafe { copy_into(&self.shadow, &self.geom, copy) }
-            .unwrap_or_else(|| panic!("set0 copy {copy:?} out of range"));
+    // Returns whether any byte moved; identical or self copies skip the ReBAR write.
+    pub(super) fn copy_checked(&self, c: &Set0Copy, region: u32) -> bool {
+        if c.count == 0 || c.src_elem == c.dst_elem {
+            return false;
+        }
+        let (Some(src), Some(dst)) = (
+            self.geom.slot_range(c.binding, c.src_elem, c.count),
+            self.geom.slot_range(c.binding, c.dst_elem, c.count),
+        ) else {
+            return false;
+        };
+        assert!(
+            src.end.max(dst.end) <= self.shadow.len(),
+            "set0 copy {c:?} outside shadow"
+        );
+        // SAFETY: the caller holds the locks covering both slot ranges; shared slices may overlap.
+        let same = unsafe {
+            std::slice::from_raw_parts(self.shadow.ptr().add(src.start), src.len())
+                == std::slice::from_raw_parts(self.shadow.ptr().add(dst.start), dst.len())
+        };
+        if same {
+            return false;
+        }
+        // SAFETY: bounds asserted above; memmove handles overlap like classic copies.
+        unsafe {
+            ptr::copy(
+                self.shadow.ptr().add(src.start),
+                self.shadow.ptr().add(dst.start),
+                src.len(),
+            )
+        };
         self.write_region(region, dst);
+        true
     }
 
-    pub fn replay_run(&self, target: u32, binding: u32, start: u32, len: u32) {
-        let range = self
-            .geom
-            .slot_range(binding, start, len)
-            .unwrap_or_else(|| panic!("set0 replay {binding}[{start}..+{len}] out of range"));
-        self.write_region(target, range);
+    // Replays runs as gap-coalesced bursts; returns (bytes written, burst count).
+    pub(super) fn replay_runs(
+        &self,
+        target: u32,
+        runs: &[(u32, u32, u32)],
+        scratch: &mut Vec<Range<usize>>,
+    ) -> (u64, u64) {
+        coalesce_byte_ranges(&self.geom, runs, COALESCE_GAP_BYTES, scratch);
+        let mut total = 0u64;
+        for range in scratch.iter() {
+            self.write_region(target, range.clone());
+            total += range.len() as u64;
+        }
+        (total, scratch.len() as u64)
     }
 
     pub fn fill_regions_from_shadow(&self) {

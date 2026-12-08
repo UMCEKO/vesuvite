@@ -270,7 +270,10 @@ impl DescriptorManager {
                 let write = Set0Write {
                     binding: BIND_SAMPLED_IMAGE,
                     elem: slot,
-                    src: Set0Src::Image { view },
+                    src: Set0Src::Image {
+                        view,
+                        image_id: Some(image),
+                    },
                 };
                 self.update_set0_slot(heap, slot, SlotMask::SAMPLED_IMAGE, &[write]);
             }
@@ -489,7 +492,10 @@ impl DescriptorManager {
                 let mut writes = [Set0Write {
                     binding: BIND_STORAGE_IMAGE,
                     elem: slot,
-                    src: Set0Src::Image { view },
+                    src: Set0Src::Image {
+                        view,
+                        image_id: Some(image),
+                    },
                 }; 2];
                 let mut len = 1usize;
                 let mut mask = SlotMask::STORAGE_IMAGE;
@@ -497,7 +503,10 @@ impl DescriptorManager {
                     writes[len] = Set0Write {
                         binding: BIND_SAMPLED_IMAGE,
                         elem: slot,
-                        src: Set0Src::Image { view: sampled },
+                        src: Set0Src::Image {
+                            view: sampled,
+                            image_id: Some(image),
+                        },
                     };
                     len += 1;
                     mask |= SlotMask::SAMPLED_IMAGE;

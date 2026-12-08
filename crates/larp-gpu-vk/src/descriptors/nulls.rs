@@ -7,6 +7,7 @@ impl DescriptorManager {
     fn null_view_writes(&self, slot: u32) -> ([Set0Write; NULL_WRITES_MAX], usize) {
         let image = Set0Src::Image {
             view: self.null_res.image_view,
+            image_id: None,
         };
         let buffer = self.null_buffer_src();
         let texel = self.null_texel_src();
@@ -49,10 +50,7 @@ impl DescriptorManager {
     pub(super) fn write_all_null_views_target(&self, target: NullWriteTarget, slot: u32) {
         let (writes, len) = self.null_view_writes(slot);
         match target {
-            NullWriteTarget::Init(bind) => {
-                let descbuf = self.descbuf.as_ref();
-                write_set0(&self.device, descbuf, bind, &writes[..len], &[]);
-            }
+            NullWriteTarget::Init(bind) => self.init_write(bind, &writes[..len]),
             NullWriteTarget::HeapSlot(heap, mask) => {
                 self.update_set0_slot(heap, slot, mask, &writes[..len]);
             }
@@ -65,6 +63,22 @@ impl DescriptorManager {
             slot,
             SlotMask::STORAGE_BUFFER | SlotMask::UNIFORM_TEXEL | SlotMask::STORAGE_TEXEL,
         );
+    }
+
+    // Init-only: bypasses the ring and the stripe counters, so every frame slot starts clean.
+    fn init_write(&self, bind: Set0Bind, writes: &[Set0Write]) {
+        match (self.descbuf.as_ref(), bind) {
+            (Some(db), Set0Bind::Region(region)) => {
+                for w in writes {
+                    db.commit(&db.prepare(&self.device, w), u32::from(region));
+                }
+            }
+            (None, Set0Bind::Set(set)) => apply_classic(&self.device, set, writes, &[]),
+            (db, bind) => unreachable!(
+                "set0 init into {bind:?} does not match descriptor-buffer mode {}",
+                db.is_some()
+            ),
+        }
     }
 
     // Runs before the manager is shared, so no set0 lock is needed and no write counter moves.
@@ -91,8 +105,7 @@ impl DescriptorManager {
                 src: Set0Src::Sampler(fallback),
             })
             .collect();
-        let descbuf = self.descbuf.as_ref();
-        write_set0(&self.device, descbuf, bind, &samplers, &[]);
+        self.init_write(bind, &samplers);
         self.write_all_null_views_target(NullWriteTarget::Init(bind), 0);
         if self.view_slots > 1 {
             self.write_all_null_views_target(NullWriteTarget::Init(bind), self.view_slots - 1);
@@ -108,7 +121,7 @@ impl DescriptorManager {
                 elem: tlas_count - 1,
                 src: self.null_accel_src(),
             };
-            write_set0(&self.device, descbuf, bind, &[write], &[]);
+            self.init_write(bind, &[write]);
         }
     }
 }

@@ -131,70 +131,6 @@ fn frame_set_count_respects_env_and_pool_budget() {
 }
 
 #[test]
-fn dirty_mask_coalesces_contiguous_runs_per_binding() {
-    let mut mask = vec![0u8; 32];
-    mask[5] = (1 << 0) | (1 << 2);
-    mask[6] = 1 << 0;
-    mask[7] = (1 << 0) | (1 << 2);
-    mask[10] = (1 << 0) | (1 << 4) | (1 << 6);
-    mask[11] = (1 << 0) | (1 << 6);
-    mask[12] = 1 << 0;
-
-    let mut dirty = vec![12, 5, 7, 6, 10, 5, 11];
-    let mut runs = vec![(9, 9, 9)];
-    let total = collect_dirty_runs(&mut dirty, &mut mask, &mut runs);
-
-    assert_eq!(total, 11);
-    assert!(dirty.is_empty());
-    assert!(mask.iter().all(|&b| b == 0));
-    assert_eq!(
-        total,
-        runs.iter().map(|&(_, _, len)| u64::from(len)).sum::<u64>()
-    );
-
-    let mut got = runs.clone();
-    got.sort_unstable();
-    assert_eq!(
-        got,
-        vec![
-            (0, 5, 3),
-            (0, 10, 3),
-            (2, 5, 1),
-            (2, 7, 1),
-            (4, 10, 1),
-            (6, 10, 2),
-        ]
-    );
-
-    let zero = collect_dirty_runs(&mut dirty, &mut mask, &mut runs);
-    assert_eq!(zero, 0);
-    assert!(runs.is_empty());
-}
-
-#[test]
-fn dirty_runs_split_at_gaps_and_ignore_out_of_range_elements() {
-    let mut mask = vec![0u8; 8];
-    for elem in [0usize, 1, 3, 4, 7] {
-        mask[elem] = 1 << BIND_STORAGE_BUFFER;
-    }
-    mask[2] = 1 << BIND_SAMPLER_HEAP;
-    let mut dirty = vec![7, 4, 3, 2, 1, 0, 42];
-    let mut runs = Vec::new();
-    let total = collect_dirty_runs(&mut dirty, &mut mask, &mut runs);
-    runs.sort_unstable();
-    assert_eq!(
-        runs,
-        vec![
-            (BIND_STORAGE_BUFFER, 0, 2),
-            (BIND_STORAGE_BUFFER, 3, 2),
-            (BIND_STORAGE_BUFFER, 7, 1),
-            (BIND_SAMPLER_HEAP, 2, 1),
-        ]
-    );
-    assert_eq!(total, 6);
-}
-
-#[test]
 fn run_copy_targets_the_same_binding_and_elements_in_both_sets() {
     let src = vk::DescriptorSet::from_raw(0x11);
     let dst = vk::DescriptorSet::from_raw(0x22);
@@ -260,38 +196,6 @@ fn descbuf_memory_prefers_rebar_and_host_only_skips_device_local() {
     assert_eq!(descbuf_memory_type(&props, 0b00110, false).unwrap(), 1);
     assert_eq!(descbuf_memory_type(&props, 0b00100, true).unwrap(), 2);
     assert!(descbuf_memory_type(&props, 0b10001, true).is_err());
-}
-
-#[test]
-fn frame_sets_mark_dirty_tracks_other_sets_without_duplicates() {
-    let make = || FrameSet {
-        open_lists: 0,
-        pending: Vec::new(),
-        dirty_mask: vec![0u8; 16].into_boxed_slice(),
-        dirty: Vec::new(),
-    };
-    let mut fs = FrameSets {
-        current: 0,
-        entries: vec![make(), make(), make()],
-        scratch_runs: Vec::new(),
-        scratch_copies: Vec::new(),
-        writes: 0,
-        replayed: 0,
-        flip_waits: 0,
-        flip_skips: 0,
-    };
-    fs.mark_dirty_others(0, BIND_SAMPLED_IMAGE, 4, 2);
-    fs.mark_dirty_others(0, BIND_STORAGE_BUFFER, 4, 1);
-    fs.mark_dirty_others(0, BIND_SAMPLED_IMAGE, 4, 1);
-
-    assert!(fs.entries[0].dirty.is_empty());
-    assert_eq!(fs.entries[1].dirty, vec![4, 5]);
-    assert_eq!(fs.entries[2].dirty, vec![4, 5]);
-    assert_eq!(
-        fs.entries[1].dirty_mask[4],
-        (1 << BIND_SAMPLED_IMAGE) | (1 << BIND_STORAGE_BUFFER)
-    );
-    assert_eq!(fs.entries[1].dirty_mask[5], 1 << BIND_SAMPLED_IMAGE);
 }
 
 #[test]
@@ -630,8 +534,22 @@ fn classic_chunk_images_samplers_and_accel_structs_match_legacy_structs() {
     let sampler = vk::Sampler::from_raw(0x50);
     let accel = vk::AccelerationStructureKHR::from_raw(0x60);
     let writes = [
-        set0_write(BIND_SAMPLED_IMAGE, 1, Set0Src::Image { view: image_view }),
-        set0_write(BIND_STORAGE_IMAGE, 2, Set0Src::Image { view: image_view }),
+        set0_write(
+            BIND_SAMPLED_IMAGE,
+            1,
+            Set0Src::Image {
+                view: image_view,
+                image_id: None,
+            },
+        ),
+        set0_write(
+            BIND_STORAGE_IMAGE,
+            2,
+            Set0Src::Image {
+                view: image_view,
+                image_id: None,
+            },
+        ),
         set0_write(BIND_SAMPLER_HEAP, 3, Set0Src::Sampler(sampler)),
         set0_write(
             BIND_TLAS,
@@ -757,4 +675,236 @@ fn descbuf_texel_range_is_capped_by_max_texel_buffer_elements() {
     assert_eq!(range, 400);
     let (_, range, _) = descbuf_texel_parts(vk::Format::R8_UNORM, 0, 64, 1000, 16, 10, true);
     assert_eq!(range, 10);
+}
+
+#[test]
+fn stripe_counters_stay_consistent_under_concurrent_striped_updates() {
+    let stripes = Arc::new(make_slot_stripes());
+    let threads: Vec<_> = (0..8u32)
+        .map(|t| {
+            let stripes = Arc::clone(&stripes);
+            std::thread::spawn(move || {
+                let (mut req, mut wr) = (0u64, 0u64);
+                for step in 0..500u32 {
+                    let mut m = StripeMask::default();
+                    m.insert_range((t * 41 + step * 17) % 1024, 1 + step % 3);
+                    m.insert_range((t * 5 + step * 29) % 1024, 1);
+                    let requested = u64::from(1 + (step + t) % 4);
+                    let written = requested - u64::from(step % 2).min(requested);
+                    with_slot_stripes(&stripes, m, || {
+                        stripes[m.lowest().unwrap()].record(requested, written);
+                    });
+                    req += requested;
+                    wr += written;
+                }
+                (req, wr)
+            })
+        })
+        .collect();
+    let (mut want_req, mut want_wr) = (0u64, 0u64);
+    for h in threads {
+        let (r, w) = h.join().unwrap();
+        want_req += r;
+        want_wr += w;
+    }
+    let (requested, written, elided) = stripe_totals(&stripes[..]);
+    assert_eq!(requested, want_req);
+    assert_eq!(written, want_wr);
+    assert_eq!(requested, written + elided);
+    assert!(elided > 0 && written > 0);
+    let used = stripes
+        .iter()
+        .filter(|s| s.requested.load(Ordering::Relaxed) != 0)
+        .count();
+    assert!(used > 1, "counters must spread across stripes, got {used}");
+}
+
+#[test]
+fn stripe_record_ignores_empty_batches() {
+    let s = StripeLock::new();
+    s.record(0, 0);
+    s.record(3, 3);
+    s.record(2, 0);
+    assert_eq!(
+        stripe_totals(std::slice::from_ref(&s)),
+        (5, 3, 2),
+        "(requested, written, elided)"
+    );
+}
+
+#[test]
+fn stripe_mask_lowest_is_first_locked_stripe() {
+    let mut m = StripeMask::default();
+    assert_eq!(m.lowest(), None);
+    m.insert_range(130, 1);
+    m.insert_range(77, 1);
+    assert_eq!(m.lowest(), Some(2));
+    let mut first = None;
+    m.for_each_ascending(|i| {
+        first.get_or_insert(i);
+    });
+    assert_eq!(m.lowest(), first);
+}
+
+mod sink {
+    use super::super::descbuf::{DescBufSet0, DescBytes, EncodedBatch, EncodedWrite};
+    use super::super::geometry::Set0Geometry;
+    use super::super::raw::WRITE_CHUNK;
+    use super::super::ring::FrameRing;
+    use super::*;
+
+    const REGIONS: u32 = 3;
+
+    fn geom() -> Set0Geometry {
+        Set0Geometry::new([0, 64, 128, 192, 256, 320, 384], [8; 7], [8; 7], 448, 0x40)
+    }
+
+    fn enc(binding: u32, elem: u32, tag: u8) -> EncodedWrite {
+        EncodedWrite {
+            binding,
+            elem,
+            bytes: DescBytes::from_slice(&[tag; 8]),
+        }
+    }
+
+    fn copy(binding: u32, src_elem: u32, dst_elem: u32, count: u32) -> Set0Copy {
+        Set0Copy {
+            binding,
+            src_elem,
+            dst_elem,
+            count,
+        }
+    }
+
+    struct Fixture {
+        mapped: Vec<u8>,
+        db: DescBufSet0,
+        ring: FrameRing,
+        stripes: Box<[StripeLock; SLOT_STRIPE_COUNT]>,
+    }
+
+    impl Fixture {
+        fn new() -> Box<Self> {
+            let g = geom();
+            let mut mapped = vec![0u8; g.stride as usize * REGIONS as usize];
+            // SAFETY: `mapped` is a heap buffer owned by the boxed fixture and outlives `db`.
+            let db = unsafe { DescBufSet0::for_test(g, REGIONS, mapped.as_mut_ptr()) };
+            Box::new(Self {
+                mapped,
+                db,
+                ring: FrameRing::new(REGIONS as usize, [8; SET0_BINDING_COUNT]),
+                stripes: make_slot_stripes(),
+            })
+        }
+
+        fn sink(&self) -> Set0Sink<'_> {
+            Set0Sink {
+                ring: Some((&self.ring, self.ring.current())),
+                counters: &self.stripes[0],
+            }
+        }
+
+        fn region(&self, region: u32) -> &[u8] {
+            let base = self.db.geom().region_offset(region) as usize;
+            &self.mapped[base..base + self.db.geom().layout_size as usize]
+        }
+
+        fn telemetry(&self) -> Set0Telemetry {
+            Set0Telemetry::gather(&self.stripes[..], &self.ring, self.db.cache_stats())
+        }
+
+        fn sync_all(&mut self) {
+            let Self { db, ring, .. } = self;
+            for target in 0..REGIONS as usize {
+                let out = ring.commit_sync(target, |_, to, runs, scratch| {
+                    db.replay_runs(to as u32, runs, scratch)
+                });
+                assert_ne!(out, super::super::ring::SyncOutcome::Retry);
+            }
+        }
+    }
+
+    #[test]
+    fn descbuf_sink_elides_identical_writes_and_marks_only_changes() {
+        let mut fx = Fixture::new();
+        let b = BIND_STORAGE_BUFFER;
+        fx.sink().commit_encoded(&fx.db, 0, &[enc(b, 1, 7), enc(b, 2, 9)]);
+        assert!(fx.ring.needs_sync(1) && fx.ring.needs_sync(2));
+        fx.sync_all();
+        assert!(!fx.ring.needs_sync(1) && !fx.ring.needs_sync(2));
+        assert_eq!(fx.region(1), fx.region(0));
+        assert_eq!(fx.region(2), fx.region(0));
+
+        fx.sink().commit_encoded(&fx.db, 0, &[enc(b, 1, 7), enc(b, 2, 9)]);
+        assert!(
+            !fx.ring.needs_sync(1) && !fx.ring.needs_sync(2),
+            "elided writes must not dirty other frames"
+        );
+        fx.sink().copy_encoded(&fx.db, 0, &[copy(b, 1, 1, 1), copy(b, 1, 3, 0)]);
+        assert!(!fx.ring.needs_sync(1));
+
+        fx.sink().commit_encoded(&fx.db, 0, &[enc(b, 1, 7), enc(b, 2, 4)]);
+        fx.sink().copy_encoded(&fx.db, 0, &[copy(b, 1, 5, 2)]);
+        assert!(fx.ring.needs_sync(1) && fx.ring.needs_sync(2));
+        fx.sync_all();
+        assert_eq!(fx.region(1), fx.region(0));
+
+        let t = fx.telemetry();
+        assert_eq!(t.requested, 2 + 2 + 1 + 2 + 2);
+        assert_eq!(t.written, 2 + 1 + 2);
+        assert_eq!(t.requested, t.written + t.elided);
+        assert_eq!(t.replayed, 2 * (2 + 1 + 2));
+        assert!(t.replayed_bytes > 0 && t.replay_bursts > 0);
+        assert_eq!(t.frame_stats(), (t.requested, t.replayed, 0, 0));
+        assert_eq!(t.frame_stats().0, t.requested);
+    }
+
+    #[test]
+    fn classic_sink_counts_every_descriptor_as_written() {
+        let fx = Fixture::new();
+        let image = Set0Src::Image {
+            view: vk::ImageView::null(),
+            image_id: None,
+        };
+        let writes = [set0_write(BIND_SAMPLED_IMAGE, 3, image); 3];
+        fx.sink()
+            .note_classic(&writes, &[copy(BIND_SAMPLER_HEAP, 0, 4, 3)]);
+        let t = fx.telemetry();
+        assert_eq!((t.requested, t.written, t.elided), (6, 6, 0));
+        assert!(fx.ring.needs_sync(1) && fx.ring.needs_sync(2));
+        assert!(!fx.ring.needs_sync(0));
+    }
+
+    #[test]
+    fn direct_sink_never_touches_a_single_entry_ring() {
+        let ring = FrameRing::new(1, [0; SET0_BINDING_COUNT]);
+        let stripes = make_slot_stripes();
+        let sink = Set0Sink {
+            ring: None,
+            counters: &stripes[5],
+        };
+        sink.note_classic(&[], &[copy(BIND_STORAGE_BUFFER, 0, 1, 4)]);
+        ring.mark_others(0, BIND_STORAGE_BUFFER, 0, 4);
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.pin(), 0);
+        assert!(!ring.needs_sync(0));
+        let t = Set0Telemetry::gather(&stripes[..], &ring, (0, 0, 0, 0));
+        assert_eq!(t.frame_stats(), (4, 0, 0, 0));
+    }
+
+    #[test]
+    fn encoded_batch_holds_a_full_write_chunk() {
+        let mut batch = EncodedBatch::new();
+        assert!(batch.as_slice().is_empty());
+        for i in 0..WRITE_CHUNK as u32 {
+            batch.push(enc(BIND_STORAGE_BUFFER, i, i as u8));
+        }
+        let got: Vec<(u32, u8)> = batch
+            .as_slice()
+            .iter()
+            .map(|w| (w.elem, w.bytes.as_slice()[0]))
+            .collect();
+        let want: Vec<(u32, u8)> = (0..WRITE_CHUNK as u32).map(|i| (i, i as u8)).collect();
+        assert_eq!(got, want);
+    }
 }

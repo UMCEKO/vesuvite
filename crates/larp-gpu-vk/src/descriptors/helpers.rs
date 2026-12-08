@@ -450,65 +450,6 @@ pub(super) fn run_copy(
         .descriptor_count(len)
 }
 
-// Drains the dirty list into merged `(binding, start, len)` runs and returns the descriptor total.
-pub(super) fn collect_dirty_runs(
-    dirty: &mut Vec<u32>,
-    dirty_mask: &mut [u8],
-    out: &mut Vec<(u32, u32, u32)>,
-) -> u64 {
-    out.clear();
-    if dirty.is_empty() {
-        return 0;
-    }
-    dirty.sort_unstable();
-    dirty.dedup();
-    let mut run_start = [0u32; SET0_BINDING_COUNT];
-    let mut run_len = [0u32; SET0_BINDING_COUNT];
-    let mut open_mask = 0u8;
-    let mut total_descs = 0u64;
-    let push_run =
-        |out: &mut Vec<(u32, u32, u32)>, total: &mut u64, binding: usize, start: u32, len: u32| {
-            out.push((binding as u32, start, len));
-            *total += u64::from(len);
-        };
-    for &elem in dirty.iter() {
-        let idx = elem as usize;
-        let Some(cell) = dirty_mask.get_mut(idx) else {
-            continue;
-        };
-        let mask = *cell & ((1u8 << SET0_BINDING_COUNT) - 1);
-        *cell = 0;
-        let mut active = open_mask | mask;
-        while active != 0 {
-            let b = active.trailing_zeros() as usize;
-            active &= active - 1;
-            let bit = 1u8 << b;
-            let has_cur = (mask & bit) != 0;
-            let is_open = (open_mask & bit) != 0;
-            if is_open && has_cur && run_start[b].checked_add(run_len[b]) == Some(elem) {
-                run_len[b] += 1;
-            } else {
-                if is_open {
-                    push_run(out, &mut total_descs, b, run_start[b], run_len[b]);
-                    open_mask &= !bit;
-                }
-                if has_cur {
-                    run_start[b] = elem;
-                    run_len[b] = 1;
-                    open_mask |= bit;
-                }
-            }
-        }
-    }
-    while open_mask != 0 {
-        let b = open_mask.trailing_zeros() as usize;
-        open_mask &= open_mask - 1;
-        push_run(out, &mut total_descs, b, run_start[b], run_len[b]);
-    }
-    dirty.clear();
-    total_descs
-}
-
 pub fn resolve_cbv_range(
     offset: u64,
     max_range: u64,
