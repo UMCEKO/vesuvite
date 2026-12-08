@@ -16,6 +16,7 @@ use super::geometry::{
     RegionLimits, SET0_BINDINGS, Set0Geometry, plan_region_count, set0_desc_sizes,
     set0_descriptor_type,
 };
+use super::helpers::{Set0Mode, clamp_frame_set_count, requested_frame_set_count};
 use super::raw::Set0Copy;
 use crate::device::DescSizes;
 
@@ -154,6 +155,86 @@ fn plan_region_count_clamps_to_max_ranges_from_buffer_start() {
     assert_eq!(plan_region_count(&g, 3, &lim), Ok(3));
     lim.max_resource_range = 2 * g.stride + 383;
     assert_eq!(plan_region_count(&g, 3, &lim), Ok(2));
+}
+
+fn plan_set0(
+    descriptor_buffer: bool,
+    ring_env: Option<&str>,
+    latency: &str,
+    physical: impl Fn(u32) -> u32,
+) -> (Set0Mode, u32, u32) {
+    let mode = Set0Mode::select(descriptor_buffer, ring_env);
+    let logical = requested_frame_set_count(Some(latency), None);
+    let regions = physical(mode.physical_request(logical));
+    (mode, regions, mode.host_frames(logical, regions))
+}
+
+#[test]
+fn set0_mode_parses_desc_buffer_ring_env() {
+    for on in ["1", " 1 ", "true", "TRUE", "On", "yes"] {
+        assert_eq!(Set0Mode::select(true, Some(on)), Set0Mode::DescBufRing, "{on:?}");
+        assert_eq!(Set0Mode::select(false, Some(on)), Set0Mode::Classic, "{on:?}");
+    }
+    let offs = [None, Some(""), Some("0"), Some("false"), Some("off"), Some("2"), Some("ring")];
+    for off in offs {
+        assert_eq!(Set0Mode::select(true, off), Set0Mode::DescBufPersistent, "{off:?}");
+        assert_eq!(Set0Mode::select(false, off), Set0Mode::Classic, "{off:?}");
+    }
+}
+
+#[test]
+fn set0_plan_classic_host_frames_follow_pool_clamp() {
+    let roomy = |req| clamp_frame_set_count(req, 400_000, 1_500_000);
+    let tight = |req| clamp_frame_set_count(req, 400_000, 1_000_000);
+    let single = |req| clamp_frame_set_count(req, 600_000, 1_000_000);
+    for (fl, want) in [("0", 1), ("1", 2), ("2", 3)] {
+        let plan = plan_set0(false, None, fl, roomy);
+        assert_eq!(plan, (Set0Mode::Classic, want, want), "FL={fl}");
+    }
+    assert_eq!(plan_set0(false, None, "2", tight), (Set0Mode::Classic, 2, 2));
+    assert_eq!(plan_set0(false, None, "1", single), (Set0Mode::Classic, 1, 1));
+}
+
+#[test]
+fn set0_plan_descbuf_default_is_one_persistent_region() {
+    let g = geom_4090();
+    let roomy = |req| plan_region_count(&g, req, &limits(0x40, TIB, TIB)).unwrap();
+    let one_fits = limits(0x40, TIB, 2 * g.stride - 1);
+    let tight = |req| plan_region_count(&g, req, &one_fits).unwrap();
+    for (fl, host) in [("0", 1), ("1", 2), ("2", 3)] {
+        let want = (Set0Mode::DescBufPersistent, 1, host);
+        assert_eq!(plan_set0(true, None, fl, roomy), want, "FL={fl}");
+        assert_eq!(plan_set0(true, Some("0"), fl, tight), want, "FL={fl}");
+    }
+}
+
+#[test]
+fn set0_plan_descbuf_ring_opt_in_keeps_multi_region_ring() {
+    let g = geom_4090();
+    let roomy = |req| plan_region_count(&g, req, &limits(0x40, TIB, TIB)).unwrap();
+    for (fl, want) in [("0", 1), ("1", 2), ("2", 3)] {
+        let plan = plan_set0(true, Some("1"), fl, roomy);
+        assert_eq!(plan, (Set0Mode::DescBufRing, want, want), "FL={fl}");
+    }
+    let s = scattered();
+    let mut lim = limits(0x40, TIB, TIB);
+    lim.max_sampler_range = s.stride + 416;
+    let two = |req| plan_region_count(&s, req, &lim).unwrap();
+    assert_eq!(plan_set0(true, Some("1"), "2", two), (Set0Mode::DescBufRing, 2, 2));
+    let one_fits = limits(0x40, TIB, 2 * g.stride - 1);
+    let one = |req| plan_region_count(&g, req, &one_fits).unwrap();
+    assert_eq!(plan_set0(true, Some("1"), "2", one), (Set0Mode::DescBufRing, 1, 1));
+}
+
+#[test]
+fn set0_plan_descbuf_fallback_to_classic_reports_physical_sets() {
+    let tight = |req| clamp_frame_set_count(req, 400_000, 1_000_000);
+    for ring in [None, Some("1")] {
+        for (fl, want) in [("0", 1), ("1", 2), ("2", 2)] {
+            let plan = plan_set0(false, ring, fl, tight);
+            assert_eq!(plan, (Set0Mode::Classic, want, want), "FL={fl} ring={ring:?}");
+        }
+    }
 }
 
 #[test]

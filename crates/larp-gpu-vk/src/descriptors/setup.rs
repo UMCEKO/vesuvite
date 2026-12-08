@@ -10,9 +10,6 @@ use std::sync::{OnceLock, PoisonError};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-static SYNC_WAITS: AtomicU64 = AtomicU64::new(0);
-static SYNC_REPLAY_CALLS: AtomicU64 = AtomicU64::new(0);
-static SYNC_HAZARDS: AtomicU64 = AtomicU64::new(0);
 static SYNC_HAZARD_LOGGED: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT_SUBMITS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static SUMMARY_START: OnceLock<Instant> = OnceLock::new();
@@ -47,8 +44,7 @@ struct HazardCtx {
     open: u32,
 }
 
-fn report_sync_hazard(ctx: &HazardCtx) {
-    SYNC_HAZARDS.fetch_add(1, Ordering::Relaxed);
+fn log_sync_hazard_once(ctx: &HazardCtx) {
     if !SYNC_HAZARD_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             target: "larp_gpu_vk::lat",
@@ -71,13 +67,13 @@ fn in_flight_submits(target: usize) -> u32 {
         .map_or(0, |c| c.load(Ordering::Acquire))
 }
 
-fn report_ring_hazard(
+fn ring_hazard_ctx(
     ring: &FrameRing,
     target: usize,
     invalid: u32,
     psos: (Option<u64>, Option<u64>),
-) {
-    report_sync_hazard(&HazardCtx {
+) -> HazardCtx {
+    HazardCtx {
         gfx_pso: psos.0,
         compute_pso: psos.1,
         target,
@@ -86,7 +82,7 @@ fn report_ring_hazard(
         pending: ring.pending_len(target),
         invalid,
         open: ring.open_lists(target),
-    });
+    }
 }
 
 fn log_pinned_sync(target: usize, waits: u32, replayed: u64, psos: (Option<u64>, Option<u64>)) {
@@ -106,6 +102,8 @@ struct Set0Backing {
     pool: vk::DescriptorPool,
     binds: Box<[Set0Bind]>,
     descbuf: Option<DescBufSet0>,
+    mode: Set0Mode,
+    host_frames: u32,
 }
 
 impl Set0Backing {
@@ -114,30 +112,32 @@ impl Set0Backing {
         device: &VkDevice,
         layout: vk::DescriptorSetLayout,
         counts: [u32; SET0_BINDING_COUNT],
-        requested: u32,
+        logical_frames: u32,
+        ring_env: Option<&str>,
     ) -> BackendResult<Self> {
-        let built = match device.desc_buffer.as_ref() {
-            Some(caps) => {
-                create_descbuf_set0(device, caps, layout, counts, requested).map(|db| Self {
-                    layout,
-                    pool: vk::DescriptorPool::null(),
-                    binds: region_binds(db.regions()),
-                    descbuf: Some(db),
-                })
-            }
-            None => {
-                create_classic_sets(device, layout, counts, requested).map(|(pool, sets)| Self {
-                    layout,
-                    pool,
-                    binds: sets.into_iter().map(Set0Bind::Set).collect(),
-                    descbuf: None,
-                })
-            }
+        let mode = Set0Mode::select(device.desc_buffer.is_some(), ring_env);
+        let requested = mode.physical_request(logical_frames);
+        let storage = match device.desc_buffer.as_ref() {
+            Some(caps) => create_descbuf_set0(device, caps, layout, counts, requested)
+                .map(|db| (vk::DescriptorPool::null(), region_binds(db.regions()), Some(db))),
+            None => create_classic_sets(device, layout, counts, requested).map(|(pool, sets)| {
+                (pool, sets.into_iter().map(Set0Bind::Set).collect(), None)
+            }),
         };
-        if built.is_err() {
-            unsafe { device.raw.destroy_descriptor_set_layout(layout, None) };
+        match storage {
+            Ok((pool, binds, descbuf)) => Ok(Self {
+                layout,
+                pool,
+                host_frames: mode.host_frames(logical_frames, binds.len() as u32),
+                binds,
+                descbuf,
+                mode,
+            }),
+            Err(err) => {
+                unsafe { device.raw.destroy_descriptor_set_layout(layout, None) };
+                Err(err)
+            }
         }
-        built
     }
 
     // SAFETY: the GPU no longer reads set0.
@@ -311,9 +311,16 @@ impl DescriptorManager {
         let bindings_per_set = total_bindings_per_set(view_slots, sampler_slots, tlas_count);
         let lat_env = std::env::var("LARP_FRAME_LATENCY").ok();
         let sync_env = std::env::var("LARP_SYNC_MODE").ok();
-        let requested_sets = requested_frame_set_count(lat_env.as_deref(), sync_env.as_deref());
+        let ring_env = std::env::var("LARP_VK_DESC_BUFFER_RING").ok();
+        let logical_frames = requested_frame_set_count(lat_env.as_deref(), sync_env.as_deref());
         let counts = set0_binding_counts(view_slots, sampler_slots, tlas_count);
-        let backing = Set0Backing::create(&device, set0_layout, counts, requested_sets)?;
+        let backing = Set0Backing::create(
+            &device,
+            set0_layout,
+            counts,
+            logical_frames,
+            ring_env.as_deref(),
+        )?;
 
         let empty_set_layout = match build_empty_set_layout(&device, descbuf_mode) {
             Ok(layout) => layout,
@@ -337,6 +344,8 @@ impl DescriptorManager {
         };
 
         let frame_set_count = backing.binds.len() as u32;
+        let host_frames = backing.host_frames;
+        let set0_mode = backing.mode;
         let dirty_counts = if frame_set_count > 1 {
             counts
         } else {
@@ -351,6 +360,10 @@ impl DescriptorManager {
             set0_pool: backing.pool,
             set0_binds: backing.binds,
             descbuf: backing.descbuf,
+            host_frames,
+            sync_waits: AtomicU64::new(0),
+            sync_replay_calls: AtomicU64::new(0),
+            sync_hazards: AtomicU64::new(0),
             ring: RwLock::new(FrameRing::new(frame_set_count as usize, dirty_counts)),
             slot_stripes: make_slot_stripes(),
             tlas_needs_serial,
@@ -388,6 +401,8 @@ impl DescriptorManager {
         tracing::info!(
             target: "larp_gpu_vk::descriptors",
             frame_set_count,
+            host_frames,
+            set0_mode = ?set0_mode,
             striped_direct = frame_set_count == 1,
             descriptor_buffer = descbuf_mode,
             tlas_needs_serial,
@@ -501,6 +516,10 @@ impl DescriptorManager {
         self.set0_binds.len() as u32
     }
 
+    pub fn host_frame_count(&self) -> u32 {
+        self.host_frames
+    }
+
     pub fn is_striped_direct(&self) -> bool {
         self.set0_binds.len() == 1
     }
@@ -591,7 +610,7 @@ impl DescriptorManager {
                     ..
                 } => {
                     if dropped != 0 {
-                        report_ring_hazard(&ring, next, dropped, (None, None));
+                        self.report_ring_hazard(&ring, next, dropped, (None, None));
                     }
                     drop(ring);
                     counted_wait = true;
@@ -613,7 +632,7 @@ impl DescriptorManager {
                     dropped,
                 } => {
                     if dropped != 0 {
-                        report_ring_hazard(&ring, next, dropped, (None, None));
+                        self.report_ring_hazard(&ring, next, dropped, (None, None));
                     }
                     drop(ring);
                     let commit = self.write_ring().commit_flip(prev, |from, to, runs, scratch| {
@@ -635,15 +654,29 @@ impl DescriptorManager {
         self.read_ring().current() as u8
     }
 
+    fn report_ring_hazard(
+        &self,
+        ring: &FrameRing,
+        target: usize,
+        invalid: u32,
+        psos: (Option<u64>, Option<u64>),
+    ) {
+        self.sync_hazards.fetch_add(1, Ordering::Relaxed);
+        log_sync_hazard_once(&ring_hazard_ctx(ring, target, invalid, psos));
+    }
+
     pub fn pinned_sync_stats(&self) -> (u64, u64, u64) {
         (
-            SYNC_WAITS.load(Ordering::Relaxed),
-            SYNC_REPLAY_CALLS.load(Ordering::Relaxed),
-            SYNC_HAZARDS.load(Ordering::Relaxed),
+            self.sync_waits.load(Ordering::Relaxed),
+            self.sync_replay_calls.load(Ordering::Relaxed),
+            self.sync_hazards.load(Ordering::Relaxed),
         )
     }
 
     pub fn begin_pinned_submit(&self, mask: u32) -> PinnedSubmitGuard {
+        if self.is_striped_direct() {
+            return PinnedSubmitGuard(0);
+        }
         let mut bits = mask;
         while bits != 0 {
             let idx = bits.trailing_zeros() as usize;
@@ -706,7 +739,7 @@ impl DescriptorManager {
                 SyncPrep::Wait { fence, val, .. } => {
                     drop(ring);
                     waits += 1;
-                    SYNC_WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.sync_waits.fetch_add(1, Ordering::Relaxed);
                     match device.fence_wait_cpu(fence, val, SET0_FENCE_TIMEOUT_NS) {
                         Ok(true) | Err(BackendError::InvalidHandle(_)) => continue,
                         Ok(false) => {
@@ -722,7 +755,7 @@ impl DescriptorManager {
                         || ring.pending_len(target) != 0
                         || dropped != 0
                     {
-                        report_ring_hazard(&ring, target, dropped, psos);
+                        self.report_ring_hazard(&ring, target, dropped, psos);
                     }
                     drop(ring);
                     let outcome = self.write_ring().commit_sync(target, |from, to, runs, scratch| {
@@ -733,7 +766,7 @@ impl DescriptorManager {
                         SyncOutcome::Clean => break,
                         SyncOutcome::Replayed(commit) => {
                             replayed_total += commit.replayed;
-                            SYNC_REPLAY_CALLS.fetch_add(1, Ordering::Relaxed);
+                            self.sync_replay_calls.fetch_add(1, Ordering::Relaxed);
                             break;
                         }
                     }
