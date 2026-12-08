@@ -258,6 +258,7 @@ pub(super) fn pre_rast_key(
     r: &RasterizerDesc,
     eds3: crate::device::Eds3Caps,
     layout_raw: u64,
+    retains_lto: bool,
 ) -> PreRastKey {
     PreRastKey {
         stage0_hash,
@@ -266,6 +267,7 @@ pub(super) fn pre_rast_key(
         gs_hash,
         rasterizer: rasterizer_key(r, eds3),
         layout_raw,
+        retains_lto,
     }
 }
 
@@ -376,7 +378,11 @@ pub(super) fn ms_key(desc: &GraphicsPipelineDesc) -> MsKey {
     }
 }
 
-pub(super) fn frag_shader_key(desc: &GraphicsPipelineDesc, layout_raw: u64) -> FragShaderKey {
+pub(super) fn frag_shader_key(
+    desc: &GraphicsPipelineDesc,
+    layout_raw: u64,
+    retains_lto: bool,
+) -> FragShaderKey {
     FragShaderKey {
         ps_hash: desc.ps.as_ref().map(|s| s.hash),
         ps_subgroup: desc
@@ -390,6 +396,7 @@ pub(super) fn frag_shader_key(desc: &GraphicsPipelineDesc, layout_raw: u64) -> F
             .is_some_and(|ps| spirv_requires_sample_shading(&ps.bytes))
             .then(|| ms_key(desc)),
         layout_raw,
+        retains_lto,
     }
 }
 
@@ -422,7 +429,7 @@ pub(super) fn normalize_blend(blend: &BlendDesc, num_rts: u32) -> BlendDesc {
     out
 }
 
-pub(super) fn frag_out_key(desc: &GraphicsPipelineDesc) -> FragOutputKey {
+pub(super) fn frag_out_key(desc: &GraphicsPipelineDesc, retains_lto: bool) -> FragOutputKey {
     let num_rts = desc.rt_formats.num_render_targets.min(8);
     let mut color_formats = [DxgiFormat::UNKNOWN; 8];
     let n = num_rts as usize;
@@ -438,7 +445,32 @@ pub(super) fn frag_out_key(desc: &GraphicsPipelineDesc) -> FragOutputKey {
         dsv_format,
         blend: normalize_blend(&desc.blend, num_rts),
         ms: ms_key(desc),
+        retains_lto,
     }
+}
+
+pub(super) fn all_flags_retain_lto(flags: impl IntoIterator<Item = bool>) -> bool {
+    let mut any = false;
+    for f in flags {
+        if !f {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+pub(super) fn all_libs_retain_lto(libs: &[Arc<GplLib>]) -> bool {
+    all_flags_retain_lto(libs.iter().map(|l| l.retains_lto))
+}
+
+pub(super) fn parse_trim_libs_env(val: Option<&str>) -> bool {
+    val.map(str::trim).is_none_or(|t| {
+        !(t == "0"
+            || t.eq_ignore_ascii_case("false")
+            || t.eq_ignore_ascii_case("off")
+            || t.eq_ignore_ascii_case("no"))
+    })
 }
 
 fn spirv_word(bytes: &[u8], i: usize) -> Option<u32> {

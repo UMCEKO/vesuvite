@@ -1,7 +1,7 @@
 use ash::vk;
 use larp_gpu_abi::{BarrierAccess, BarrierSync, ResourceState};
 
-use super::lifecycle::eds3_updates;
+use super::lifecycle::{UnsubmittedGfxTracker, eds3_updates};
 use super::state::{Set0BindPlan, other_bind_point_after_plan, set0_bind_plan};
 use crate::device::Eds3Caps;
 use crate::pipeline::DynamicGraphicsState;
@@ -397,4 +397,48 @@ fn eds3_updates_partial_cap_never_emits_depth_clip() {
     );
     let clip_only_change = dyn_state(false, vk::PolygonMode::FILL);
     assert_eq!(eds3_updates(Some(&prev), &clip_only_change, EDS3_POLY_ONLY), (None, None));
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_empty_is_max() {
+    let t = UnsubmittedGfxTracker::new();
+    assert_eq!(t.safe_gen(), u64::MAX);
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_pre_swap_list_holds_swap_gen() {
+    let swap_gen = 2;
+    let mut t = UnsubmittedGfxTracker::new();
+    t.begin((7, 1), 1);
+    t.begin((8, 1), 2);
+    assert_eq!(t.safe_gen(), 1);
+    assert!(t.safe_gen() < swap_gen);
+    t.remove((7, 1));
+    assert_eq!(t.safe_gen(), 2);
+    assert!(swap_gen <= t.safe_gen());
+    t.remove((8, 1));
+    assert_eq!(t.safe_gen(), u64::MAX);
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_rebegin_updates_generation() {
+    let mut t = UnsubmittedGfxTracker::new();
+    t.begin((3, 1), 1);
+    t.begin((4, 1), 5);
+    assert_eq!(t.safe_gen(), 1);
+    t.begin((3, 1), 6);
+    assert_eq!(t.safe_gen(), 5);
+    t.remove((99, 1));
+    assert_eq!(t.safe_gen(), 5);
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_stale_generation_cannot_remove_reused_slot() {
+    let mut t = UnsubmittedGfxTracker::new();
+    t.begin((5, 1), 1);
+    t.begin((5, 2), 2);
+    t.remove((5, 1));
+    assert_eq!(t.safe_gen(), 2);
+    t.remove((5, 2));
+    assert_eq!(t.safe_gen(), u64::MAX);
 }

@@ -1,12 +1,14 @@
 use ash::vk;
+use ash::vk::Handle as _;
 use larp_gpu_abi::{
     BlendDesc, DxgiFormat, GraphicsPipelineDesc, IndexStripCut, PrimitiveTopologyType,
     RasterizerDesc, RenderTargetBlendDesc, ShaderBytecode, ShaderStage,
 };
 
-use super::lto::{install_lto, lto_worker_count, try_claim};
+use super::lto::{RetiredLtoQueue, install_lto, lto_worker_count, try_claim};
+use super::helpers::{all_flags_retain_lto, parse_trim_libs_env};
 use super::{
-    CacheMode, CompileScope, DynamicGraphicsState, FxHashMap, LTO_DONE, LTO_INELIGIBLE,
+    CacheMode, Pinnable, CompileScope, DynamicGraphicsState, FxHashMap, LTO_DONE, LTO_INELIGIBLE,
     LTO_PENDING, LTO_QUEUED, PipelineEntry, PipelineId, SingleFlightCache, compile_limit,
     create_flags_for, d3d12_polygon_mode, default_compile_limit, desc_create_flags_for,
     frag_out_key, frag_shader_key, gpl_lib_flags, in_memory_cache_policy,
@@ -15,7 +17,7 @@ use super::{
     should_skip_cache_shrink, spirv_requires_sample_shading, vk_cache_header_valid, vk_err,
 };
 use crate::device::Eds3Caps;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const fn mode(
@@ -225,18 +227,140 @@ fn pipeline_cache_descbuf_isolates_path_and_refuses_legacy_fallback() {
 
 #[test]
 fn in_memory_cache_policy_truth_table() {
-    assert!(in_memory_cache_policy(Some("1"), true, Some("1")));
-    assert!(in_memory_cache_policy(Some(" 1 "), true, None));
-    assert!(!in_memory_cache_policy(Some("0"), false, None));
-    assert!(!in_memory_cache_policy(Some(" 0 "), false, Some("0")));
-    assert!(!in_memory_cache_policy(None, true, None));
-    assert!(!in_memory_cache_policy(None, true, Some("1")));
-    assert!(in_memory_cache_policy(None, true, Some(" 0 ")));
-    assert!(in_memory_cache_policy(None, false, None));
-    assert!(in_memory_cache_policy(None, false, Some("1")));
-    assert!(in_memory_cache_policy(None, false, Some("0")));
-    assert!(!in_memory_cache_policy(Some("yes"), true, None));
-    assert!(in_memory_cache_policy(Some("yes"), false, None));
+    let nv = vk::DriverId::NVIDIA_PROPRIETARY;
+    let radv = vk::DriverId::MESA_RADV;
+    let other = vk::DriverId::MESA_LLVMPIPE;
+    assert!(in_memory_cache_policy(Some("1"), nv, Some("1"), None));
+    assert!(in_memory_cache_policy(Some(" 1 "), radv, None, None));
+    assert!(!in_memory_cache_policy(Some("0"), other, None, None));
+    assert!(!in_memory_cache_policy(Some(" 0 "), other, Some("0"), Some("1")));
+    assert!(!in_memory_cache_policy(None, nv, None, None));
+    assert!(!in_memory_cache_policy(None, nv, Some("1"), None));
+    assert!(in_memory_cache_policy(None, nv, Some(" 0 "), None));
+    assert!(in_memory_cache_policy(None, other, None, None));
+    assert!(in_memory_cache_policy(None, other, Some("1"), None));
+    assert!(in_memory_cache_policy(None, other, Some("0"), Some("0")));
+    assert!(!in_memory_cache_policy(Some("yes"), nv, None, None));
+    assert!(in_memory_cache_policy(Some("yes"), other, None, None));
+}
+
+#[test]
+fn in_memory_cache_policy_radv_follows_mesa_disk_cache() {
+    let radv = vk::DriverId::MESA_RADV;
+    assert!(!in_memory_cache_policy(None, radv, None, None));
+    assert!(!in_memory_cache_policy(None, radv, Some("0"), Some("0")));
+    assert!(!in_memory_cache_policy(None, radv, None, Some("")));
+    assert!(in_memory_cache_policy(None, radv, None, Some("1")));
+    assert!(in_memory_cache_policy(None, radv, None, Some(" 1 ")));
+    assert!(in_memory_cache_policy(None, radv, None, Some("true")));
+    assert!(in_memory_cache_policy(None, radv, None, Some("TRUE")));
+    assert!(in_memory_cache_policy(Some("1"), radv, None, None));
+    assert!(!in_memory_cache_policy(Some("0"), radv, None, Some("1")));
+}
+
+#[test]
+fn in_memory_cache_policy_mesa_disable_values_and_driver_scope() {
+    let radv = vk::DriverId::MESA_RADV;
+    for off in [None, Some("0"), Some("false"), Some("FALSE"), Some("yes"), Some("")] {
+        assert!(!in_memory_cache_policy(None, radv, None, off), "{off:?}");
+    }
+    for on in [Some("1"), Some("true"), Some("TRUE"), Some(" true "), Some(" 1 ")] {
+        assert!(in_memory_cache_policy(None, radv, None, on), "{on:?}");
+    }
+    for mesa in [None, Some("0"), Some("1"), Some("true")] {
+        assert!(in_memory_cache_policy(Some("1"), radv, None, mesa), "{mesa:?}");
+        assert!(!in_memory_cache_policy(Some("0"), radv, None, mesa), "{mesa:?}");
+        assert!(!in_memory_cache_policy(None, vk::DriverId::NVIDIA_PROPRIETARY, None, mesa));
+        for other in [
+            vk::DriverId::MESA_LLVMPIPE,
+            vk::DriverId::AMD_PROPRIETARY,
+            vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        ] {
+            assert!(in_memory_cache_policy(None, other, None, mesa), "{other:?} {mesa:?}");
+        }
+    }
+}
+
+struct Dummy(AtomicBool);
+
+impl Pinnable for Dummy {
+    fn is_pinned(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+#[test]
+fn retain_shared_or_pinned_evicts_only_unpinned_unshared() {
+    let cache = SingleFlightCache::<u32, Arc<Dummy>>::new();
+    let mut held = Vec::new();
+    for k in 0..4u32 {
+        let v = cache
+            .get_or_try_init(k, || Ok::<_, ()>(Arc::new(Dummy(AtomicBool::new(k == 1)))))
+            .unwrap();
+        if k >= 2 {
+            held.push(v);
+        }
+    }
+    assert_eq!(cache.retain_shared_or_pinned(), (1, 3));
+    assert_eq!(cache.len(), 3);
+    held.pop();
+    assert_eq!(cache.retain_shared_or_pinned(), (1, 2));
+    assert_eq!(cache.retain_shared_or_pinned(), (0, 2));
+    held.clear();
+    assert_eq!(cache.retain_shared_or_pinned(), (1, 1));
+}
+
+#[test]
+fn retain_shared_or_pinned_drops_evicted_outside_write_lock() {
+    struct Probe(Arc<SingleFlightCache<u32, Arc<Probe>>>, Arc<AtomicBool>);
+    impl Pinnable for Probe {
+        fn is_pinned(&self) -> bool {
+            false
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let free = self.0.ready.try_write().is_ok();
+            self.1.store(free, Ordering::Release);
+        }
+    }
+    let cache = Arc::new(SingleFlightCache::<u32, Arc<Probe>>::new());
+    let lock_free_at_drop = Arc::new(AtomicBool::new(false));
+    let probe = Arc::new(Probe(Arc::clone(&cache), Arc::clone(&lock_free_at_drop)));
+    cache.get_or_try_init(0, || Ok::<_, ()>(probe)).unwrap();
+    assert_eq!(cache.retain_shared_or_pinned(), (1, 0));
+    assert!(lock_free_at_drop.load(Ordering::Acquire));
+}
+
+#[test]
+fn all_flags_retain_lto_requires_nonempty_and_all_true() {
+    assert!(!all_flags_retain_lto([]));
+    assert!(!all_flags_retain_lto([false]));
+    assert!(!all_flags_retain_lto([true, false, true]));
+    assert!(all_flags_retain_lto([true]));
+    assert!(all_flags_retain_lto([true, true, true, true]));
+}
+
+#[test]
+fn parse_trim_libs_env_is_default_on() {
+    for on in [None, Some(""), Some("1"), Some("yes"), Some(" on ")] {
+        assert!(parse_trim_libs_env(on), "{on:?}");
+    }
+    for off in [Some("0"), Some(" 0 "), Some("false"), Some("OFF"), Some("No")] {
+        assert!(!parse_trim_libs_env(off), "{off:?}");
+    }
+}
+
+#[test]
+fn retains_lto_splits_every_library_key() {
+    let r = RasterizerDesc::default();
+    assert_ne!(
+        pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9, false),
+        pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9, true)
+    );
+    let d = base_desc();
+    assert_ne!(frag_shader_key(&d, 7, false), frag_shader_key(&d, 7, true));
+    assert_ne!(frag_out_key(&d, false), frag_out_key(&d, true));
 }
 
 #[test]
@@ -488,9 +612,9 @@ fn spirv_sample_shading_stops_at_first_function_and_rejects_malformed() {
 #[test]
 fn pre_rast_key_normalizes_zero_subgroup() {
     let r = RasterizerDesc::default();
-    let a = pre_rast_key(1, Some(0), false, None, &r, EDS3_NONE, 9);
-    let b = pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9);
-    let c = pre_rast_key(1, Some(32), false, None, &r, EDS3_NONE, 9);
+    let a = pre_rast_key(1, Some(0), false, None, &r, EDS3_NONE, 9, false);
+    let b = pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9, false);
+    let c = pre_rast_key(1, Some(32), false, None, &r, EDS3_NONE, 9, false);
     assert_eq!(a, b);
     assert_eq!(c.stage0_subgroup, Some(32));
     assert_ne!(b, c);
@@ -500,7 +624,7 @@ fn pre_rast_key_normalizes_zero_subgroup() {
 fn pre_rast_key_eds3_strips_dynamic_rasterizer_state() {
     let solid = RasterizerDesc { fill_mode: 3, depth_clip_enable: 1, ..Default::default() };
     let wire = RasterizerDesc { fill_mode: 2, depth_clip_enable: 0, ..Default::default() };
-    let key = |r: &RasterizerDesc, e| pre_rast_key(1, None, false, None, r, e, 9);
+    let key = |r: &RasterizerDesc, e| pre_rast_key(1, None, false, None, r, e, 9, false);
 
     assert_ne!(key(&solid, EDS3_NONE), key(&wire, EDS3_NONE));
     assert_eq!(key(&solid, EDS3_ALL), key(&wire, EDS3_ALL));
@@ -523,10 +647,10 @@ fn frag_shader_key_without_sample_shading_ignores_ms_and_dsv() {
     b.sample_desc.count = 4;
     b.sample_mask = 0x5;
     b.blend.alpha_to_coverage_enable = 1;
-    let ka = frag_shader_key(&a, 7);
-    assert_eq!(ka, frag_shader_key(&b, 7));
+    let ka = frag_shader_key(&a, 7, false);
+    assert_eq!(ka, frag_shader_key(&b, 7, false));
     assert_eq!(ka.ms, None);
-    assert_ne!(ka, frag_shader_key(&a, 8));
+    assert_ne!(ka, frag_shader_key(&a, 8, false));
 }
 
 #[test]
@@ -540,20 +664,20 @@ fn frag_shader_key_with_sample_shading_keys_ms_but_not_dsv() {
         let a = ps_desc(bytes.clone());
         let mut dsv = a.clone();
         dsv.dsv_format = DxgiFormat::D32_FLOAT;
-        assert_eq!(frag_shader_key(&a, 7), frag_shader_key(&dsv, 7));
-        assert!(frag_shader_key(&a, 7).ms.is_some());
+        assert_eq!(frag_shader_key(&a, 7, false), frag_shader_key(&dsv, 7, false));
+        assert!(frag_shader_key(&a, 7, false).ms.is_some());
 
         let mut count = a.clone();
         count.sample_desc.count = 4;
-        assert_ne!(frag_shader_key(&a, 7), frag_shader_key(&count, 7));
+        assert_ne!(frag_shader_key(&a, 7, false), frag_shader_key(&count, 7, false));
 
         let mut mask = count.clone();
         mask.sample_mask = 0x3;
-        assert_ne!(frag_shader_key(&count, 7), frag_shader_key(&mask, 7));
+        assert_ne!(frag_shader_key(&count, 7, false), frag_shader_key(&mask, 7, false));
 
         let mut a2c = a.clone();
         a2c.blend.alpha_to_coverage_enable = 1;
-        assert_ne!(frag_shader_key(&a, 7), frag_shader_key(&a2c, 7));
+        assert_ne!(frag_shader_key(&a, 7, false), frag_shader_key(&a2c, 7, false));
     }
 }
 
@@ -561,10 +685,10 @@ fn frag_shader_key_with_sample_shading_keys_ms_but_not_dsv() {
 fn frag_shader_key_normalizes_subgroup_and_no_ps() {
     let mut d = ps_desc(plain_ps_bytes());
     d.ps.as_mut().unwrap().required_subgroup_size = Some(0);
-    assert_eq!(frag_shader_key(&d, 1).ps_subgroup, None);
+    assert_eq!(frag_shader_key(&d, 1, false).ps_subgroup, None);
     d.ps.as_mut().unwrap().required_subgroup_size = Some(64);
-    assert_eq!(frag_shader_key(&d, 1).ps_subgroup, Some(64));
-    let none = frag_shader_key(&base_desc(), 1);
+    assert_eq!(frag_shader_key(&d, 1, false).ps_subgroup, Some(64));
+    let none = frag_shader_key(&base_desc(), 1, false);
     assert_eq!((none.ps_hash, none.ps_subgroup, none.ms), (None, None, None));
 }
 
@@ -605,8 +729,8 @@ fn frag_out_key_ignores_state_above_num_rts() {
     let mut a_indep = a.clone();
     a_indep.blend.independent_blend_enable = 1;
     a_indep.blend.render_target[1] = rt_blend();
-    assert_eq!(frag_out_key(&a_indep), frag_out_key(&b));
-    let k = frag_out_key(&b);
+    assert_eq!(frag_out_key(&a_indep, false), frag_out_key(&b, false));
+    let k = frag_out_key(&b, false);
     assert_eq!(k.num_rts, 2);
     assert_eq!(k.color_formats[2], DxgiFormat::UNKNOWN);
     assert_eq!(k.blend.render_target[2], RenderTargetBlendDesc::default());
@@ -618,16 +742,16 @@ fn frag_out_key_non_independent_blend_expands_rt0() {
     let mut garbage = a.clone();
     garbage.blend.render_target[1].src_blend = 9;
     garbage.blend.render_target[2].blend_enable = 0;
-    assert_eq!(frag_out_key(&a), frag_out_key(&garbage));
+    assert_eq!(frag_out_key(&a, false), frag_out_key(&garbage, false));
 
     let mut indep = a.clone();
     indep.blend.independent_blend_enable = 1;
     indep.blend.render_target[1] = rt_blend();
     indep.blend.render_target[2] = rt_blend();
-    assert_eq!(frag_out_key(&a), frag_out_key(&indep));
+    assert_eq!(frag_out_key(&a, false), frag_out_key(&indep, false));
 
     indep.blend.render_target[2].dest_blend = 2;
-    assert_ne!(frag_out_key(&a), frag_out_key(&indep));
+    assert_ne!(frag_out_key(&a, false), frag_out_key(&indep, false));
 }
 
 #[test]
@@ -641,18 +765,18 @@ fn frag_out_key_blend_factors_ignored_when_disabled_and_write_mask_masked() {
     b.blend.render_target[0].src_blend_alpha = 4;
     b.blend.render_target[0].dest_blend_alpha = 7;
     b.blend.render_target[0].blend_op_alpha = 3;
-    assert_eq!(frag_out_key(&a), frag_out_key(&b));
+    assert_eq!(frag_out_key(&a, false), frag_out_key(&b, false));
 
     let mut enabled = a.clone();
     enabled.blend.render_target[0].blend_enable = 7;
-    assert_eq!(frag_out_key(&enabled).blend.render_target[0].blend_enable, 1);
-    assert_ne!(frag_out_key(&a), frag_out_key(&enabled));
+    assert_eq!(frag_out_key(&enabled, false).blend.render_target[0].blend_enable, 1);
+    assert_ne!(frag_out_key(&a, false), frag_out_key(&enabled, false));
 
     let mut hi = out_desc(1);
     hi.blend.render_target[0].render_target_write_mask = 0xFF;
-    assert_eq!(frag_out_key(&hi), frag_out_key(&out_desc(1)));
+    assert_eq!(frag_out_key(&hi, false), frag_out_key(&out_desc(1), false));
     hi.blend.render_target[0].render_target_write_mask = 0xA;
-    assert_ne!(frag_out_key(&hi), frag_out_key(&out_desc(1)));
+    assert_ne!(frag_out_key(&hi, false), frag_out_key(&out_desc(1), false));
 }
 
 #[test]
@@ -662,15 +786,15 @@ fn frag_out_key_logic_op_only_counts_when_enabled_on_rt0() {
     disabled.blend.render_target[0].logic_op = 6;
     disabled.blend.render_target[1].logic_op_enable = 1;
     disabled.blend.render_target[1].logic_op = 3;
-    assert_eq!(frag_out_key(&a), frag_out_key(&disabled));
+    assert_eq!(frag_out_key(&a, false), frag_out_key(&disabled, false));
 
     let mut on = a.clone();
     on.blend.render_target[0].logic_op_enable = 1;
     on.blend.render_target[0].logic_op = 6;
-    assert_ne!(frag_out_key(&a), frag_out_key(&on));
+    assert_ne!(frag_out_key(&a, false), frag_out_key(&on, false));
     let mut on_other = on.clone();
     on_other.blend.render_target[0].logic_op = 7;
-    assert_ne!(frag_out_key(&on), frag_out_key(&on_other));
+    assert_ne!(frag_out_key(&on, false), frag_out_key(&on_other, false));
 }
 
 #[test]
@@ -678,23 +802,23 @@ fn frag_out_key_dsv_ms_and_a2c() {
     let a = out_desc(1);
     let mut invalid_dsv = a.clone();
     invalid_dsv.dsv_format = DxgiFormat::R8G8B8A8_UNORM;
-    assert_eq!(frag_out_key(&a), frag_out_key(&invalid_dsv));
+    assert_eq!(frag_out_key(&a, false), frag_out_key(&invalid_dsv, false));
     let mut dsv = a.clone();
     dsv.dsv_format = DxgiFormat::D32_FLOAT;
-    assert_eq!(frag_out_key(&dsv).dsv_format, DxgiFormat::D32_FLOAT);
-    assert_ne!(frag_out_key(&a), frag_out_key(&dsv));
+    assert_eq!(frag_out_key(&dsv, false).dsv_format, DxgiFormat::D32_FLOAT);
+    assert_ne!(frag_out_key(&a, false), frag_out_key(&dsv, false));
 
     let mut a2c = a.clone();
     a2c.blend.alpha_to_coverage_enable = 1;
-    assert!(frag_out_key(&a2c).ms.alpha_to_coverage);
-    assert_eq!(frag_out_key(&a2c).blend.alpha_to_coverage_enable, 0);
-    assert_ne!(frag_out_key(&a), frag_out_key(&a2c));
+    assert!(frag_out_key(&a2c, false).ms.alpha_to_coverage);
+    assert_eq!(frag_out_key(&a2c, false).blend.alpha_to_coverage_enable, 0);
+    assert_ne!(frag_out_key(&a, false), frag_out_key(&a2c, false));
 
     let mut ms = a.clone();
     ms.sample_desc.count = 4;
     ms.sample_mask = 0xFFFF_FFF3;
-    assert_eq!(frag_out_key(&ms).ms.sample_mask, 0x3);
-    assert_ne!(frag_out_key(&a), frag_out_key(&ms));
+    assert_eq!(frag_out_key(&ms, false).ms.sample_mask, 0x3);
+    assert_ne!(frag_out_key(&a, false), frag_out_key(&ms, false));
 }
 
 #[test]
@@ -744,6 +868,27 @@ fn gpl_lib_and_lto_link_flags() {
 }
 
 #[test]
+fn gpl_lib_flags_retain_only_for_pinned_libraries() {
+    use vk::PipelineCreateFlags as F;
+    let pinned = gpl_lib_flags(false, false, true);
+    let unpinned = gpl_lib_flags(false, false, false);
+    assert!(pinned.contains(F::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT));
+    assert!(!unpinned.contains(F::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT));
+    assert_eq!(pinned & !F::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT, unpinned);
+}
+
+#[test]
+fn lto_skipped_when_any_of_four_libraries_lacks_retain() {
+    assert!(all_flags_retain_lto([true; 4]));
+    for missing in 0..4 {
+        let mut flags = [true; 4];
+        flags[missing] = false;
+        assert!(!all_flags_retain_lto(flags), "library {missing} lacks RETAIN");
+    }
+    assert!(!all_flags_retain_lto([false; 4]));
+}
+
+#[test]
 fn lto_claim_is_single_winner_from_pending_only() {
     let state = AtomicU8::new(LTO_PENDING);
     assert!(try_claim(&state));
@@ -771,19 +916,25 @@ fn install_lto_swaps_pipeline_and_retires_old() {
         dyn_state: None,
         owned: None,
         retired: Mutex::new(Vec::new()),
-        gpl_libs: Vec::<Arc<super::GplLib>>::new(),
+        gpl_libs: Mutex::new(Vec::<Arc<super::GplLib>>::new()),
         lto: AtomicU8::new(LTO_QUEUED),
     };
     let id = table.insert(make_pipeline_id, entry);
-    assert_eq!(install_lto(&table, id, 0x22), Ok(()));
+    let retired_lto = RetiredLtoQueue::new();
+    assert_eq!(install_lto(&table, id, 0x22, &retired_lto), Ok(()));
+    let swap_gen = retired_lto.current_gen();
+    assert_eq!(swap_gen, 1);
     table.with(id, pipeline_id_parts, |e| {
         assert_eq!(e.pipeline.load(Ordering::Acquire), 0x22);
         assert_eq!(e.lto.load(Ordering::Acquire), LTO_DONE);
-        let retired = e.retired.lock().unwrap();
-        assert_eq!(retired.len(), 1);
-        assert_eq!(ash::vk::Handle::as_raw(retired[0]), 0x11);
+        assert!(e.retired.lock().unwrap().is_empty());
+        assert!(e.gpl_libs.lock().unwrap().is_empty());
     })
     .expect("entry present");
+    assert!(retired_lto.drain_up_to(swap_gen - 1).is_empty());
+    assert_eq!(retired_lto.drain_up_to(swap_gen), vec![vk::Pipeline::from_raw(0x11)]);
     let stale = PipelineId::from_parts(id.index(), id.generation() + 1);
-    assert_eq!(install_lto(&table, stale, 0x33), Err(0x33));
+    assert_eq!(install_lto(&table, stale, 0x33, &retired_lto), Err(0x33));
+    assert_eq!(retired_lto.current_gen(), swap_gen);
+    assert!(retired_lto.drain_all().is_empty());
 }

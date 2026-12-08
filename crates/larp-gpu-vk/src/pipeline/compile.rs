@@ -34,11 +34,11 @@ impl PipelineManager {
             .create_frag_pipeline_layout(&desc.ps_schema.static_samplers)?;
         let mut libs = Vec::with_capacity(4);
         if !is_mesh {
-            libs.push(self.get_or_create_vi_lib(desc)?);
+            libs.push(self.get_or_create_vi_lib(desc, true)?);
         }
-        libs.push(self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh)?);
-        libs.push(self.get_or_create_frag_lib(desc, frag_layout)?);
-        libs.push(self.get_or_create_frag_out_lib(desc)?);
+        libs.push(self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh, true)?);
+        libs.push(self.get_or_create_frag_lib(desc, frag_layout, true)?);
+        libs.push(self.get_or_create_frag_out_lib(desc, true)?);
 
         let raw_libs: Vec<vk::Pipeline> = libs.iter().map(|l| l.pipeline).collect();
         let mut lib_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw_libs);
@@ -61,7 +61,12 @@ impl PipelineManager {
         Ok((vk_pipeline, libs))
     }
 
-    pub(super) fn get_or_create_vi_lib(&self, desc: &GraphicsPipelineDesc) -> BackendResult<Arc<GplLib>> {
+    pub(super) fn get_or_create_vi_lib(
+        &self,
+        desc: &GraphicsPipelineDesc,
+        pin: bool,
+    ) -> BackendResult<Arc<GplLib>> {
+        let retains_lto = self.device.gpl_lto && pin;
         let key = VertexInputKey {
             elements: desc
                 .input_layout
@@ -78,8 +83,10 @@ impl PipelineManager {
                 .collect(),
             topology_type: desc.topology_type,
             strip_cut: desc.strip_cut,
+            retains_lto,
         };
-        self.vi_libs.get_or_try_init(key, || {
+        let (topology_type, strip_cut) = (key.topology_type, key.strip_cut);
+        let lib = self.vi_libs.get_or_try_init(key, || {
             let (bindings, attrs, divisors) = build_vertex_input(&desc.input_layout);
             let mut div_info = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
                 .vertex_binding_divisors(&divisors);
@@ -89,8 +96,8 @@ impl PipelineManager {
             if !divisors.is_empty() && self.device.has_vertex_attr_divisor {
                 vi_state = vi_state.push_next(&mut div_info);
             }
-            let strip_cut = desc.strip_cut != IndexStripCut::Disabled;
-            let (ia_topo, ia_restart) = resolve_ia_topology(desc.topology_type, strip_cut);
+            let (ia_topo, ia_restart) =
+                resolve_ia_topology(topology_type, strip_cut != IndexStripCut::Disabled);
             let ia_state = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(ia_topo)
                 .primitive_restart_enable(ia_restart);
@@ -104,7 +111,7 @@ impl PipelineManager {
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(self.lib_create_flags())
+                .flags(self.lib_create_flags(pin))
                 .vertex_input_state(&vi_state)
                 .input_assembly_state(&ia_state)
                 .dynamic_state(&dyn_state)
@@ -118,11 +125,17 @@ impl PipelineManager {
                     .map_err(|(_, e)| vk_err("create vi gpl library", e))?[0]
             };
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn get_or_create_pre_rast_lib(
@@ -130,7 +143,9 @@ impl PipelineManager {
         desc: &GraphicsPipelineDesc,
         layout: vk::PipelineLayout,
         is_mesh: bool,
+        pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
+        let retains_lto = self.device.gpl_lto && pin;
         let stage0 = if is_mesh {
             desc.ms
                 .as_ref()
@@ -148,8 +163,9 @@ impl PipelineManager {
             &desc.rasterizer,
             self.device.eds3,
             layout.as_raw(),
+            retains_lto,
         );
-        self.pre_rast_libs.get_or_try_init(key, || {
+        let lib = self.pre_rast_libs.get_or_try_init(key, || {
             let (stage0_mod, wg_x) = create_shader_module_with_wg_x(&self.device, stage0)?;
             let gs_mod = match desc.gs.as_ref() {
                 Some(gs) => match create_shader_module(&self.device, gs) {
@@ -216,7 +232,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(self.lib_create_flags())
+                .flags(self.lib_create_flags(pin))
                 .stages(&stages)
                 .viewport_state(&vp_state)
                 .rasterization_state(&rast_state)
@@ -241,20 +257,28 @@ impl PipelineManager {
             }
             let created = res.map_err(|(_, e)| vk_err("create pre-rast gpl library", e))?[0];
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn get_or_create_frag_lib(
         &self,
         desc: &GraphicsPipelineDesc,
         layout: vk::PipelineLayout,
+        pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
-        let key = frag_shader_key(desc, layout.as_raw());
-        self.frag_libs.get_or_try_init(key, || {
+        let retains_lto = self.device.gpl_lto && pin;
+        let key = frag_shader_key(desc, layout.as_raw(), retains_lto);
+        let lib = self.frag_libs.get_or_try_init(key, || {
             let ps_mod = match desc.ps.as_ref() {
                 Some(ps) => Some(create_shader_module(&self.device, ps)?),
                 None => None,
@@ -309,7 +333,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
 
             let mut info = vk::GraphicsPipelineCreateInfo::default()
-                .flags(self.lib_create_flags())
+                .flags(self.lib_create_flags(pin))
                 .stages(&stages)
                 .depth_stencil_state(&ds_state)
                 .dynamic_state(&dyn_state)
@@ -337,19 +361,27 @@ impl PipelineManager {
             }
             let created = res.map_err(|(_, e)| vk_err("create frag gpl library", e))?[0];
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn get_or_create_frag_out_lib(
         &self,
         desc: &GraphicsPipelineDesc,
+        pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
-        let key = frag_out_key(desc);
-        self.frag_out_libs.get_or_try_init(key, || {
+        let retains_lto = self.device.gpl_lto && pin;
+        let key = frag_out_key(desc, retains_lto);
+        let lib = self.frag_out_libs.get_or_try_init(key, || {
             let num_rts = (key.num_rts as usize).min(8);
             let color_formats: Vec<vk::Format> = key.color_formats[..num_rts]
                 .iter()
@@ -371,7 +403,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(self.lib_create_flags())
+                .flags(self.lib_create_flags(pin))
                 .color_blend_state(&blend_state)
                 .multisample_state(&ms_state)
                 .dynamic_state(&dyn_state)
@@ -386,11 +418,17 @@ impl PipelineManager {
                     .map_err(|(_, e)| vk_err("create frag-out gpl library", e))?[0]
             };
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn create_monolithic_graphics_pipeline(

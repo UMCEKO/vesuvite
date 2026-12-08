@@ -284,7 +284,7 @@ pub(super) struct PipelineEntry {
     pub(super) dyn_state: Option<DynamicGraphicsState>,
     pub(super) owned: Option<Arc<GplLib>>,
     pub(super) retired: Mutex<Vec<vk::Pipeline>>,
-    pub(super) gpl_libs: Vec<Arc<GplLib>>,
+    pub(super) gpl_libs: Mutex<Vec<Arc<GplLib>>>,
     pub(super) lto: AtomicU8,
 }
 
@@ -300,6 +300,7 @@ struct VertexInputKey {
     elements: Vec<(u32, u32, u32, u32, u32)>,
     topology_type: PrimitiveTopologyType,
     strip_cut: IndexStripCut,
+    retains_lto: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -316,6 +317,7 @@ pub(super) struct PreRastKey {
     pub(super) gs_hash: Option<u64>,
     pub(super) rasterizer: RasterizerKey,
     pub(super) layout_raw: u64,
+    pub(super) retains_lto: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -331,6 +333,7 @@ pub(super) struct FragShaderKey {
     pub(super) ps_subgroup: Option<u32>,
     pub(super) ms: Option<MsKey>,
     pub(super) layout_raw: u64,
+    pub(super) retains_lto: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -340,6 +343,7 @@ pub(super) struct FragOutputKey {
     pub(super) dsv_format: DxgiFormat,
     pub(super) blend: BlendDesc,
     pub(super) ms: MsKey,
+    pub(super) retains_lto: bool,
 }
 
 #[derive(Default)]
@@ -529,9 +533,65 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> SingleFlightCache<K, V> {
     }
 }
 
+pub(super) trait Pinnable {
+    fn is_pinned(&self) -> bool;
+}
+
+impl<K: Eq + std::hash::Hash + Clone, T: Pinnable> SingleFlightCache<K, Arc<T>> {
+    pub(super) fn retain_shared_or_pinned(&self) -> (usize, usize) {
+        let mut ready = self.ready.write().unwrap_or_else(|e| e.into_inner());
+        let mut evicted: Vec<Arc<T>> = Vec::new();
+        ready.retain(|_, v| {
+            if !v.is_pinned() && Arc::strong_count(v) == 1 {
+                evicted.push(Arc::clone(v));
+                false
+            } else {
+                true
+            }
+        });
+        let remaining = ready.len();
+        drop(ready);
+        let n = evicted.len();
+        drop(evicted);
+        (n, remaining)
+    }
+}
+
 pub(super) struct GplLib {
     pub(super) device: Arc<VkDevice>,
     pub(super) pipeline: vk::Pipeline,
+    pub(super) pinned: AtomicBool,
+    pub(super) retains_lto: bool,
+}
+
+impl GplLib {
+    pub(super) fn new(
+        device: Arc<VkDevice>,
+        pipeline: vk::Pipeline,
+        pinned: bool,
+        retains_lto: bool,
+    ) -> Self {
+        Self {
+            device,
+            pipeline,
+            pinned: AtomicBool::new(pinned),
+            retains_lto,
+        }
+    }
+
+    pub(super) fn pin(&self) {
+        self.pinned.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_pinned(&self) -> bool {
+        self.pinned.load(Ordering::Acquire)
+    }
+}
+
+impl Pinnable for GplLib {
+    fn is_pinned(&self) -> bool {
+        GplLib::is_pinned(self)
+    }
 }
 
 impl Drop for GplLib {
@@ -559,6 +619,7 @@ pub struct PipelineManager {
     pipelines: Arc<HandleTable<PipelineEntry>>,
     stats: Arc<PipelineStats>,
     lto: lto::LtoWorker,
+    retired_lto: Arc<lto::RetiredLtoQueue>,
     smi: smi::SmiCache,
     debug_names: RwLock<FxHashMap<u32, String>>,
     cmd_sigs: HandleTable<CmdSigInfo>,
@@ -569,16 +630,28 @@ pub struct PipelineManager {
     frag_out_libs: SingleFlightCache<FragOutputKey, Arc<GplLib>>,
 }
 
-// Skip VkPipelineCache on NVIDIA proprietary when GLCache is active (lobomfz/PengVIn#1210, Smimo).
+fn mesa_cache_disabled(val: Option<&str>) -> bool {
+    val.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+// Skip VkPipelineCache when the driver's own disk cache is active: NVIDIA GLCache (lobomfz/PengVIn#1210, Smimo) or Mesa RADV.
 pub(super) fn in_memory_cache_policy(
     larp_env: Option<&str>,
-    nvidia_proprietary: bool,
+    driver_id: vk::DriverId,
     gl_disk_cache: Option<&str>,
+    mesa_cache_disable: Option<&str>,
 ) -> bool {
     match larp_env.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => !(nvidia_proprietary && gl_disk_cache.map(str::trim) != Some("0")),
+        _ => {
+            let nvidia_glcache = driver_id == vk::DriverId::NVIDIA_PROPRIETARY
+                && gl_disk_cache.map(str::trim) != Some("0");
+            let radv_disk_cache =
+                driver_id == vk::DriverId::MESA_RADV && !mesa_cache_disabled(mesa_cache_disable);
+            !(nvidia_glcache || radv_disk_cache)
+        }
     }
 }
 
@@ -636,12 +709,20 @@ impl PipelineManager {
         apply_probe_flag(desc_create_flags(&self.device), probe_active())
     }
 
-    pub(super) fn lib_create_flags(&self) -> vk::PipelineCreateFlags {
+    pub(super) fn lib_create_flags(&self, pin: bool) -> vk::PipelineCreateFlags {
         gpl_lib_flags(
             self.device.uses_descriptor_buffer(),
             probe_active(),
-            self.device.gpl_lto,
+            self.device.gpl_lto && pin,
         )
+    }
+
+    pub fn lto_record_gen(&self) -> u64 {
+        self.retired_lto.current_gen()
+    }
+
+    pub fn drain_retired_lto_up_to(&self, safe_gen: u64) -> Vec<vk::Pipeline> {
+        self.retired_lto.drain_up_to(safe_gen)
     }
 
     pub(super) fn log_pipeline_stats(&self, reason: &'static str) {
@@ -681,6 +762,11 @@ impl PipelineManager {
 impl Drop for PipelineManager {
     fn drop(&mut self) {
         self.lto.shutdown();
+        for pipe in self.retired_lto.drain_all() {
+            unsafe {
+                self.device.raw.destroy_pipeline(pipe, None);
+            }
+        }
         self.log_pipeline_stats("shutdown");
         self.cache_load.join();
         self.pipeline_cache_flush();
