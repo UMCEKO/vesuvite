@@ -266,10 +266,11 @@ fn create_shader_module(raw: &ash::Device, bytes: &[u8]) -> BackendResult<vk::Sh
 }
 
 fn create_bda_compute_pass(
-    raw: &ash::Device,
+    device: &VkDevice,
     spv: &[u8],
     push_size: u32,
 ) -> BackendResult<ComputePass> {
+    let raw = &device.raw;
     let module = create_shader_module(raw, spv)?;
     let range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -283,7 +284,14 @@ fn create_bda_compute_pass(
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(ENTRY_MAIN);
+    // No set layouts, yet descriptor-buffer offsets stay bound at set 0 during dispatch; flag satisfies VUID-vkCmdDispatch-None-08117.
+    let desc_flags = if device.uses_descriptor_buffer() {
+        vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+    } else {
+        vk::PipelineCreateFlags::empty()
+    };
     let pipe_info = vk::ComputePipelineCreateInfo::default()
+        .flags(desc_flags)
         .stage(stage)
         .layout(layout);
     let result = unsafe {

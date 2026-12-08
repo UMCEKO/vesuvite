@@ -13,10 +13,11 @@ pub(super) fn create_null_resources(resources: &ResourceStore) -> BackendResult<
             std::ptr::write_bytes(ptr, 0, NULL_BUFFER_SIZE as usize);
         }
     }
-    let buffer = resources
+    let buffer_entry = resources
         .get_buffer(buffer_id)
-        .ok_or(BackendError::InvalidHandle("buffer"))?
-        .buffer;
+        .ok_or(BackendError::InvalidHandle("buffer"))?;
+    let buffer = buffer_entry.buffer;
+    let buffer_va = buffer_entry.gpu_va;
     let buffer_view = match resources.get_or_create_buffer_view(
         buffer_id,
         vk::Format::R32_UINT,
@@ -72,6 +73,7 @@ pub(super) fn create_null_resources(resources: &ResourceStore) -> BackendResult<
     Ok(NullResources {
         buffer_id,
         buffer,
+        buffer_va,
         buffer_view,
         image_id,
         image_view,
@@ -415,12 +417,44 @@ pub(super) fn clamp_frame_set_count(
     req.min(budget_sets.max(1))
 }
 
-pub(super) fn collect_dirty_copies(
-    dirty: &mut Vec<u32>,
-    dirty_mask: &mut [u8],
+// Per-binding descriptor counts of set0, indexed by binding number.
+pub(super) fn set0_binding_counts(
+    view_slots: u32,
+    sampler_slots: u32,
+    tlas_count: u32,
+) -> [u32; SET0_BINDING_COUNT] {
+    let mut counts = [view_slots; SET0_BINDING_COUNT];
+    counts[BIND_SAMPLER_HEAP as usize] = sampler_slots;
+    counts[BIND_TLAS as usize] = tlas_count;
+    counts
+}
+
+pub(super) fn region_binds(regions: u32) -> Box<[Set0Bind]> {
+    (0..regions)
+        .map(|r| Set0Bind::Region(u8::try_from(r).expect("set0 region index fits u8")))
+        .collect()
+}
+
+pub(super) fn run_copy(
     src_set: vk::DescriptorSet,
     dst_set: vk::DescriptorSet,
-    out: &mut Vec<vk::CopyDescriptorSet<'static>>,
+    (binding, start, len): (u32, u32, u32),
+) -> vk::CopyDescriptorSet<'static> {
+    vk::CopyDescriptorSet::default()
+        .src_set(src_set)
+        .src_binding(binding)
+        .src_array_element(start)
+        .dst_set(dst_set)
+        .dst_binding(binding)
+        .dst_array_element(start)
+        .descriptor_count(len)
+}
+
+// Drains the dirty list into merged `(binding, start, len)` runs and returns the descriptor total.
+pub(super) fn collect_dirty_runs(
+    dirty: &mut Vec<u32>,
+    dirty_mask: &mut [u8],
+    out: &mut Vec<(u32, u32, u32)>,
 ) -> u64 {
     out.clear();
     if dirty.is_empty() {
@@ -432,23 +466,11 @@ pub(super) fn collect_dirty_copies(
     let mut run_len = [0u32; SET0_BINDING_COUNT];
     let mut open_mask = 0u8;
     let mut total_descs = 0u64;
-    let push_run = |out: &mut Vec<vk::CopyDescriptorSet<'static>>,
-                    total: &mut u64,
-                    binding: usize,
-                    start: u32,
-                    len: u32| {
-        out.push(
-            vk::CopyDescriptorSet::default()
-                .src_set(src_set)
-                .src_binding(binding as u32)
-                .src_array_element(start)
-                .dst_set(dst_set)
-                .dst_binding(binding as u32)
-                .dst_array_element(start)
-                .descriptor_count(len),
-        );
-        *total += u64::from(len);
-    };
+    let push_run =
+        |out: &mut Vec<(u32, u32, u32)>, total: &mut u64, binding: usize, start: u32, len: u32| {
+            out.push((binding as u32, start, len));
+            *total += u64::from(len);
+        };
     for &elem in dirty.iter() {
         let idx = elem as usize;
         let Some(cell) = dirty_mask.get_mut(idx) else {

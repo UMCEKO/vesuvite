@@ -44,6 +44,120 @@ impl Default for PhysicalDeviceMaintenance8FeaturesKHR {
 unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDeviceMaintenance8FeaturesKHR {}
 unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDeviceMaintenance8FeaturesKHR {}
 
+pub use helpers::parse_desc_buffer_env;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescSizes {
+    pub sampler: usize,
+    pub sampled_image: usize,
+    pub storage_image: usize,
+    pub uniform_texel: usize,
+    pub storage_texel: usize,
+    pub storage_buffer: usize,
+    pub accel: usize,
+}
+
+// Descriptor byte sizes; the robust_* variants apply when robustBufferAccess is enabled.
+pub fn desc_sizes_from_props(
+    props: &vk::PhysicalDeviceDescriptorBufferPropertiesEXT,
+    robust: bool,
+) -> DescSizes {
+    let pick = |plain: usize, robust_size: usize| if robust { robust_size } else { plain };
+    DescSizes {
+        sampler: props.sampler_descriptor_size,
+        sampled_image: props.sampled_image_descriptor_size,
+        storage_image: props.storage_image_descriptor_size,
+        uniform_texel: pick(
+            props.uniform_texel_buffer_descriptor_size,
+            props.robust_uniform_texel_buffer_descriptor_size,
+        ),
+        storage_texel: pick(
+            props.storage_texel_buffer_descriptor_size,
+            props.robust_storage_texel_buffer_descriptor_size,
+        ),
+        storage_buffer: pick(
+            props.storage_buffer_descriptor_size,
+            props.robust_storage_buffer_descriptor_size,
+        ),
+        accel: props.acceleration_structure_descriptor_size,
+    }
+}
+
+// Smallest non-zero value of `base` and `limits`; zero means "not reported", and 0 comes back when nothing is reported.
+pub(crate) fn min_nonzero_limit(base: u32, limits: &[u32]) -> u32 {
+    std::iter::once(base)
+        .chain(limits.iter().copied())
+        .filter(|&l| l > 0)
+        .min()
+        .unwrap_or(0)
+}
+
+pub(crate) fn desc_buffer_status(
+    want: bool,
+    has_extension: bool,
+    has_feature: bool,
+) -> &'static str {
+    match (want, has_extension, has_feature) {
+        (false, ..) => "off(LARP_VK_DESC_BUFFER not enabled)",
+        (true, false, _) => "off(VK_EXT_descriptor_buffer missing)",
+        (true, true, false) => "off(descriptorBuffer feature unsupported)",
+        (true, true, true) => "on",
+    }
+}
+
+pub struct DescBufferCaps {
+    pub ext: ash::ext::descriptor_buffer::Device,
+    pub offset_alignment: u64,
+    pub max_resource_range: u64,
+    pub max_sampler_range: u64,
+    pub resource_space: u64,
+    pub sampler_space: u64,
+    pub combined_space: u64,
+    pub max_bindings: u32,
+    pub max_embedded_sampler_bindings: u32,
+    pub max_embedded_samplers: u32,
+    pub sizes: DescSizes,
+}
+
+impl DescBufferCaps {
+    pub(crate) fn from_props(
+        ext: ash::ext::descriptor_buffer::Device,
+        props: &vk::PhysicalDeviceDescriptorBufferPropertiesEXT,
+        robust: bool,
+    ) -> Self {
+        Self {
+            ext,
+            offset_alignment: props.descriptor_buffer_offset_alignment,
+            max_resource_range: props.max_resource_descriptor_buffer_range,
+            max_sampler_range: props.max_sampler_descriptor_buffer_range,
+            resource_space: props.resource_descriptor_buffer_address_space_size,
+            sampler_space: props.sampler_descriptor_buffer_address_space_size,
+            combined_space: props.descriptor_buffer_address_space_size,
+            max_bindings: props.max_descriptor_buffer_bindings,
+            max_embedded_sampler_bindings: props.max_embedded_immutable_sampler_bindings,
+            max_embedded_samplers: props.max_embedded_immutable_samplers,
+            sizes: desc_sizes_from_props(props, robust),
+        }
+    }
+}
+
+// Non-UAB [sampled-image/2, storage-image/2, storage-buffer] caps; 0 means unreported.
+pub(crate) fn non_uab_view_limits(limits: &vk::PhysicalDeviceLimits) -> [u32; 3] {
+    [
+        limits
+            .max_per_stage_descriptor_sampled_images
+            .min(limits.max_descriptor_set_sampled_images)
+            / 2,
+        limits
+            .max_per_stage_descriptor_storage_images
+            .min(limits.max_descriptor_set_storage_images)
+            / 2,
+        limits
+            .max_per_stage_descriptor_storage_buffers
+            .min(limits.max_descriptor_set_storage_buffers),
+    ]
+}
+
 pub struct QueueSlot {
     pub family: u32,
     pub index: u32,
@@ -100,9 +214,16 @@ pub struct VkDevice {
     pub max_accel_descriptors: u32,
     pub max_sampler_descriptors: u32,
     pub max_update_after_bind_descriptors_in_all_pools: u32,
+    pub desc_buffer: Option<DescBufferCaps>,
     pub fences: HandleTable<vk::Semaphore>,
     pub diag: BreadcrumbTracker,
     pub busy_tracker: GpuBusyTracker,
+}
+
+impl VkDevice {
+    pub fn uses_descriptor_buffer(&self) -> bool {
+        self.desc_buffer.is_some()
+    }
 }
 
 impl Drop for VkDevice {

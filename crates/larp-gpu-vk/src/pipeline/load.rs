@@ -233,7 +233,7 @@ impl LoadJob {
             guard,
         } = self;
         let instance = &device.instance;
-        let maintenance8 = device.has_maintenance8;
+        let mode = CacheMode::of(&device);
 
         let read_start = Instant::now();
         let (_, mapped) = load_initial_pipeline_cache(
@@ -241,7 +241,7 @@ impl LoadJob {
             instance.vendor_id,
             instance.device_id,
             &instance.pipeline_cache_uuid,
-            maintenance8,
+            mode,
         );
         let read_ms = elapsed_ms(read_start);
         let loaded = mapped.as_ref().map_or(0, |m| m.len());
@@ -277,7 +277,8 @@ impl LoadJob {
                 tracing::info!(
                     path = %path.display(),
                     bytes = loaded,
-                    maintenance8,
+                    maintenance8 = mode.maintenance8,
+                    descriptor_buffer = mode.descriptor_buffer,
                     read_ms,
                     create_ms,
                     merge_ms,

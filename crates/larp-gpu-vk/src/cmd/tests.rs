@@ -1,9 +1,10 @@
 use ash::vk;
 use larp_gpu_abi::{BarrierAccess, BarrierSync, ResourceState};
 
+use super::state::{Set0BindPlan, other_bind_point_after_plan, set0_bind_plan};
 use super::{
-    is_maintenance8_depth_color_compatible, legacy_state_to_vk, legacy_uav_masks, map_access,
-    map_sync, mask_for_queue, parse_indirect_direct_env, post_image_copy_barrier,
+    Set0Bind, is_maintenance8_depth_color_compatible, legacy_state_to_vk, legacy_uav_masks,
+    map_access, map_sync, mask_for_queue, parse_indirect_direct_env, post_image_copy_barrier,
 };
 
 fn m8_both_ways(
@@ -271,4 +272,62 @@ fn maintenance8_rejects_depth_to_depth_and_wrong_aspects() {
     m8_both_ways(vk::Format::D24_UNORM_S8_UINT, stencil, vk::Format::R32_UINT, false);
     m8_both_ways(vk::Format::D24_UNORM_S8_UINT, depth, vk::Format::R8_UINT, false);
     m8_both_ways(vk::Format::D16_UNORM, stencil, vk::Format::R8_UINT, false);
+}
+
+fn plan(bind_buffers: bool, set_offsets_or_sets: bool) -> Set0BindPlan {
+    Set0BindPlan {
+        bind_buffers,
+        set_offsets_or_sets,
+    }
+}
+
+#[test]
+fn set0_bind_plan_table() {
+    use ash::vk::{DescriptorSet, Handle as _};
+    let set = Set0Bind::Set(DescriptorSet::from_raw(7));
+    let other_set = Set0Bind::Set(DescriptorSet::from_raw(8));
+    let (r0, r1) = (Set0Bind::Region(0), Set0Bind::Region(1));
+    let u = Set0Bind::Unbound;
+    // (bound, want, buffers_bound, force, expected)
+    let rows = [
+        // first descbuf bind binds buffers and sets offsets
+        (u, r0, false, false, plan(true, true)),
+        // same region with buffers bound is a no-op
+        (r0, r0, true, false, plan(false, false)),
+        // a different region only sets offsets
+        (r0, r1, true, false, plan(false, true)),
+        // after an invalidate (Unbound, buffers cleared) everything re-binds
+        (u, r0, false, false, plan(true, true)),
+        // the other bind point sees Unbound with buffers still bound: offsets only
+        (u, r0, true, false, plan(false, true)),
+        // force always sets offsets, never re-binds bound buffers
+        (r0, r0, true, true, plan(false, true)),
+        // classic never binds buffers
+        (u, set, false, false, plan(false, true)),
+        (set, set, false, false, plan(false, false)),
+        (set, other_set, false, false, plan(false, true)),
+        (set, set, false, true, plan(false, true)),
+        // an Unbound want has nothing to bind
+        (u, u, false, true, plan(false, false)),
+    ];
+    for (bound, want, buffers_bound, force, expected) in rows {
+        assert_eq!(
+            set0_bind_plan(bound, want, buffers_bound, force),
+            expected,
+            "bound={bound:?} want={want:?} buffers_bound={buffers_bound} force={force}"
+        );
+    }
+}
+
+#[test]
+fn set0_bind_plan_buffer_bind_resets_other_bind_point() {
+    let r0 = Set0Bind::Region(0);
+    let p = set0_bind_plan(Set0Bind::Unbound, r0, false, false);
+    assert!(p.bind_buffers && p.set_offsets_or_sets);
+    assert_eq!(other_bind_point_after_plan(p, r0), Set0Bind::Unbound);
+    // the other bind point then re-sets its offsets without re-binding buffers
+    let q = set0_bind_plan(Set0Bind::Unbound, r0, true, false);
+    assert_eq!(q, plan(false, true));
+    // without a buffer bind the other bind point keeps its state
+    assert_eq!(other_bind_point_after_plan(q, r0), r0);
 }

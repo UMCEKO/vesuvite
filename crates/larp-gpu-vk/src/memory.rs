@@ -249,7 +249,7 @@ fn detect_rebar_memory_type(mem_props: &vk::PhysicalDeviceMemoryProperties) -> O
     best.map(|(idx, size, _)| (idx, size))
 }
 
-fn select_memory_type_from_props(
+pub(crate) fn select_memory_type_from_props(
     mem_props: &vk::PhysicalDeviceMemoryProperties,
     rebar_mem_type: Option<u32>,
     type_bits: u32,

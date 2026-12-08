@@ -125,6 +125,17 @@ pub(super) fn parse_maint8_env(val: Option<&str>) -> bool {
         || t.eq_ignore_ascii_case("no"))
 }
 
+pub fn parse_desc_buffer_env(val: Option<&str>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    let t = v.trim();
+    t == "1"
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("yes")
+}
+
 pub(super) fn vk_err(op: &str, err: vk::Result) -> BackendError {
     match err {
         vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {

@@ -43,6 +43,7 @@ impl PipelineManager {
         let raw_libs: Vec<vk::Pipeline> = libs.iter().map(|l| l.pipeline).collect();
         let mut lib_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw_libs);
         let create_info = [vk::GraphicsPipelineCreateInfo::default()
+            .flags(desc_create_flags(&self.device))
             .layout(layout)
             .push_next(&mut lib_info)];
         let (_cache_guard, cache) = self.current_cache();
@@ -102,7 +103,7 @@ impl PipelineManager {
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
                 .vertex_input_state(&vi_state)
                 .input_assembly_state(&ia_state)
                 .dynamic_state(&dyn_state)
@@ -212,7 +213,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
                 .stages(&stages)
                 .viewport_state(&vp_state)
                 .rasterization_state(&rast_state)
@@ -319,7 +320,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
                 .stages(&stages)
                 .depth_stencil_state(&ds_state)
                 .multisample_state(&ms_state)
@@ -388,7 +389,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR)
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
                 .color_blend_state(&blend_state)
                 .multisample_state(&ms_state)
                 .dynamic_state(&dyn_state)
@@ -573,6 +574,7 @@ impl PipelineManager {
             .stencil_attachment_format(stencil_fmt);
 
         let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .flags(desc_create_flags(&self.device))
             .stages(&stages)
             .viewport_state(&vp_state)
             .rasterization_state(&rast_state)

@@ -13,38 +13,26 @@ impl CmdManager {
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         let set0 = self.pin_set0(&mut slot);
         if let Some(info) = slot.bound_gfx {
-            if slot.bound_set0_gfx != set0 {
-                unsafe {
-                    self.device.raw.cmd_bind_descriptor_sets(
-                        slot.buf,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        info.layout,
-                        0,
-                        std::slice::from_ref(&set0),
-                        &[],
-                    );
-                }
-                slot.bound_set0_gfx = set0;
-            }
+            self.bind_set0(
+                &mut slot,
+                vk::PipelineBindPoint::GRAPHICS,
+                info.layout,
+                set0,
+                false,
+            );
         } else {
-            slot.bound_set0_gfx = vk::DescriptorSet::null();
+            slot.bound_set0_gfx = Set0Bind::Unbound;
         }
         if let Some(info) = slot.bound_compute {
-            if slot.bound_set0_compute != set0 {
-                unsafe {
-                    self.device.raw.cmd_bind_descriptor_sets(
-                        slot.buf,
-                        vk::PipelineBindPoint::COMPUTE,
-                        info.layout,
-                        0,
-                        std::slice::from_ref(&set0),
-                        &[],
-                    );
-                }
-                slot.bound_set0_compute = set0;
-            }
+            self.bind_set0(
+                &mut slot,
+                vk::PipelineBindPoint::COMPUTE,
+                info.layout,
+                set0,
+                false,
+            );
         } else {
-            slot.bound_set0_compute = vk::DescriptorSet::null();
+            slot.bound_set0_compute = Set0Bind::Unbound;
         }
     }
 
@@ -754,28 +742,17 @@ impl CmdManager {
             let set0 = self.pin_set0(slot);
             unsafe {
                 raw.cmd_bind_pipeline(slot.buf, vk::PipelineBindPoint::COMPUTE, info.pipeline);
-                raw.cmd_bind_descriptor_sets(
-                    slot.buf,
-                    vk::PipelineBindPoint::COMPUTE,
-                    info.layout,
-                    0,
-                    std::slice::from_ref(&set0),
-                    &[],
-                );
-                if let Some(s1) = info.set1 {
-                    raw.cmd_bind_descriptor_sets(
-                        slot.buf,
-                        vk::PipelineBindPoint::COMPUTE,
-                        info.layout,
-                        1,
-                        std::slice::from_ref(&s1),
-                        &[],
-                    );
-                }
             }
-            slot.bound_set0_compute = set0;
+            self.bind_set0(
+                slot,
+                vk::PipelineBindPoint::COMPUTE,
+                info.layout,
+                set0,
+                true,
+            );
+            self.bind_static_samplers(slot, vk::PipelineBindPoint::COMPUTE, &info);
         } else {
-            slot.bound_set0_compute = vk::DescriptorSet::null();
+            slot.bound_set0_compute = Set0Bind::Unbound;
         }
         Some((scratch.buffer, scratch_off))
     }

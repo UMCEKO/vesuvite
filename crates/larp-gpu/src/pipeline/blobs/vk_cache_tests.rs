@@ -214,6 +214,57 @@ fn maint8_uuid_ignores_the_legacy_warmed_names_cache() {
 }
 
 #[test]
+fn descbuf_uuids_match_the_cache_header_after_stripping_all_mode_suffixes() {
+    let dir = test_dir("descbuf-match");
+    let path = dir.join("cache.bin");
+    std::fs::write(&path, cache_bytes(UUID)).unwrap();
+    assert!(vk_cache_file_matches(&path, Some(&format!("{UUID}-descbuf"))));
+    assert!(vk_cache_file_matches(&path, Some(&format!("{UUID}-maint8-descbuf"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn descbuf_uuid_mismatch_is_rejected() {
+    let dir = test_dir("descbuf-mismatch");
+    let path = dir.join("cache.bin");
+    std::fs::write(&path, cache_bytes(OTHER_UUID)).unwrap();
+    assert!(!vk_cache_file_matches(&path, Some(&format!("{UUID}-descbuf"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn descbuf_uuid_blocks_the_legacy_cache_fallback() {
+    let dir = test_dir("descbuf-valid");
+    let descbuf = format!("{UUID}-descbuf");
+    let both = format!("{UUID}-maint8-descbuf");
+    // The legacy file carries a matching header, so only the suffix can reject it.
+    std::fs::write(dir.join(VK_CACHE_FILE), cache_bytes(UUID)).unwrap();
+    assert!(vk_cache_valid_for(&dir, Some(UUID)));
+    assert!(!vk_cache_valid_for(&dir, Some(&descbuf)));
+    assert!(!vk_cache_valid_for(&dir, Some(&both)));
+    std::fs::write(vk_cache_path(&dir, Some(&descbuf)), cache_bytes(UUID)).unwrap();
+    assert!(vk_cache_valid_for(&dir, Some(&descbuf)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn warmed_path_differs_across_all_cache_modes() {
+    let dir = test_dir("warmed-modes");
+    let paths = [
+        vk_warmed_path(&dir, Some(UUID)),
+        vk_warmed_path(&dir, Some(&format!("{UUID}-maint8"))),
+        vk_warmed_path(&dir, Some(&format!("{UUID}-descbuf"))),
+        vk_warmed_path(&dir, Some(&format!("{UUID}-maint8-descbuf"))),
+    ];
+    for (i, a) in paths.iter().enumerate() {
+        for b in &paths[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn flush_is_never_due_without_new_pipelines() {
     assert!(!linux_flush_due(600_000, 0, 0, false, 0));
     assert!(!linux_flush_due(600_000, 0, 0, true, 0));

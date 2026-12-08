@@ -66,6 +66,7 @@ mod retile;
 mod lane_pairs;
 mod stall_guard_lds;
 mod title_zero_copy;
+mod descbuf;
 
 fn minimal_frag_spv() -> Vec<u8> {
     let words: &[u32] = &[
