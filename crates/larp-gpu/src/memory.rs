@@ -193,9 +193,9 @@ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
     holders == 1 && used + IDLE_FRAMES <= now
 }
 
-/// Whether a window's number is given back for `crate::shadow::let_go_idle`: only its `outside` keys in the windows' table and this table hold it, and nothing named it for [`IDLE_FRAMES`] frames.
+/// Whether a window's number is given back for `crate::shadow::let_go_idle`: exactly its `outside` keys in the windows' table and this table hold it, and nothing named it for [`IDLE_FRAMES`] frames.
 fn may_give_back(holders: usize, outside: usize, used: u64, now: u64) -> bool {
-    holders <= outside + 1 && used.saturating_add(IDLE_FRAMES) <= now
+    holders == outside + 1 && used.saturating_add(IDLE_FRAMES) <= now
 }
 
 /// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
@@ -710,17 +710,25 @@ pub(crate) fn forget_heap(host: &HostHeap) {
     drop(gone);
 }
 
-/// For `crate::shadow::let_go_idle`, never called with the windows' table locked: takes the numbers from the idle windows of `candidates` (copy address, its keys) and gives each back with the heap runs whose slot showed it.
-pub(crate) fn give_back_shadows(candidates: &[(usize, usize)]) -> Vec<(usize, u32)> {
-    let Some((out, taken)) = memory().as_mut().map(|m| {
-        let now = crate::frame::current().max(m.now);
-        m.give_back_windows(candidates, now)
-    }) else {
-        return Vec::new();
-    };
-    // Dropped now, not retired: the windows' table still holds each, and its sweep retires the window once only its keys do.
+/// For `crate::shadow::let_go_idle`, never called with the windows' table locked: takes the numbers from the idle windows of `candidates` (copy address, its keys) and runs `on_given` on those given back, each with the heap runs whose slot showed it; None if none was.
+pub(crate) fn give_back_shadows_with<R>(
+    candidates: &[(usize, usize)],
+    on_given: impl FnOnce(&[(usize, u32)]) -> R,
+) -> Option<R> {
+    let mut guard = memory();
+    let m = guard.as_mut()?;
+    let now = crate::frame::current().max(m.now);
+    let (out, taken) = m.give_back_windows(candidates, now);
+    if out.is_empty() {
+        drop(guard);
+        return None;
+    }
+    // MEMORY -> LOOSE as in `ready`: no run's slot is nulled and no heap forgotten while `on_given` reads the references, and `taken` holds each `Arc` till it returns.
+    let res = on_given(&out);
+    drop(guard);
+    // Never the last holder, so no buffer is retired here past the reaper: `res` or the windows' table still holds each.
     drop(taken);
-    out
+    Some(res)
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
@@ -1050,11 +1058,11 @@ mod tests {
         assert!(!orphaned(1, used, used - 1));
     }
 
-    /// A window's number goes back only with no holder beyond its keys and this table, once idle.
+    /// A window's number goes back only with exactly its keys and this table holding it, once idle.
     #[test]
     fn may_give_back_needs_no_other_holder_and_idle_frames() {
         assert!(may_give_back(2, 1, 0, 8));
-        assert!(may_give_back(1, 1, 0, 8));
+        assert!(!may_give_back(1, 1, 0, 8), "a key already let go of it");
         assert!(!may_give_back(3, 1, 0, 8));
         assert!(!may_give_back(2, 1, 1, 8));
         assert!(!may_give_back(2, 1, u64::MAX - 1, u64::MAX - 1));
@@ -1136,11 +1144,42 @@ mod tests {
             drop(directory);
         }
 
+        /// Held by the tests that put their table in [`MEMORY`].
+        static GLOBAL: Mutex<()> = Mutex::new(());
+
+        /// `on_given` runs with MEMORY held and the taken copy alive; the copy goes only after, leaving what `on_given` kept as the last holder.
+        #[test]
+        fn given_windows_are_finished_under_memory_with_the_taken_copy_alive() {
+            let _serial = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+            let directory: &'static mut [u32] = Box::leak(vec![0u32; MEMORY_PAGES as usize * 2].into_boxed_slice());
+            let mut table = Memory::for_test(directory.as_mut_ptr());
+            table.now = IDLE_FRAMES;
+            let before = memory().replace(table);
+            let s = crate::shadow::window_for_test(0x7e58_0000_0000, WINDOW);
+            let copy = Arc::as_ptr(&s) as usize;
+            number(memory().as_mut().expect("the test's table"), &s, 0, Vec::new());
+            let kept = give_back_shadows_with(&[(copy, 1)], |given| {
+                assert!(MEMORY.try_lock().is_err(), "MEMORY is held while the given windows are finished");
+                assert_eq!(given, [(copy, 0)]);
+                assert_eq!(Arc::strong_count(&s), 2, "the key and the taken copy");
+                s.clone()
+            })
+            .expect("the idle window was given back");
+            assert!(MEMORY.try_lock().is_ok(), "MEMORY is let go once done");
+            assert_eq!(Arc::strong_count(&s), 2, "the taken copy is dropped: the key and what was kept");
+            drop(s);
+            assert_eq!(Arc::strong_count(&kept), 1);
+            assert!(give_back_shadows_with(&[(copy, 1)], |_| unreachable!("nothing numbered is left")).is_none());
+            let table = std::mem::replace(&mut *memory(), before).expect("the test's table");
+            assert!(table.by_shadow.is_empty());
+        }
+
         /// The sweep takes MEMORY only with LOOSE let go: beside a thread that takes MEMORY then LOOSE it never deadlocks.
         #[test]
         fn a_sweep_beside_memory_then_loose_never_deadlocks() {
             use std::sync::mpsc::RecvTimeoutError;
             const ROUNDS: usize = 5_000;
+            let _serial = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
             let directory: &'static mut [u32] = Box::leak(vec![0u32; MEMORY_PAGES as usize * 2].into_boxed_slice());
             let mut table = Memory::for_test(directory.as_mut_ptr());
             table.now = IDLE_FRAMES;
