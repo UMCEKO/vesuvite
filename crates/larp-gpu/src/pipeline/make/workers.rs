@@ -19,10 +19,15 @@ use super::*;
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
+///
+/// Where the host is split between CCDs (`crate::ccd`), the steady count is
+/// of the background's processors and the hold's (and a set count's) of the
+/// whole process's.
 pub(super) fn worker_count() -> (usize, usize) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let (background, logical) = crate::ccd::worker_processors(available);
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let default = default_workers_for(background, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -38,7 +43,7 @@ pub(super) fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(workers, while_held, logical, background, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
 
@@ -141,6 +146,7 @@ pub(super) fn workers() -> bool {
             }
             let spawned = builder.spawn(move || {
                     let mut raised: Option<bool> = None;
+                    let mut spread: Option<bool> = None;
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -148,10 +154,18 @@ pub(super) fn workers() -> bool {
                         }
                         let asked = Instant::now();
                         let (p, background) = next_for_worker(steady);
+                        let holding = holding_input();
+                        // Off the title's CCD where the host is split
+                        // (`crate::ccd`), but over all of the process's
+                        // processors while the title is held at its menu.
+                        if spread != Some(holding) {
+                            spread = Some(holding);
+                            crate::ccd::pin_worker_thread(holding);
+                        }
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
+                        let raise = raised_now(holding, raise_in_hold());
                         if raised != Some(raise) {
                             raised = Some(raise);
                             #[cfg(windows)]

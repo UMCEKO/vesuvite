@@ -81,7 +81,11 @@ pub(super) fn workers() -> &'static Workers {
         let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
-                crate::host::frame_thread();
+                // Off the title's CCD where the host is split (`crate::ccd`),
+                // otherwise bound beside the frame's other threads.
+                if !crate::ccd::pin_worker_thread_to_background_ccd() {
+                    crate::host::frame_thread();
+                }
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {

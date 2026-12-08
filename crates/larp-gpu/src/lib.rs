@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 pub mod backend;
+pub mod ccd;
 pub(crate) mod os;
 mod submitzones;
 pub mod framewaits;
