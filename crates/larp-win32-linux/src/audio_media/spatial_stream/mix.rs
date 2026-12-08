@@ -27,9 +27,16 @@ pub(super) fn bed_gains(obj_type: u32) -> (f32, f32) {
 
 /// Adds a mono object into an interleaved stereo mix; `samples` is already limited to the frames the object supplied.
 pub(super) fn accumulate(mix: &mut [f32], samples: &[f32], gain_l: f32, gain_r: f32) {
+    if !gain_l.is_finite() || !gain_r.is_finite() {
+        return;
+    }
     for (frame, &s) in mix.chunks_exact_mut(2).zip(samples) {
-        frame[0] += s * gain_l;
-        frame[1] += s * gain_r;
+        if gain_l != 0.0 {
+            frame[0] += s * gain_l;
+        }
+        if gain_r != 0.0 {
+            frame[1] += s * gain_r;
+        }
     }
 }
 

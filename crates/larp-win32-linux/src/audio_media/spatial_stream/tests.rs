@@ -173,7 +173,7 @@ fn out_of_range_and_non_finite_title_samples_never_reach_the_device() {
     let mix = h.mix();
     assert!(mix.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     assert_eq!([mix[0], mix[2], mix[4], mix[6]], [1.0, 0.0, 0.0, -1.0]);
-    assert_eq!(mix[1], 0.1);
+    assert_eq!([mix[1], mix[3], mix[5], mix[7]], [0.1, 0.1, 0.1, 0.1]);
 }
 
 #[test]
