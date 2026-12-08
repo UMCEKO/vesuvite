@@ -1,6 +1,21 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[cfg(target_os = "linux")]
+pub(super) static HAS_MPROTECT_GUARDS: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(super) fn has_mprotect_guards() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        HAS_MPROTECT_GUARDS.load(Ordering::Acquire) || pagemap::backend().is_none()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Whether block `block` is known view memory: memory found to be a view
 /// stays known as one until the runtime changes its mapping.
 ///
@@ -194,6 +209,8 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     if !in_views {
         g.views.extend(first..last);
     }
+    #[cfg(target_os = "linux")]
+    HAS_MPROTECT_GUARDS.store(true, Ordering::Release);
     let written = guard_view_locked(&mut g, first, last);
     #[cfg(target_os = "linux")]
     if !written.is_empty() {
@@ -206,6 +223,22 @@ pub(super) fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return Some(Vec::new());
     }
     Some(written)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn guard_blocks_fallback(first: usize, last: usize) -> Vec<usize> {
+    if first >= last {
+        return Vec::new();
+    }
+    if !HANDLER_INSTALLED.load(Ordering::Acquire) {
+        install();
+    }
+    let mut g = guards();
+    if !g.views.contains(&first) {
+        g.views.extend(first..last);
+    }
+    HAS_MPROTECT_GUARDS.store(true, Ordering::Release);
+    guard_view_locked(&mut g, first, last)
 }
 
 /// [`guard`] for memory known to be a view, with `GUARDS` already held.

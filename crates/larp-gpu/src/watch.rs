@@ -101,7 +101,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         .collect();
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
-    {
+    if has_mprotect_guards() {
         let g = guards();
         let before = pieces.len();
         pieces.retain(|p| !known_view(&g, p.0));
@@ -304,7 +304,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         &mut ahead,
         ranges,
         |first| {
-            if known_view(&guards(), first) {
+            if has_mprotect_guards() && known_view(&guards(), first) {
                 crate::vmcalls::spared();
                 true
             } else {
@@ -428,8 +428,34 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn ask_kernel(_j: &mut Journal, _first: usize, _last: usize) -> bool {
-    false
+fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+    let Some(pm) = pagemap::backend() else {
+        return false;
+    };
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    let res = pm.scan_for_ask_kernel(first, last);
+    #[cfg(feature = "diagnostics")]
+    calls::note(0, first, last, res.is_err());
+    let (dirty, ok) = match res {
+        Ok(dirty) => (dirty, true),
+        Err(dirty) => (dirty, false),
+    };
+    let now = j.ahead_asked;
+    for page in dirty {
+        j.written.entry(page).and_modify(|s| *s = (*s).max(now)).or_insert(now);
+    }
+    if !ok {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::Watches, 1);
+        add(C::WatchUs, started.elapsed().as_micros() as u64);
+        slow(started.elapsed().as_micros() as u64);
+    }
+    true
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -566,15 +592,23 @@ static PENDING_JOURNAL: AtomicBool = AtomicBool::new(false);
 fn writes_linux(first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    #[cfg(feature = "diagnostics")]
-    let guarding = std::time::Instant::now();
-    // Run guard() and its mprotect syscalls without holding the JOURNAL write lock.
-    guard(first * PAGE, last * PAGE)?;
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
-    if !PENDING_JOURNAL.load(Ordering::Acquire) {
+    let pm = pagemap::backend();
+    if let Some(pm) = pm {
+        pm.scan_range_to_pending(first, last);
+    } else {
+        #[cfg(feature = "diagnostics")]
+        let guarding = std::time::Instant::now();
+        // Run guard() and its mprotect syscalls without holding the JOURNAL write lock.
+        guard(first * PAGE, last * PAGE)?;
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::GuardUs, guarding.elapsed().as_micros() as u64);
+    }
+    let any_pending = || {
+        pagemap::PENDING_PAGEMAP.load(Ordering::Acquire) || PENDING_JOURNAL.load(Ordering::Acquire)
+    };
+    if !any_pending() {
         let j = journal_read();
-        if j.asked > 0 && !PENDING_JOURNAL.load(Ordering::Acquire) {
+        if j.asked > 0 && !any_pending() {
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -602,14 +636,19 @@ fn writes_linux(first: usize, last: usize) -> Option<(u64, Vec<(usize, u64)>)> {
                 .collect(),
         ));
     }
-    // Drain dirty pages recorded under GUARDS while keeping canonical JOURNAL -> GUARDS lock order.
-    let pending = if PENDING_JOURNAL.load(Ordering::Acquire) {
-        let mut g = guards();
-        PENDING_JOURNAL.store(false, Ordering::Release);
-        std::mem::take(&mut g.pending_journal)
+    let mut pending = if let Some(pm) = pm
+        && pagemap::PENDING_PAGEMAP.load(Ordering::Acquire)
+    {
+        pm.drain_pending()
     } else {
         Vec::new()
     };
+    // Drain dirty pages recorded under GUARDS while keeping canonical JOURNAL -> GUARDS lock order.
+    if PENDING_JOURNAL.load(Ordering::Acquire) {
+        let mut g = guards();
+        PENDING_JOURNAL.store(false, Ordering::Release);
+        pending.extend(std::mem::take(&mut g.pending_journal));
+    }
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
@@ -762,6 +801,11 @@ mod procmaps;
 #[allow(unused_imports)]
 pub use procmaps::*;
 
+#[cfg(target_os = "linux")]
+mod pagemap_sys;
+#[cfg(target_os = "linux")]
+mod pagemap;
+
 /// Diagnostics: every call of the kernel's write watch by the page range it
 /// asked about, so the calls a report counts are named: each range by the
 /// host copies' spans asked in it and the creation each lies in.
@@ -770,3 +814,6 @@ pub(crate) mod calls;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod pagemap_tests;

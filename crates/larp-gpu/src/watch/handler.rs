@@ -16,6 +16,13 @@ pub(super) fn unguarded(at: usize, len: usize) {
     if crate::writers::observing() {
         OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
     }
+    #[cfg(target_os = "linux")]
+    if let Some(pm) = pagemap::backend() {
+        pm.unguarded(first, last);
+    }
+    if !has_mprotect_guards() {
+        return;
+    }
     let mut g = guards();
     // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
     // single-page remaps): zero `Vec` allocations under `GUARDS`.

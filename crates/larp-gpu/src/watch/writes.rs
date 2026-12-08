@@ -31,8 +31,10 @@ pub(super) fn write_begins(at: usize, len: usize) {
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
+    if has_mprotect_guards() {
+        let mut g = guards();
+        open(&mut g, at, end);
+    }
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
 }
@@ -74,12 +76,23 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     // so they are counted and uploaded again, as for [`writing`].
     crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
+    #[cfg(target_os = "linux")]
+    let _scan_hold = (len > 0)
+        .then(|| pagemap::backend().map(|pm| pm.claim_range(at / BLOCK, end.div_ceil(BLOCK))))
+        .flatten();
+    let g = if has_mprotect_guards() {
+        let mut g = guards();
+        open(&mut g, at, end);
+        Some(g)
+    } else {
+        None
+    };
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
     let r = write();
     drop(g);
+    #[cfg(target_os = "linux")]
+    drop(_scan_hold);
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r

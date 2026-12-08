@@ -78,16 +78,29 @@ fn linux_region_and_accessibility_classify_mmap_protections() {
         }
     }
     let len = 3 * BLOCK;
-    let ptr = unsafe {
+    let hint = 0x2400_0000_0000usize as *mut std::ffi::c_void;
+    let mut ptr = unsafe {
         libc::mmap(
-            std::ptr::null_mut(),
+            hint,
             len,
             libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
             -1,
             0,
         )
     };
+    if ptr == libc::MAP_FAILED {
+        ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+    }
     assert_ne!(ptr, libc::MAP_FAILED);
     let _region = MmapRegion { ptr, len };
     let aligned = ((ptr as usize) + BLOCK - 1) & !(BLOCK - 1);
@@ -150,6 +163,7 @@ fn linux_region_and_accessibility_classify_mmap_protections() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_writes_guards_range_and_drains_pending_journal() {
+    let _serial = super::pagemap_tests::WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     struct MmapRegion {
         ptr: *mut std::ffi::c_void,
         len: usize,
@@ -189,13 +203,19 @@ fn linux_writes_guards_range_and_drains_pending_journal() {
 
     let (ask1, w1) = writes(aligned, aligned + BLOCK).expect("linux writes should succeed");
     assert!(ask1 >= 1);
-    assert_eq!(w1, vec![(block, ask1)]);
+    assert_eq!(w1.len(), 1);
+    assert_eq!(w1[0].0, block);
+    assert!(w1[0].1 >= 1 && w1[0].1 <= ask1);
     assert!(accessible(aligned, false));
-    assert!(!writable(aligned));
+    if pagemap::is_active() {
+        assert!(writable(aligned));
+    } else {
+        assert!(!writable(aligned));
+    }
 
     let (ask2, w2) = writes(aligned, aligned + BLOCK).expect("linux writes should succeed");
     assert!(ask2 >= ask1);
-    assert_eq!(w2, vec![(block, ask1)]);
+    assert_eq!(w2, w1);
 }
 
 #[test]

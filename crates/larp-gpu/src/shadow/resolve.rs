@@ -462,7 +462,56 @@ pub(super) fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 }
 
 /// Copies of title memory outside buffers, by (start, length).
-pub(super) static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+pub(super) static LOOSE: Mutex<LooseMap> = Mutex::new(LooseMap::new());
+
+/// [`LOOSE`]'s table, with a max-end index so that [`LooseMap::overlaps`] needs no scan; read through `Deref`, changed only by `insert` and `remove`.
+pub(super) struct LooseMap {
+    map: BTreeMap<(u64, u64), Arc<Shadow>>,
+    index: super::interval::IntervalTree,
+}
+
+impl LooseMap {
+    pub(super) const fn new() -> Self {
+        Self { map: BTreeMap::new(), index: super::interval::IntervalTree::new() }
+    }
+
+    // The index's key length is a usize: the same width as u64 on every target this builds for.
+    fn index_key(key: (u64, u64)) -> (u64, usize) {
+        (key.0, key.1 as usize)
+    }
+
+    pub(super) fn insert(&mut self, key: (u64, u64), value: Arc<Shadow>) -> Option<Arc<Shadow>> {
+        self.index.insert(Self::index_key(key), key.0.saturating_add(key.1));
+        self.map.insert(key, value)
+    }
+
+    pub(super) fn remove(&mut self, key: &(u64, u64)) -> Option<Arc<Shadow>> {
+        let removed = self.map.remove(key);
+        if removed.is_some() {
+            self.index.remove(Self::index_key(*key));
+        }
+        removed
+    }
+
+    /// Whether a window `(s, n)` with `s < end` and `s + n > start` is held (the keys below `(end, 0)`, as a scan of them would tell).
+    pub(super) fn overlaps(&self, start: u64, end: u64) -> bool {
+        let mut below = self.map.range(..(end, 0)).map(|(&key, _)| key);
+        let Some(first) = below.next() else {
+            return false;
+        };
+        let last = below.next_back().unwrap_or(first);
+        let first_end = first.0.saturating_add(first.1);
+        first_end.max(self.index.range_max_end(Self::index_key(first), Self::index_key(last))) > start
+    }
+}
+
+impl std::ops::Deref for LooseMap {
+    type Target = BTreeMap<(u64, u64), Arc<Shadow>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
 
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
@@ -636,7 +685,7 @@ pub(crate) fn page_uses_shadow(start: u64, len: u64) -> bool {
             (None, _) => false,
         }
     };
-    in_buffer || LOOSE.lock().unwrap_or_else(|e| e.into_inner()).range(..(end, 0)).any(|(&(s, n), _)| s + n > start)
+    in_buffer || LOOSE.lock().unwrap_or_else(|e| e.into_inner()).overlaps(start, end)
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -670,3 +719,7 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+#[cfg(test)]
+#[path = "resolve_tests.rs"]
+mod tests;

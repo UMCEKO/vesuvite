@@ -96,6 +96,13 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(pm) = pagemap::backend() {
+        pm.views_mapped(&others);
+    }
+    if !has_mprotect_guards() {
+        return;
+    }
     let mut g = guards();
     for block in others {
         if g.protected.contains(&block) && g.clean.remove(&block) {
@@ -128,7 +135,7 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
 /// is memory the guards do not keep (write-watched heaps, windows outside
 /// title memory, anything else).
 pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
-    if len == 0 {
+    if len == 0 || !has_mprotect_guards() {
         return 3;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -268,6 +275,9 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     let ranges: Vec<(usize, usize)> = ranges.collect();
     for &(at, len) in &ranges {
         crate::finals::written(at, len, true);
+    }
+    if !has_mprotect_guards() {
+        return;
     }
     let ranges = ranges.into_iter();
     // The byte ranges whose guarded blocks are opened.
