@@ -1,0 +1,109 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Src { uint data[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Dst { uint data[]; };
+
+layout(push_constant) uniform Push {
+    uint64_t src_va;
+    uint64_t dst_va;
+    uint64_t lut_va;
+    uint element_bytes;
+    uint width;
+    uint height;
+    uint depth;
+    uint row_pitch;
+    uint depth_pitch;
+    uint base;
+    uint slab_bytes;
+    uint pitch_blocks;
+    uint align_log2;
+    uint bl0;
+    uint bl1;
+    uint bl2;
+    uint tail0;
+    uint tail1;
+    uint tail2;
+    uint thick;
+    uint linear;
+} pc;
+
+uint64_t src_byte_offset(uint x, uint y, uint z) {
+    uint slab = (pc.thick != 0u) ? (z >> pc.bl2) : z;
+    uint zi = (pc.thick != 0u) ? (z & ((1u << pc.bl2) - 1u)) : 0u;
+    uint64_t sub = uint64_t(pc.base) + uint64_t(slab) * uint64_t(pc.slab_bytes);
+    if (pc.linear != 0u) {
+        uint64_t row = (uint64_t(y) * uint64_t(pc.pitch_blocks)) << pc.align_log2;
+        return sub + row + uint64_t(x) * uint64_t(pc.element_bytes);
+    }
+    uint xp = x + pc.tail0;
+    uint yp = y + pc.tail1;
+    uint zp = zi + pc.tail2;
+    uint bw = 1u << pc.bl0;
+    uint bh = 1u << pc.bl1;
+    U32Src lut = U32Src(pc.lut_va);
+    uint64_t macro_row = (uint64_t(yp >> pc.bl1) * uint64_t(pc.pitch_blocks)) << pc.align_log2;
+    uint64_t macro_col = uint64_t(xp >> pc.bl0) << pc.align_log2;
+    uint micro = lut.data[xp & (bw - 1u)]
+               + (lut.data[bw + (yp & (bh - 1u))] | lut.data[bw + bh + zp]);
+    return sub + macro_row + macro_col + uint64_t(micro);
+}
+
+void main() {
+    uint y = gl_GlobalInvocationID.y;
+    uint z = gl_GlobalInvocationID.z;
+    if (y >= pc.height || z >= pc.depth) {
+        return;
+    }
+    U32Src src = U32Src(pc.src_va);
+    U32Dst dst = U32Dst(pc.dst_va);
+    uint64_t dst_row = uint64_t(z) * uint64_t(pc.depth_pitch) + uint64_t(y) * uint64_t(pc.row_pitch);
+
+    if (pc.element_bytes >= 4u) {
+        uint x = gl_GlobalInvocationID.x;
+        if (x >= pc.width) {
+            return;
+        }
+        uint words = pc.element_bytes >> 2u;
+        uint64_t s = src_byte_offset(x, y, z);
+        uint64_t d = dst_row + uint64_t(x) * uint64_t(pc.element_bytes);
+        uint s_idx = uint(s >> 2ul);
+        uint d_idx = uint(d >> 2ul);
+        for (uint w = 0u; w < words; ++w) {
+            dst.data[d_idx + w] = src.data[s_idx + w];
+        }
+    } else if (pc.element_bytes == 2u) {
+        uint word_x = gl_GlobalInvocationID.x;
+        uint x0 = word_x * 2u;
+        if (x0 >= pc.width) {
+            return;
+        }
+        uint packed = 0u;
+        for (uint i = 0u; i < 2u; ++i) {
+            if (x0 + i < pc.width) {
+                uint64_t s = src_byte_offset(x0 + i, y, z);
+                uint v = (src.data[uint(s >> 2ul)] >> ((uint(s) & 3u) * 8u)) & 0xFFFFu;
+                packed |= v << (i * 16u);
+            }
+        }
+        dst.data[uint((dst_row >> 2ul) + uint64_t(word_x))] = packed;
+    } else {
+        uint word_x = gl_GlobalInvocationID.x;
+        uint x0 = word_x * 4u;
+        if (x0 >= pc.width) {
+            return;
+        }
+        uint packed = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+            if (x0 + i < pc.width) {
+                uint64_t s = src_byte_offset(x0 + i, y, z);
+                uint v = (src.data[uint(s >> 2ul)] >> ((uint(s) & 3u) * 8u)) & 0xFFu;
+                packed |= v << (i * 8u);
+            }
+        }
+        dst.data[uint((dst_row >> 2ul) + uint64_t(word_x))] = packed;
+    }
+}

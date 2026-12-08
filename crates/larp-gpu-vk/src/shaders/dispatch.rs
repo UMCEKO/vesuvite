@@ -113,6 +113,110 @@ impl InternalShaders {
         }
     }
 
+    pub(crate) fn dispatch_retile(
+        &self,
+        cmd: vk::CommandBuffer,
+        desc: &RetilePassDesc,
+    ) -> BackendResult<()> {
+        if desc.width == 0 || desc.height == 0 || desc.depth == 0 {
+            return Ok(());
+        }
+        let linear = desc.linear != 0;
+        if desc.src_va == 0 || desc.dst_va == 0 || (!linear && desc.lut_va == 0) {
+            return Err(BackendError::InvalidArgument(
+                "retile: zero src/dst/lut GPU VA".into(),
+            ));
+        }
+        if desc.src_va % 4 != 0 || desc.dst_va % 4 != 0 || (!linear && desc.lut_va % 4 != 0) {
+            return Err(BackendError::InvalidArgument(
+                "retile: GPU VA not 4-byte aligned".into(),
+            ));
+        }
+        if !matches!(desc.element_bytes, 1 | 2 | 4 | 8 | 16) {
+            return Err(BackendError::InvalidArgument(format!(
+                "retile: unsupported element_bytes {}",
+                desc.element_bytes
+            )));
+        }
+        let elem_align = desc.element_bytes.min(4);
+        if desc.base % elem_align != 0 || (desc.depth > 1 && desc.slab_bytes % elem_align != 0) {
+            return Err(BackendError::InvalidArgument(
+                "retile: base or slab_bytes not aligned to element size".into(),
+            ));
+        }
+        if desc.align_log2 >= 64 || desc.block_log2.iter().any(|&b| b >= 32) {
+            return Err(BackendError::InvalidArgument(
+                "retile: shift amount out of range".into(),
+            ));
+        }
+        if desc.row_pitch % 4 != 0 || (desc.depth > 1 && desc.depth_pitch % 4 != 0) {
+            return Err(BackendError::InvalidArgument(
+                "retile: row/depth pitch not 4-byte aligned".into(),
+            ));
+        }
+        if u64::from(desc.row_pitch) < u64::from(desc.width) * u64::from(desc.element_bytes) {
+            return Err(BackendError::InvalidArgument(
+                "retile: row_pitch smaller than width * element_bytes".into(),
+            ));
+        }
+        if desc.depth > 1
+            && u64::from(desc.depth_pitch) < u64::from(desc.row_pitch) * u64::from(desc.height)
+        {
+            return Err(BackendError::InvalidArgument(
+                "retile: depth_pitch smaller than row_pitch * height".into(),
+            ));
+        }
+        let items = if desc.element_bytes >= 4 {
+            desc.width
+        } else {
+            desc.width.saturating_mul(desc.element_bytes).div_ceil(4)
+        };
+        let gx = items.div_ceil(64);
+        let gy = desc.height;
+        let gz = desc.depth;
+        if gx > RT_MAX_GROUPS || gy > RT_MAX_GROUPS || gz > RT_MAX_GROUPS {
+            return Err(BackendError::InvalidArgument(format!(
+                "retile: dispatch {gx}x{gy}x{gz} exceeds group limit"
+            )));
+        }
+        let push = RetilePush {
+            src_va: desc.src_va,
+            dst_va: desc.dst_va,
+            lut_va: desc.lut_va,
+            element_bytes: desc.element_bytes,
+            width: desc.width,
+            height: desc.height,
+            depth: desc.depth,
+            row_pitch: desc.row_pitch,
+            depth_pitch: desc.depth_pitch,
+            base: desc.base,
+            slab_bytes: desc.slab_bytes,
+            pitch_blocks: desc.pitch_blocks,
+            align_log2: desc.align_log2,
+            bl0: desc.block_log2[0],
+            bl1: desc.block_log2[1],
+            bl2: desc.block_log2[2],
+            tail0: desc.tail[0],
+            tail1: desc.tail[1],
+            tail2: desc.tail[2],
+            thick: desc.thick,
+            linear: desc.linear,
+        };
+        let raw = &self.device.raw;
+        unsafe {
+            raw.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.retile.pipeline);
+            raw.cmd_push_constants(
+                cmd,
+                self.retile.layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                as_bytes(&push),
+            );
+            raw.cmd_dispatch(cmd, gx, gy, gz);
+        }
+        Ok(())
+    }
+
     pub fn dispatch_rt_decode_indices(
         &self,
         cmd: vk::CommandBuffer,

@@ -140,17 +140,28 @@ pub(super) fn feed_made(
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
-                add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
-                continue;
-            };
-            if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
-                add(NOT_DETILED, 1);
-                if host.fed() {
-                    add(EVENT_LOST, 1);
+            let tiled = &tiled[..layout.size as usize];
+            #[cfg(target_os = "linux")]
+            let retiled = crate::retile::retile_parts(&layout, tiled, f.total, &f.parts);
+            #[cfg(not(target_os = "linux"))]
+            let retiled: Option<(HostBuffer, u64)> = None;
+            let (buffer, offset) = match retiled {
+                Some(placed) => placed,
+                None => {
+                    let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+                        add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
+                        continue;
+                    };
+                    if !crate::texture::detile_into(&layout, tiled, data, &f.parts) {
+                        add(NOT_DETILED, 1);
+                        if host.fed() {
+                            add(EVENT_LOST, 1);
+                        }
+                        continue;
+                    }
+                    (buffer, offset)
                 }
-                continue;
-            }
+            };
             let copies = f
                 .parts
                 .iter()

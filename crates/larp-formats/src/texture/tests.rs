@@ -689,3 +689,105 @@ fn detile_and_tile_match_reference_walk() {
         "only {checked} random descriptions were valid"
     );
 }
+
+fn check_retile_params(d: Desc) {
+    let layout = Layout::new(&d).expect("valid layout");
+    let d3 = d.dimension == Dimension::Tex3d;
+    let bpe = d.element_bytes as usize;
+    let mut tiled = vec![0u8; layout.size as usize];
+    fill_pattern(&mut tiled, 0x0bad_cafe);
+    for mip in 0..d.mips {
+        let slices = if d3 { 1 } else { layout.slices };
+        for slice in 0..slices {
+            let (p, lut) = layout.retile_params(mip, slice).unwrap();
+            let m = &layout.mips[mip as usize];
+            assert_eq!((p.width, p.height), (m.width, m.height));
+            assert_eq!(p.depth, if d3 { m.depth } else { 1 });
+            assert_eq!(lut.is_empty(), d.swizzle == Swizzle::LINEAR, "{d:?}");
+            assert!(p.base + p.src_len <= layout.size, "{d:?} m={mip} s={slice}");
+            let mut linear = vec![0xAAu8; p.depth_pitch as usize * p.depth as usize];
+            layout
+                .detile(&tiled, mip, slice, &mut linear, p.row_pitch as usize, p.depth_pitch as usize)
+                .unwrap();
+            let mut rebuilt = vec![0x55u8; linear.len()];
+            for z in 0..p.depth {
+                for y in 0..p.height {
+                    for x in 0..p.width {
+                        let off = p.offset(&lut, x, y, z);
+                        let want = layout.offset(mip, x, y, if d3 { z } else { slice }).unwrap();
+                        assert_eq!(off as u64, want, "{d:?} m={mip} s={slice} ({x},{y},{z})");
+                        assert!(
+                            p.base as usize <= off && off + bpe <= (p.base + p.src_len) as usize,
+                            "{d:?} m={mip} s={slice} ({x},{y},{z}) outside src_len"
+                        );
+                        let lin = z as usize * p.depth_pitch as usize
+                            + y as usize * p.row_pitch as usize
+                            + x as usize * bpe;
+                        rebuilt[lin..lin + bpe].copy_from_slice(&tiled[off..off + bpe]);
+                    }
+                }
+            }
+            assert_eq!(rebuilt, linear, "{d:?} m={mip} s={slice} detile parity");
+        }
+    }
+}
+
+#[test]
+fn retile_params_match_layout_offset_and_detile_for_2d() {
+    let swizzles = [
+        Swizzle::LINEAR,
+        Swizzle::SW_256B_S,
+        Swizzle::SW_256B_D,
+        Swizzle::SW_4KB_S,
+        Swizzle::SW_4KB_D,
+        Swizzle::SW_64KB_S,
+        Swizzle::SW_64KB_D,
+    ];
+    let shapes: &[(u32, u32, u32, u32)] = &[(1, 1, 1, 1), (3, 5, 2, 3), (13, 7, 1, 4), (65, 67, 3, 7), (128, 128, 2, 8)];
+    for swizzle in swizzles {
+        for &bpe in &[1u32, 2, 4, 8, 16] {
+            for blk in if bpe >= 8 { &[1u32, 4][..] } else { &[1u32][..] } {
+                for &(w, h, depth, mips) in shapes {
+                    let dims = [w * blk, h * blk, depth];
+                    check_retile_params(desc(Dimension::Tex2d, dims, mips, bpe, *blk, swizzle));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn retile_params_match_layout_offset_and_detile_for_3d_and_1d() {
+    for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+        for &bpe in &[1u32, 2, 4, 8, 16] {
+            check_retile_params(desc(Dimension::Tex3d, [35, 19, 19], 5, bpe, 1, swizzle));
+            check_retile_params(desc(Dimension::Tex3d, [16, 16, 64], 7, bpe, 1, swizzle));
+        }
+    }
+    for swizzle in [Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S] {
+        for &bpe in &[1u32, 4, 16] {
+            check_retile_params(desc(Dimension::Tex1d, [137, 1, 3], 3, bpe, 1, swizzle));
+        }
+    }
+}
+
+#[test]
+fn retile_params_reject_bad_subresources_and_unaddressable_modes() {
+    let two_d = Layout::new(&desc(Dimension::Tex2d, [64, 64, 2], 3, 4, 1, Swizzle::SW_64KB_S)).unwrap();
+    assert!(two_d.retile_params(2, 1).is_ok());
+    assert_eq!(two_d.retile_params(3, 0).unwrap_err(), Error::Invalid);
+    assert_eq!(two_d.retile_params(0, 2).unwrap_err(), Error::Invalid);
+    let three_d = Layout::new(&desc(Dimension::Tex3d, [32, 32, 8], 2, 4, 1, Swizzle::SW_64KB_S)).unwrap();
+    assert!(three_d.retile_params(0, 0).is_ok());
+    assert_eq!(three_d.retile_params(0, 1).unwrap_err(), Error::Invalid);
+    for swizzle in [Swizzle::SW_64KB_S_X, Swizzle::SW_4KB_R_X, Swizzle::SW_64KB_D_T] {
+        let l = Layout::new(&desc(Dimension::Tex2d, [64, 64, 1], 1, 4, 1, swizzle)).unwrap();
+        assert_eq!(l.retile_params(0, 0).unwrap_err(), Error::Unsupported);
+    }
+    let msaa = Layout::new(&Desc {
+        samples: 4,
+        ..desc(Dimension::Tex2d, [64, 64, 1], 1, 4, 1, Swizzle::SW_64KB_S)
+    })
+    .unwrap();
+    assert_eq!(msaa.retile_params(0, 0).unwrap_err(), Error::Unsupported);
+}

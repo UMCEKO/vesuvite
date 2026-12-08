@@ -98,8 +98,14 @@ impl CmdManager {
         self.shaders.dispatch_card_fetch(slot.buf, desc);
     }
 
-    pub fn cmd_retile(&self, _cmd: CmdListHandle, _desc: &RetilePassDesc) -> BackendResult<()> {
-        Err(BackendError::Unsupported("retile pass".into()))
+    pub fn cmd_retile(&self, cmd: CmdListHandle, desc: &RetilePassDesc) -> BackendResult<()> {
+        let slot_arc = self
+            .get_slot(cmd)
+            .ok_or(BackendError::InvalidHandle("cmd_list"))?;
+        let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.end_rendering_slot(&mut slot);
+        slot.invalidate_bindings();
+        self.shaders.dispatch_retile(slot.buf, desc)
     }
 
     pub fn cmd_draw_depth_plane(
