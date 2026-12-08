@@ -227,14 +227,6 @@ pub(super) fn resolve_uav_view_layers(
     array_size: u32,
 ) -> (vk::ImageViewType, u32, u32) {
     if view_type == vk::ImageViewType::TYPE_3D {
-        if first_array_slice > 0 {
-            let count = if array_size == u32::MAX {
-                vk::REMAINING_ARRAY_LAYERS
-            } else {
-                array_size.max(1)
-            };
-            return (vk::ImageViewType::TYPE_2D_ARRAY, first_array_slice, count);
-        }
         return (vk::ImageViewType::TYPE_3D, 0, 1);
     }
     let layer_count = match view_type {
@@ -248,6 +240,33 @@ pub(super) fn resolve_uav_view_layers(
         }
     };
     (view_type, first_array_slice, layer_count)
+}
+
+pub(super) fn resolve_uav_3d_slices(
+    view_type: vk::ImageViewType,
+    first_w_slice: u32,
+    w_size: u32,
+    mip_depth: u32,
+    has_sliced_3d: bool,
+) -> Option<(u32, u32)> {
+    if !has_sliced_3d || view_type != vk::ImageViewType::TYPE_3D {
+        return None;
+    }
+    let depth = mip_depth.max(1);
+    if first_w_slice >= depth {
+        return None;
+    }
+    let is_partial =
+        first_w_slice > 0 || (w_size > 0 && w_size != u32::MAX && w_size < depth);
+    if !is_partial {
+        return None;
+    }
+    let count = if w_size == 0 || w_size == u32::MAX {
+        vk::REMAINING_3D_SLICES_EXT
+    } else {
+        w_size.min(depth - first_w_slice).max(1)
+    };
+    Some((first_w_slice, count))
 }
 
 pub(super) fn resolve_image_aspect(

@@ -57,27 +57,47 @@ fn stencil_srv_component_mapping_swizzles_g_from_r() {
 }
 
 #[test]
-fn resolve_uav_view_layers_switches_tex3d_with_first_w_slice_to_2d_array() {
+fn resolve_uav_view_layers_and_3d_slices_stay_type_3d() {
     assert_eq!(
         resolve_uav_view_layers(vk::ImageViewType::TYPE_3D, 0, 4),
         (vk::ImageViewType::TYPE_3D, 0, 1)
     );
     assert_eq!(
         resolve_uav_view_layers(vk::ImageViewType::TYPE_3D, 2, 4),
-        (vk::ImageViewType::TYPE_2D_ARRAY, 2, 4)
-    );
-    assert_eq!(
-        resolve_uav_view_layers(vk::ImageViewType::TYPE_3D, 3, 0),
-        (vk::ImageViewType::TYPE_2D_ARRAY, 3, 1)
-    );
-    assert_eq!(
-        resolve_uav_view_layers(vk::ImageViewType::TYPE_3D, 1, u32::MAX),
-        (vk::ImageViewType::TYPE_2D_ARRAY, 1, vk::REMAINING_ARRAY_LAYERS)
+        (vk::ImageViewType::TYPE_3D, 0, 1)
     );
     assert_eq!(
         resolve_uav_view_layers(vk::ImageViewType::TYPE_2D_ARRAY, 2, 0),
         (vk::ImageViewType::TYPE_2D_ARRAY, 2, vk::REMAINING_ARRAY_LAYERS)
     );
+    assert_eq!(
+        resolve_uav_3d_slices(vk::ImageViewType::TYPE_3D, 0, 4, 4, true),
+        None
+    );
+    assert_eq!(
+        resolve_uav_3d_slices(vk::ImageViewType::TYPE_3D, 2, 4, 4, true),
+        Some((2, 2))
+    );
+    assert_eq!(
+        resolve_uav_3d_slices(vk::ImageViewType::TYPE_3D, 1, u32::MAX, 4, true),
+        Some((1, vk::REMAINING_3D_SLICES_EXT))
+    );
+    assert_eq!(
+        resolve_uav_3d_slices(vk::ImageViewType::TYPE_3D, 2, 2, 4, false),
+        None
+    );
+}
+
+#[test]
+fn gpl_static_sampler_stages_are_disjoint() {
+    for has_mesh in [false, true] {
+        let pre = layouts::pre_rast_static_sampler_stages(has_mesh);
+        let frag = layouts::frag_static_sampler_stages();
+        assert!((pre & frag).is_empty());
+        assert!(pre.contains(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::COMPUTE));
+        assert_eq!(pre.contains(vk::ShaderStageFlags::MESH_EXT), has_mesh);
+        assert_eq!(frag, vk::ShaderStageFlags::FRAGMENT);
+    }
 }
 
 #[test]

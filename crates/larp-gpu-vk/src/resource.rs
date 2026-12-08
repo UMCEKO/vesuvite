@@ -235,6 +235,8 @@ struct ImageViewKey {
     mip_count: u32,
     base_layer: u32,
     layer_count: u32,
+    slice_offset: u32,
+    slice_count: u32,
     swizzle: [i32; 4],
     usage: vk::ImageUsageFlags,
 }
@@ -248,6 +250,7 @@ impl std::hash::Hash for ImageViewKey {
         state.write_u64(pack(self.aspect, self.usage.as_raw()));
         state.write_u64(pack(self.base_mip, self.mip_count));
         state.write_u64(pack(self.base_layer, self.layer_count));
+        state.write_u64(pack(self.slice_offset, self.slice_count));
         state.write_u64(pack(r, g));
         state.write_u64(pack(b, a));
     }

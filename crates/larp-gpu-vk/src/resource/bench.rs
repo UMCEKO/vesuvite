@@ -35,6 +35,8 @@ fn image_keys(n: usize) -> Vec<ImageViewKey> {
             mip_count: 1,
             base_layer: (i / 48) as u32,
             layer_count: 1,
+            slice_offset: 0,
+            slice_count: 0,
             swizzle: [0; 4],
             usage: vk::ImageUsageFlags::SAMPLED,
         })

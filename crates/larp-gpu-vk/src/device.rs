@@ -221,6 +221,7 @@ pub struct VkDevice {
     pub has_barycentric: bool,
     pub has_interlock: bool,
     pub has_image_int64: bool,
+    pub has_image_sliced_view_3d: bool,
     pub has_sparse_buffer: bool,
     pub copy_queue_supports_sparse: bool,
     pub max_sampler_lod_bias: f32,

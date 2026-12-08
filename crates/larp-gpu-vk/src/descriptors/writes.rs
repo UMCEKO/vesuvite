@@ -456,9 +456,17 @@ impl DescriptorManager {
             desc.first_array_slice,
             desc.array_size,
         );
+        let mip_depth = (u32::from(entry.desc.depth_or_array_size) >> desc.mip_slice.min(31)).max(1);
+        let slice_3d = resolve_uav_3d_slices(
+            view_type,
+            desc.first_array_slice,
+            desc.array_size,
+            mip_depth,
+            self.device.has_image_sliced_view_3d,
+        );
         let aspect = resolve_image_aspect(entry.aspect, vk_fmt, desc.format, desc.plane_slice);
 
-        match self.resources.get_or_create_image_view_with_usage(
+        match self.resources.get_or_create_image_view_with_slice(
             image,
             view_type,
             vk_fmt,
@@ -469,6 +477,7 @@ impl DescriptorManager {
             layer_count,
             vk::ComponentMapping::default(),
             vk::ImageUsageFlags::STORAGE,
+            slice_3d,
         ) {
             Ok(view) => {
                 let sampled_view = if entry.usage.contains(vk::ImageUsageFlags::SAMPLED) {

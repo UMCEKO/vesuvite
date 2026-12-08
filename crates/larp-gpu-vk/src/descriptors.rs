@@ -507,7 +507,7 @@ pub struct DescriptorManager {
     sampler_slots: u32,
     warn_budget: AtomicU32,
     samplers: RwLock<HashMap<SamplerKey, vk::Sampler>>,
-    static_sampler_sets: RwLock<HashMap<Vec<(u32, SamplerKey)>, StaticSamplerSet>>,
+    static_sampler_sets: RwLock<HashMap<(u32, Vec<(u32, SamplerKey)>), StaticSamplerSet>>,
     static_sampler_pools: Mutex<Vec<vk::DescriptorPool>>,
     pipeline_layouts: RwLock<HashMap<(u64, u64), vk::PipelineLayout>>,
     heaps: RwLock<HashMap<DescHeapHandle, Arc<DescHeapEntry>>>,

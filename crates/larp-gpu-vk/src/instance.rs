@@ -43,6 +43,7 @@ pub struct VkInstance {
     pub has_xcb: bool,
     pub has_headless: bool,
     pub has_swapchain_colorspace: bool,
+    pub has_surface_maintenance1: bool,
     debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
     recent_debug_messages: Arc<Mutex<VecDeque<String>>>,
 }
@@ -77,6 +78,9 @@ impl VkInstance {
         let _ = push_ext(vk::KHR_XLIB_SURFACE_NAME);
         let has_headless = push_ext(vk::EXT_HEADLESS_SURFACE_NAME);
         let has_swapchain_colorspace = push_ext(vk::EXT_SWAPCHAIN_COLORSPACE_NAME);
+        let has_surface_caps2 = push_ext(vk::KHR_GET_SURFACE_CAPABILITIES2_NAME);
+        let has_surface_maintenance1 =
+            has_surface_caps2 && push_ext(vk::EXT_SURFACE_MAINTENANCE1_NAME);
         let enable_debug_utils = want_debug_utils && push_ext(vk::EXT_DEBUG_UTILS_NAME);
 
         let mut all_ext_names: Vec<&CStr> = ext_names.clone();
@@ -179,6 +183,7 @@ impl VkInstance {
             has_xcb,
             has_headless,
             has_swapchain_colorspace,
+            has_surface_maintenance1,
             debug_messenger,
             recent_debug_messages,
         }))

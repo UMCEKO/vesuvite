@@ -26,6 +26,8 @@ fn image_key(base_mip: u32, base_layer: u32) -> ImageViewKey {
         mip_count: 1,
         base_layer,
         layer_count: 1,
+        slice_offset: 0,
+        slice_count: 0,
         swizzle: [0; 4],
         usage: vk::ImageUsageFlags::SAMPLED,
     }

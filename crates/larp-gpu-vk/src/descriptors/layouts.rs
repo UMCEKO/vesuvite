@@ -1,6 +1,20 @@
 use super::*;
 use std::collections::HashSet;
 
+pub(super) fn pre_rast_static_sampler_stages(has_mesh: bool) -> vk::ShaderStageFlags {
+    let mut flags = vk::ShaderStageFlags::VERTEX
+        | vk::ShaderStageFlags::GEOMETRY
+        | vk::ShaderStageFlags::COMPUTE;
+    if has_mesh {
+        flags |= vk::ShaderStageFlags::MESH_EXT | vk::ShaderStageFlags::TASK_EXT;
+    }
+    flags
+}
+
+pub(super) fn frag_static_sampler_stages() -> vk::ShaderStageFlags {
+    vk::ShaderStageFlags::FRAGMENT
+}
+
 pub(super) fn static_sampler_layout_flags(descbuf: bool) -> vk::DescriptorSetLayoutCreateFlags {
     if descbuf {
         vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT
@@ -234,32 +248,34 @@ impl DescriptorManager {
     pub fn get_or_create_static_sampler_set(
         &self,
         samplers: &[StaticSamplerDesc],
+        stage_flags: vk::ShaderStageFlags,
     ) -> BackendResult<StaticSamplerSet> {
-        let mut key = Vec::with_capacity(samplers.len());
+        let mut samplers_key = Vec::with_capacity(samplers.len());
         let already_ordered = samplers
             .windows(2)
             .all(|w| w[0].shader_register < w[1].shader_register);
         if already_ordered {
             for s in samplers {
-                key.push((s.shader_register, SamplerKey::from_desc(&static_to_sampler_desc(s))));
+                samplers_key.push((s.shader_register, SamplerKey::from_desc(&static_to_sampler_desc(s))));
             }
         } else {
             let mut ordered: Vec<&StaticSamplerDesc> = samplers.iter().collect();
             ordered.sort_by_key(|s| s.shader_register);
             ordered.dedup_by_key(|s| s.shader_register);
             for s in ordered {
-                key.push((s.shader_register, SamplerKey::from_desc(&static_to_sampler_desc(s))));
+                samplers_key.push((s.shader_register, SamplerKey::from_desc(&static_to_sampler_desc(s))));
             }
         }
+        let cache_key = (stage_flags.as_raw(), samplers_key);
 
         {
             let cache = self.static_sampler_sets.read().unwrap();
-            if let Some(&existing) = cache.get(&key) {
+            if let Some(&existing) = cache.get(&cache_key) {
                 return Ok(existing);
             }
         }
 
-        let mut resolved = Vec::with_capacity(key.len());
+        let mut resolved = Vec::with_capacity(cache_key.1.len());
         if already_ordered {
             for s in samplers {
                 let vk_sampler = self.get_or_create_sampler(&static_to_sampler_desc(s))?;
@@ -276,13 +292,13 @@ impl DescriptorManager {
         }
 
         let mut cache = self.static_sampler_sets.write().unwrap();
-        if let Some(&existing) = cache.get(&key) {
+        if let Some(&existing) = cache.get(&cache_key) {
             return Ok(existing);
         }
 
         let descbuf = self.device.uses_descriptor_buffer();
         if let Some(caps) = self.device.desc_buffer.as_ref() {
-            let unique = unique_sampler_count(cache.keys(), &key);
+            let unique = unique_sampler_count(cache.keys().map(|(_, v)| v), &cache_key.1);
             check_embedded_sampler_limits(
                 unique,
                 resolved.len(),
@@ -300,7 +316,7 @@ impl DescriptorManager {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(reg)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .stage_flags(vk::ShaderStageFlags::ALL)
+                    .stage_flags(stage_flags)
                     .immutable_samplers(&sampler_handles[i])
             })
             .collect();
@@ -331,7 +347,7 @@ impl DescriptorManager {
         };
 
         let result = StaticSamplerSet { layout, set };
-        cache.insert(key, result);
+        cache.insert(cache_key, result);
         Ok(result)
     }
 
@@ -344,15 +360,16 @@ impl DescriptorManager {
         Option<SamplerSetBind>,
         Option<SamplerSetBind>,
     )> {
+        let s1_stages = pre_rast_static_sampler_stages(self.device.ext_mesh_shader.is_some());
         let s1 = if stage0_samplers.is_empty() {
             None
         } else {
-            Some(self.get_or_create_static_sampler_set(stage0_samplers)?)
+            Some(self.get_or_create_static_sampler_set(stage0_samplers, s1_stages)?)
         };
         let s2 = if ps_samplers.is_empty() {
             None
         } else {
-            Some(self.get_or_create_static_sampler_set(ps_samplers)?)
+            Some(self.get_or_create_static_sampler_set(ps_samplers, frag_static_sampler_stages())?)
         };
 
         let l1 = s1.map_or(self.empty_set_layout, |s| s.layout);
@@ -372,10 +389,12 @@ impl DescriptorManager {
         &self,
         stage0_samplers: &[StaticSamplerDesc],
     ) -> BackendResult<vk::PipelineLayout> {
+        let s1_stages = pre_rast_static_sampler_stages(self.device.ext_mesh_shader.is_some());
         let l1 = if stage0_samplers.is_empty() {
             self.empty_set_layout
         } else {
-            self.get_or_create_static_sampler_set(stage0_samplers)?.layout
+            self.get_or_create_static_sampler_set(stage0_samplers, s1_stages)?
+                .layout
         };
         self.get_or_create_pipeline_layout_raw(l1, vk::DescriptorSetLayout::null())
     }
@@ -387,7 +406,8 @@ impl DescriptorManager {
         let l2 = if ps_samplers.is_empty() {
             self.empty_set_layout
         } else {
-            self.get_or_create_static_sampler_set(ps_samplers)?.layout
+            self.get_or_create_static_sampler_set(ps_samplers, frag_static_sampler_stages())?
+                .layout
         };
         self.get_or_create_pipeline_layout_raw(vk::DescriptorSetLayout::null(), l2)
     }

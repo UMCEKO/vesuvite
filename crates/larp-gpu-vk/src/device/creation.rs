@@ -34,6 +34,7 @@ impl VkDevice {
         let has_maintenance8 = has_ext(&avail_exts, KHR_MAINTENANCE8_NAME);
         let has_custom_border = has_ext(&avail_exts, vk::EXT_CUSTOM_BORDER_COLOR_NAME);
         let has_image_2d_of_3d = has_ext(&avail_exts, vk::EXT_IMAGE_2D_VIEW_OF_3D_NAME);
+        let has_image_sliced_3d = has_ext(&avail_exts, vk::EXT_IMAGE_SLICED_VIEW_OF_3D_NAME);
         let has_interlock = has_ext(&avail_exts, vk::EXT_FRAGMENT_SHADER_INTERLOCK_NAME);
         let has_image_int64 = has_ext(&avail_exts, vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME);
         let has_calibrated_ts_ext = has_ext(&avail_exts, vk::EXT_CALIBRATED_TIMESTAMPS_NAME);
@@ -43,7 +44,8 @@ impl VkDevice {
         let has_barycentric = has_ext(&avail_exts, vk::KHR_FRAGMENT_SHADER_BARYCENTRIC_NAME);
         let has_present_id = has_ext(&avail_exts, vk::KHR_PRESENT_ID_NAME);
         let has_present_wait = has_present_id && has_ext(&avail_exts, vk::KHR_PRESENT_WAIT_NAME);
-        let has_swapchain_maint1 = has_ext(&avail_exts, vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME);
+        let has_swapchain_maint1 = instance.has_surface_maintenance1
+            && has_ext(&avail_exts, vk::EXT_SWAPCHAIN_MAINTENANCE1_NAME);
         let has_diag_checkpoints = has_ext(&avail_exts, vk::NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_NAME);
         let has_device_fault = has_ext(&avail_exts, vk::EXT_DEVICE_FAULT_NAME);
         let has_vertex_divisor_khr = has_ext(&avail_exts, vk::KHR_VERTEX_ATTRIBUTE_DIVISOR_NAME);
@@ -78,6 +80,7 @@ impl VkDevice {
         add_ext(has_maintenance5, vk::KHR_MAINTENANCE5_NAME);
         add_ext(has_custom_border, vk::EXT_CUSTOM_BORDER_COLOR_NAME);
         add_ext(has_image_2d_of_3d, vk::EXT_IMAGE_2D_VIEW_OF_3D_NAME);
+        add_ext(has_image_sliced_3d, vk::EXT_IMAGE_SLICED_VIEW_OF_3D_NAME);
         add_ext(has_interlock, vk::EXT_FRAGMENT_SHADER_INTERLOCK_NAME);
         add_ext(has_image_int64, vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME);
         add_ext(has_calibrated_ts_ext, vk::EXT_CALIBRATED_TIMESTAMPS_NAME);
@@ -187,6 +190,7 @@ impl VkDevice {
         let mut q_maint8 = PhysicalDeviceMaintenance8FeaturesKHR::default();
         let mut q_custom_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
         let mut q_img2d3d = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default();
+        let mut q_img_sliced_3d = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
         let mut q_interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
         let mut q_img_i64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let mut q_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
@@ -242,6 +246,9 @@ impl VkDevice {
             }
             if has_image_2d_of_3d {
                 q_features = q_features.push_next(&mut q_img2d3d);
+            }
+            if has_image_sliced_3d {
+                q_features = q_features.push_next(&mut q_img_sliced_3d);
             }
             if has_interlock {
                 q_features = q_features.push_next(&mut q_interlock);
@@ -347,6 +354,10 @@ impl VkDevice {
             q_vk12.shader_storage_buffer_array_non_uniform_indexing;
         e_vk12.shader_storage_image_array_non_uniform_indexing =
             q_vk12.shader_storage_image_array_non_uniform_indexing;
+        e_vk12.shader_uniform_texel_buffer_array_dynamic_indexing =
+            q_vk12.shader_uniform_texel_buffer_array_dynamic_indexing;
+        e_vk12.shader_storage_texel_buffer_array_dynamic_indexing =
+            q_vk12.shader_storage_texel_buffer_array_dynamic_indexing;
         e_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing =
             q_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing;
         e_vk12.shader_storage_texel_buffer_array_non_uniform_indexing =
@@ -445,6 +456,9 @@ impl VkDevice {
         e_img2d3d.image2_d_view_of3_d = q_img2d3d.image2_d_view_of3_d;
         e_img2d3d.sampler2_d_view_of3_d = q_img2d3d.sampler2_d_view_of3_d;
 
+        let mut e_img_sliced_3d = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
+        e_img_sliced_3d.image_sliced_view_of3_d = q_img_sliced_3d.image_sliced_view_of3_d;
+
         let mut e_interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
         e_interlock.fragment_shader_pixel_interlock = q_interlock.fragment_shader_pixel_interlock;
         e_interlock.fragment_shader_sample_interlock = q_interlock.fragment_shader_sample_interlock;
@@ -537,6 +551,8 @@ impl VkDevice {
                 || e_interlock.fragment_shader_sample_interlock == vk::TRUE);
         let image_int64_enabled =
             has_image_int64 && e_img_i64.shader_image_int64_atomics == vk::TRUE;
+        let image_sliced_3d_enabled =
+            has_image_sliced_3d && e_img_sliced_3d.image_sliced_view_of3_d == vk::TRUE;
         let robustness2_null_desc = has_robustness2 && e_robust2.null_descriptor == vk::TRUE;
         let robust_buf_enabled = e_core.robust_buffer_access == vk::TRUE;
         let robust_buf2_enabled = has_robustness2 && e_robust2.robust_buffer_access2 == vk::TRUE;
@@ -609,6 +625,9 @@ impl VkDevice {
         }
         if has_image_2d_of_3d {
             enabled_features2 = enabled_features2.push_next(&mut e_img2d3d);
+        }
+        if has_image_sliced_3d {
+            enabled_features2 = enabled_features2.push_next(&mut e_img_sliced_3d);
         }
         if has_interlock {
             enabled_features2 = enabled_features2.push_next(&mut e_interlock);
@@ -959,6 +978,7 @@ impl VkDevice {
             has_barycentric: barycentric_enabled,
             has_interlock: interlock_enabled,
             has_image_int64: image_int64_enabled,
+            has_image_sliced_view_3d: image_sliced_3d_enabled,
             has_sparse_buffer: sparse_buf_enabled,
             copy_queue_supports_sparse,
             max_sampler_lod_bias,

@@ -42,11 +42,42 @@ impl ResourceStore {
         swizzle: vk::ComponentMapping,
         usage: vk::ImageUsageFlags,
     ) -> BackendResult<vk::ImageView> {
+        self.get_or_create_image_view_with_slice(
+            id,
+            view_type,
+            format,
+            aspect,
+            base_mip,
+            mip_count,
+            base_layer,
+            layer_count,
+            swizzle,
+            usage,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_create_image_view_with_slice(
+        &self,
+        id: ImageId,
+        view_type: vk::ImageViewType,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        base_mip: u32,
+        mip_count: u32,
+        base_layer: u32,
+        layer_count: u32,
+        swizzle: vk::ComponentMapping,
+        usage: vk::ImageUsageFlags,
+        slice_3d: Option<(u32, u32)>,
+    ) -> BackendResult<vk::ImageView> {
         let format = if format == vk::Format::A8_UNORM_KHR && !self.device.has_maintenance5 {
             vk::Format::R8_UNORM
         } else {
             format
         };
+        let (slice_offset, slice_count) = slice_3d.unwrap_or((0, 0));
         let key = ImageViewKey {
             view_type: view_type.as_raw(),
             format: format.as_raw(),
@@ -55,6 +86,8 @@ impl ResourceStore {
             mip_count,
             base_layer,
             layer_count,
+            slice_offset,
+            slice_count,
             swizzle: [
                 swizzle.r.as_raw(),
                 swizzle.g.as_raw(),
@@ -86,6 +119,9 @@ impl ResourceStore {
             "image",
             || {
                 let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
+                let mut sliced_info = vk::ImageViewSlicedCreateInfoEXT::default()
+                    .slice_offset(slice_offset)
+                    .slice_count(slice_count);
                 let mut info = vk::ImageViewCreateInfo::default()
                     .image(record.entry.image)
                     .view_type(view_type)
@@ -100,6 +136,9 @@ impl ResourceStore {
                     });
                 if !usage.is_empty() {
                     info = info.push_next(&mut usage_info);
+                }
+                if slice_3d.is_some() {
+                    info = info.push_next(&mut sliced_info);
                 }
                 unsafe {
                     self.device
