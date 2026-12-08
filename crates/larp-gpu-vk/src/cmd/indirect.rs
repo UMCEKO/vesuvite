@@ -32,6 +32,7 @@ impl CmdManager {
         match sig_info.kind {
             IndirectKind::Draw => {
                 let stride = u64::from(sig_info.byte_stride.max(16));
+                let marker = self.emit_op_marker(&mut slot, crate::diag::OpKind::ExecIndirect);
                 let (ind_buf, ind_off, ind_stride) =
                     if (clamp_indirect_mask() & CLAMP_BIT_DRAW) != 0 {
                         match self.clamp_indirect_args(
@@ -57,6 +58,14 @@ impl CmdManager {
                 self.flush_gfx_push(&mut slot);
                 crate::prof::inc_draws_ind();
                 slot.note_rp_draw();
+                self.record_op_bound(
+                    &slot,
+                    marker,
+                    crate::diag::OpKind::ExecIndirect,
+                    arg_entry.gpu_va,
+                    arg_offset,
+                    max_count,
+                );
                 unsafe {
                     if let Some((cbuf, coff)) = count_vk {
                         raw.cmd_draw_indirect_count(
@@ -75,6 +84,7 @@ impl CmdManager {
             }
             IndirectKind::DrawIndexed => {
                 let stride = u64::from(sig_info.byte_stride.max(20));
+                let marker = self.emit_op_marker(&mut slot, crate::diag::OpKind::ExecIndirect);
                 let (ind_buf, ind_off, ind_stride) =
                     if (clamp_indirect_mask() & CLAMP_BIT_INDEXED) != 0 {
                         match self.clamp_indirect_args(
@@ -101,6 +111,14 @@ impl CmdManager {
                 self.flush_gfx_push(&mut slot);
                 crate::prof::inc_draws_ind();
                 slot.note_rp_draw();
+                self.record_op_bound(
+                    &slot,
+                    marker,
+                    crate::diag::OpKind::ExecIndirect,
+                    arg_entry.gpu_va,
+                    arg_offset,
+                    max_count,
+                );
                 unsafe {
                     if let Some((cbuf, coff)) = count_vk {
                         raw.cmd_draw_indexed_indirect_count(
@@ -126,6 +144,13 @@ impl CmdManager {
             IndirectKind::Dispatch => {
                 let stride = u64::from(sig_info.byte_stride.max(12));
                 self.end_rendering_slot(&mut slot);
+                self.emit_op_breadcrumb(
+                    &mut slot,
+                    crate::diag::OpKind::ExecIndirect,
+                    arg_entry.gpu_va,
+                    arg_offset,
+                    max_count,
+                );
                 self.emit_indirect_tap(
                     &mut slot,
                     "dispatch_indirect",
@@ -185,6 +210,7 @@ impl CmdManager {
                     return;
                 };
                 let stride = u64::from(sig_info.byte_stride.max(12));
+                let marker = self.emit_op_marker(&mut slot, crate::diag::OpKind::ExecIndirect);
                 let (ind_buf, ind_off, ind_stride) =
                     if (clamp_indirect_mask() & CLAMP_BIT_MESH) != 0 {
                         match self.clamp_indirect_args(
@@ -210,6 +236,14 @@ impl CmdManager {
                 self.flush_gfx_push(&mut slot);
                 crate::prof::inc_mesh_ind();
                 slot.note_rp_draw();
+                self.record_op_bound(
+                    &slot,
+                    marker,
+                    crate::diag::OpKind::ExecIndirect,
+                    arg_entry.gpu_va,
+                    arg_offset,
+                    max_count,
+                );
                 unsafe {
                     if let Some((cbuf, coff)) = count_vk {
                         ext.cmd_draw_mesh_tasks_indirect_count(
@@ -266,6 +300,13 @@ impl CmdManager {
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
+        self.emit_op_breadcrumb(
+            &mut slot,
+            crate::diag::OpKind::IndirectDirect,
+            arg_entry.gpu_va,
+            arg_offset,
+            max_count,
+        );
         self.emit_indirect_tap(
             &mut slot,
             "dispatch_direct",

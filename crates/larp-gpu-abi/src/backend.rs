@@ -195,6 +195,10 @@ pub trait HostBackend: Send + Sync + 'static {
     fn flush_debug_messages(&self);
     fn wait_idle(&self);
     fn dump_gpu_hang_diagnostics(&self) {}
+    fn dump_gpu_hang_diagnostics_for(&self, reason: crate::HangReason) {
+        let _ = reason;
+        self.dump_gpu_hang_diagnostics();
+    }
     fn gpu_busy_percent_and_reset(&self) -> Option<f32> {
         None
     }

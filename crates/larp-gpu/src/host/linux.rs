@@ -9,6 +9,11 @@ use larp_gpu_abi::{
     QueueKind, SwapchainHandle,
 };
 
+mod hang_report;
+pub(crate) mod war_diag;
+#[allow(unused_imports)]
+pub(crate) use war_diag::{WarKind, WarSpace, note_war_title_write, note_war_write};
+
 mod stats;
 #[allow(unused_imports)]
 pub use stats::*;
@@ -65,6 +70,7 @@ pub(crate) struct Host {
     card_send_submitted: AtomicU64,
     card_ring: Mutex<Option<CardUploadRing>>,
     present_pool: Mutex<PresentPool>,
+    hang_latch: larp_gpu_abi::HangLatch,
 }
 
 impl Host {
@@ -142,6 +148,7 @@ impl Host {
             card_send_submitted: AtomicU64::new(0),
             card_ring: Mutex::new(None),
             present_pool: Mutex::new(PresentPool::default()),
+            hang_latch: larp_gpu_abi::HangLatch::new(),
         })
     }
 

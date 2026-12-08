@@ -15,7 +15,8 @@ impl VulkanBackend {
             Arc::clone(&device),
             Arc::clone(&descriptors),
         )?);
-        let shaders = Arc::new(InternalShaders::new(Arc::clone(&device))?);
+        let _ = device.live_va.set(Arc::downgrade(&resources));
+        let _ = device.live_descriptors.set(Arc::downgrade(&descriptors));        let shaders = Arc::new(InternalShaders::new(Arc::clone(&device))?);
         let rt = Arc::new(RtManager::new(
             Arc::clone(&device),
             Arc::clone(&resources),

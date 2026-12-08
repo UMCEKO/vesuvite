@@ -148,6 +148,8 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
+            #[cfg(target_os = "linux")]
+            crate::host::note_war_write(crate::host::WarKind::StagingCut, made.buffer.id(), 0, len);
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
@@ -192,6 +194,8 @@ impl Staging {
         let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
         a.used += piece;
+        #[cfg(target_os = "linux")]
+        crate::host::note_war_write(crate::host::WarKind::StagingCut, a.buffer.id(), at, at + piece);
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).

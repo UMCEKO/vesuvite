@@ -436,11 +436,30 @@ impl RtManager {
             self.descriptors
                 .unregister_tlas_handle(entry.gpu_va, entry.handle);
         }
+        self.record_accel_tombstone(&entry);
         if let Some(ext) = self.device.ext_accel_struct.as_ref() {
             unsafe {
                 ext.destroy_acceleration_structure(entry.handle, None);
             }
         }
+    }
+
+    fn record_accel_tombstone(&self, entry: &AccelStructEntry) {
+        if entry.gpu_va == 0 {
+            return;
+        }
+        let (kind, label) = match entry.level {
+            AccelStructLevel::TopLevel => (crate::diag::VaKind::Tlas, "tlas"),
+            AccelStructLevel::BottomLevel => (crate::diag::VaKind::Blas, "blas"),
+        };
+        self.device.va_tombs.record(crate::diag::Tombstone {
+            kind,
+            handle: entry.handle.as_raw(),
+            va_start: entry.gpu_va,
+            va_end: entry.gpu_va.saturating_add(entry.size),
+            label,
+            destroyed_at_submit_seq: self.device.diag.last_submit_seq(),
+        });
     }
 
     pub fn accel_struct_gpu_address(&self, accel: AccelStructHandle) -> u64 {

@@ -6,6 +6,14 @@ use std::time::Instant;
 use ash::vk;
 use larp_gpu_abi::{FenceHandle, QueueKind};
 
+pub mod bound;
+pub mod submit_ring;
+pub mod va_map;
+
+pub use bound::*;
+pub use submit_ring::*;
+pub use va_map::*;
+
 pub const BREADCRUMB_RING_SIZE: usize = 65536;
 pub const INDIRECT_TAP_SLOTS: usize = 4096;
 pub const INDIRECT_TAP_STRIDE: usize = 16;
@@ -86,6 +94,8 @@ pub struct BreadcrumbTracker {
     tap_next: AtomicU64,
     tap_meta: Mutex<Vec<IndirectTapMeta>>,
     clamp_hit_count: AtomicU64,
+    latch: larp_gpu_abi::HangLatch,
+    bound_ring: Mutex<Vec<(u32, BoundSnap)>>,
 }
 
 unsafe impl Send for BreadcrumbTracker {}
@@ -123,7 +133,38 @@ impl BreadcrumbTracker {
             tap_next: AtomicU64::new(0),
             tap_meta: Mutex::new(tap_meta),
             clamp_hit_count: AtomicU64::new(0),
+            latch: larp_gpu_abi::HangLatch::new(),
+            bound_ring: Mutex::new(if breadcrumbs_enabled() {
+                vec![(0, BoundSnap::default()); BREADCRUMB_RING_SIZE]
+            } else {
+                Vec::new()
+            }),
         }
+    }
+
+    pub fn latch(&self) -> &larp_gpu_abi::HangLatch {
+        &self.latch
+    }
+
+    pub fn record_bound(&self, id: u32, snap: BoundSnap) {
+        let mut ring = self.bound_ring.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.is_empty() {
+            return;
+        }
+        let len = ring.len();
+        ring[id as usize % len] = (id, snap);
+    }
+
+    pub fn bound_for(&self, id: u32) -> Option<BoundSnap> {
+        if id == 0 {
+            return None;
+        }
+        let ring = self.bound_ring.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.is_empty() {
+            return None;
+        }
+        let (slot_id, snap) = ring[id as usize % ring.len()];
+        (slot_id == id).then_some(snap)
     }
 
     fn alloc_host_buffer(
@@ -527,6 +568,7 @@ struct GpuBusyState {
     accumulated_busy_ns: u64,
     active_interval_start: Option<Instant>,
     in_flight: Vec<InFlightSubmit>,
+    ring: SubmitRing,
 }
 
 pub struct GpuBusyTracker {
@@ -545,14 +587,33 @@ impl GpuBusyTracker {
                 accumulated_busy_ns: 0,
                 active_interval_start: None,
                 in_flight: Vec::new(),
+                ring: SubmitRing::new(),
             }),
             log_timing,
         }
     }
 
-    pub fn on_submit(&self, queue: QueueKind, signals: &[(FenceHandle, u64)]) {
+    pub fn ring_snapshot(&self) -> ([SubmitRecord; SUBMIT_RING_LEN], usize) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.ring.snapshot()
+    }
+
+    pub fn record_ring_and_submit(
+        &self,
+        rec: Option<SubmitRecord>,
+        in_flight: Option<(QueueKind, &[(FenceHandle, u64)])>,
+    ) {
+        if rec.is_none() && in_flight.is_none() {
+            return;
+        }
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = rec {
+            st.ring.push(rec);
+        }
+        let Some((queue, signals)) = in_flight else {
+            return;
+        };
         if st.active_interval_start.is_none() {
             st.active_interval_start = Some(now);
         }
@@ -705,7 +766,40 @@ mod tests {
             tap_next: AtomicU64::new(0),
             tap_meta: Mutex::new(Vec::new()),
             clamp_hit_count: AtomicU64::new(0),
+            latch: larp_gpu_abi::HangLatch::new(),
+            bound_ring: Mutex::new(Vec::new()),
         }
+    }
+
+    fn test_tracker_with_bound_ring() -> BreadcrumbTracker {
+        BreadcrumbTracker {
+            bound_ring: Mutex::new(vec![(0, BoundSnap::default()); 8]),
+            ..test_tracker()
+        }
+    }
+
+    #[test]
+    fn bound_ring_is_noop_when_empty() {
+        let tracker = test_tracker();
+        tracker.record_bound(1, BoundSnap::default());
+        assert_eq!(tracker.bound_for(1), None);
+    }
+
+    #[test]
+    fn bound_ring_exact_id_match_and_wrap_guard() {
+        let tracker = test_tracker_with_bound_ring();
+        let snap = BoundSnap {
+            op: OpKind::Dispatch,
+            gfx_pso: 7,
+            ..Default::default()
+        };
+        tracker.record_bound(3, snap);
+        assert_eq!(tracker.bound_for(3), Some(snap));
+        assert_eq!(tracker.bound_for(11), None);
+        assert_eq!(tracker.bound_for(0), None);
+        tracker.record_bound(11, BoundSnap::default());
+        assert_eq!(tracker.bound_for(3), None);
+        assert!(tracker.bound_for(11).is_some());
     }
 
     fn test_tracker_with_tap(backing: &mut [u32]) -> BreadcrumbTracker {
@@ -848,7 +942,8 @@ mod tests {
         let tracker = GpuBusyTracker::new();
         let fence = FenceHandle::from_parts(1, 1);
         let _ = tracker.take_percent_and_reset();
-        tracker.on_submit(QueueKind::Graphics, &[(fence, 1)]);
+        let signals = [(fence, 1)];
+        tracker.record_ring_and_submit(None, Some((QueueKind::Graphics, &signals[..])));
         thread::sleep(Duration::from_millis(10));
         tracker.on_fence_observed(fence, 1);
         let pct = tracker.take_percent_and_reset().expect("busy percent");
@@ -856,5 +951,26 @@ mod tests {
         thread::sleep(Duration::from_millis(5));
         let idle = tracker.take_percent_and_reset().expect("idle percent");
         assert_eq!(idle, 0.0);
+    }
+
+    #[test]
+    fn record_ring_and_submit_splits_ring_and_in_flight() {
+        let tracker = GpuBusyTracker::new();
+        let fence = FenceHandle::from_parts(2, 1);
+        let rec = SubmitRecord {
+            submit_seq: 7,
+            ..Default::default()
+        };
+        tracker.record_ring_and_submit(Some(rec), None);
+        assert_eq!(tracker.ring_snapshot().1, 1);
+        assert!(tracker.pending_fences().is_empty());
+        let signals = [(fence, 3)];
+        tracker.record_ring_and_submit(Some(rec), Some((QueueKind::Compute, &signals[..])));
+        let (snap, n) = tracker.ring_snapshot();
+        assert_eq!(n, 2);
+        assert_eq!([snap[0].seq, snap[1].seq], [1, 2]);
+        assert_eq!(tracker.pending_fences(), vec![fence]);
+        tracker.record_ring_and_submit(None, None);
+        assert_eq!(tracker.ring_snapshot().1, 2);
     }
 }

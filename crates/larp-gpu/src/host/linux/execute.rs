@@ -85,6 +85,71 @@ pub(super) fn diag_backs_take(submission: u64) -> Vec<DiagBackSnap> {
     diag_backs_snaps().lock().unwrap_or_else(|e| e.into_inner()).remove(&submission).unwrap_or_default()
 }
 
+fn pre_copy_dsts(lists: &[&HostList]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for l in lists {
+        let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        for step in &d.steps {
+            if let LinuxStep::Copy(dst, _, len) = step {
+                out.push((*dst as u64, dst.saturating_add(*len) as u64));
+            }
+        }
+    }
+    out
+}
+
+fn shadow_buffer_reads(lists: &[&HostList], reads: &mut Vec<war_diag::WarRange>) {
+    let mut push = |buf: BufferId, lo: u64, hi: u64| {
+        reads.push(war_diag::WarRange { space: WarSpace::Buffer(buf), lo, hi, kind: WarKind::MappedWrite });
+    };
+    for l in lists {
+        let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        for sh in d.copies_held.values().filter(|sh| !sh.carded()) {
+            push(sh.buffer, 0, sh.span().1);
+        }
+        for step in &d.steps {
+            let (LinuxStep::Refresh(sh, addr, len, _) | LinuxStep::Exact(sh, addr, len, _)) = step else {
+                continue;
+            };
+            if sh.carded() || d.copies_held.contains_key(&(Arc::as_ptr(sh) as usize)) {
+                continue;
+            }
+            let (start, size) = sh.span();
+            let at = |a: usize| (a as u64).saturating_sub(start).min(size);
+            push(sh.buffer, at(*addr), at(addr.saturating_add(*len)));
+        }
+    }
+}
+
+fn copy_up_reads(
+    reads: &mut Vec<war_diag::WarRange>,
+    kind: WarKind,
+    copies: impl Iterator<Item = (BufferId, u64, u64)>,
+) {
+    for (buf, lo, len) in copies {
+        let space = WarSpace::Buffer(buf);
+        reads.push(war_diag::WarRange { space, lo, hi: lo.saturating_add(len), kind });
+    }
+}
+
+fn flight_title_reads(flight: &InFlightSubmit) -> Vec<war_diag::WarRange> {
+    let mut reads = Vec::new();
+    let mut push = |at: usize, len: usize, kind| {
+        let (lo, hi) = (at as u64, at.saturating_add(len) as u64);
+        reads.push(war_diag::WarRange { space: WarSpace::Title, lo, hi, kind });
+    };
+    for &(_, dst, [row, rows, pitch]) in &flight.backs {
+        push(dst, backs_span(row, rows, pitch), WarKind::Back);
+    }
+    for &(at, _, n) in &flight.writes {
+        push(at, n, WarKind::MappedWrite);
+    }
+    for (_, at, len) in &flight.gpu_writes {
+        push(*at, *len, WarKind::GpuWrite);
+    }
+    reads
+}
+
 pub(super) fn release_lock_then_settle<T>(guard: std::sync::MutexGuard<'_, T>, settle: impl FnOnce()) {
     drop(guard);
     settle();
@@ -205,6 +270,11 @@ impl Host {
             drop(self.reap_lock.lock().unwrap_or_else(|e| e.into_inner()));
             PROF_WAIT_HAZARD_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
+        if war_diag::war_on() {
+            for (lo, hi) in pre_copy_dsts(lists) {
+                war_diag::note_war_title_write(WarKind::PreCopy, lo, hi);
+            }
+        }
     }
 
     fn diag_backs_snapshot(&self, flight: &InFlightSubmit) {
@@ -268,6 +338,9 @@ impl Host {
                 self.finish_entry_work(&mut flight);
                 self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
                 FINISHED.fetch_max(this_submission, Ordering::Release);
+                if let Some(war) = war_diag::war() {
+                    war.retire_upto(this_submission);
+                }
                 let had_trailing = drain_trailing_signals(&self.in_flight, |fence, value| {
                     crate::fence::set(fence as crate::object::This, value);
                 });
@@ -281,6 +354,9 @@ impl Host {
         } else {
             if diag_backs_on() {
                 diag_backs_take(this_submission);
+            }
+            if let Some(war) = war_diag::war() {
+                war.forget(this_submission);
             }
             if let Some(cv) = copy_val {
                 self.wait_copy_fence(cv);
@@ -302,9 +378,14 @@ impl Host {
         let exec_guard = self.execute_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.try_reap_in_flight();
         while let Some(oldest) = self.oldest_in_flight_above(MAX_IN_FLIGHT) {
+            if self.hang_latch.lost_latched() {
+                break;
+            }
             PROF_SYNC_OTHER.fetch_add(1, Ordering::Relaxed);
             let wt = Instant::now();
-            self.wait_fence_raw(oldest);
+            if !self.wait_fence_raw(oldest) {
+                break;
+            }
             self.reap_in_flight();
             PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
@@ -324,6 +405,7 @@ impl Host {
             crate::descriptor::make_waiting();
             crate::slotfree::send();
             let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+            let prep_guard = war_diag::preparing(this_submission);
             let object_uploads = crate::texevents::take_objects();
             crate::shadow::preparing(this_submission);
             run_before_submit_batch(lists);
@@ -352,6 +434,18 @@ impl Host {
                 None
             };
             crate::sparse::send(self);
+            let war = war_diag::war();
+            if let Some(war) = war {
+                let mut reads = Vec::new();
+                shadow_buffer_reads(lists, &mut reads);
+                let small = small_copy_owned.iter().chain(&small_readback);
+                copy_up_reads(&mut reads, WarKind::SmallSend, small.map(|s| (s.upload.id(), s.offset, s.len)));
+                if let Some((queued, _)) = &heap_sends {
+                    let heap = queued.iter().map(|q| (q.buffer.id(), q.offset, q.len));
+                    copy_up_reads(&mut reads, WarKind::HeapFeed, heap);
+                }
+                war.record_reads(this_submission, self.present_seq.load(Ordering::Acquire), reads);
+            }
             let mut copy_batch = self.record_and_submit_copy_queue(pieces_copies, small_copy_owned, heap_sends);
             let copy_val = copy_batch.fence_val;
             if vk_stats_on() {
@@ -365,6 +459,10 @@ impl Host {
                 }
             }
             let mut side = self.record_side_sends(object_uploads, small_readback);
+            if let Some(war) = war {
+                let reads = std::mem::take(&mut side.war_reads);
+                war.record_reads(this_submission, self.present_seq.load(Ordering::Acquire), reads);
+            }
             for l in lists {
                 l.layouts_submitted();
             }
@@ -381,6 +479,10 @@ impl Host {
             flight._held.append(&mut side.held);
             for l in lists {
                 l.take_for_flight(&mut flight);
+            }
+            if let Some(war) = war {
+                let present_seq = self.present_seq.load(Ordering::Acquire);
+                war.record_reads(this_submission, present_seq, flight_title_reads(&flight));
             }
             if diag_backs_on() && !flight.backs.is_empty() {
                 self.diag_backs_snapshot(&flight);
@@ -404,6 +506,7 @@ impl Host {
             let readback = needs_readback_settle(self.sync_config, has_backs, has_mapped);
             let settle = plan_settle(sync_each, sync_submit_on(), has_dump, readback);
             PROF_EXEC_PREP_NS.fetch_add(prep_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            drop(prep_guard);
             if settle != SettleMode::Async {
                 if has_backs {
                     PROF_SYNC_BACKS.fetch_add(1, Ordering::Relaxed);
@@ -493,6 +596,9 @@ impl Host {
                     }
                 }
                 flight.fence_val = last_fence;
+                if let Some(war) = war {
+                    war.set_fence(this_submission, last_fence);
+                }
                 self.finish_inline(flight, lists, this_submission, copy_val, ok);
                 None
             } else {
@@ -513,6 +619,9 @@ impl Host {
                             l.note_submitted(v);
                         }
                         flight.fence_val = v;
+                        if let Some(war) = war {
+                            war.set_fence(this_submission, v);
+                        }
                         match settle {
                             SettleMode::Async => Some(flight),
                             SettleMode::Reaped => {

@@ -94,6 +94,9 @@ impl HostBackend for VulkanBackend {
     fn dump_gpu_hang_diagnostics(&self) {
         self.device.dump_gpu_hang_diagnostics();
     }
+    fn dump_gpu_hang_diagnostics_for(&self, reason: larp_gpu_abi::HangReason) {
+        self.device.dump_gpu_hang_diagnostics_for(reason);
+    }
     fn gpu_busy_percent_and_reset(&self) -> Option<f32> {
         self.device.gpu_busy_percent_and_reset()
     }

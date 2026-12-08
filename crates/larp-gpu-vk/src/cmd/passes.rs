@@ -148,6 +148,7 @@ impl CmdManager {
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
         self.end_rendering_slot(&mut slot);
         slot.invalidate_bindings();
+        self.emit_op_breadcrumb(&mut slot, crate::diag::OpKind::DepthPlane, 0, 0, 0);
         self.shaders.draw_depth_plane_sub(
             slot.buf,
             &self.resources,
@@ -350,6 +351,10 @@ impl CmdManager {
         let q_build = self
             .prof
             .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+        if crate::diag::breadcrumbs_enabled() {
+            let dst_as_va = self.rt.accel_struct_gpu_address(builds[0].dst);
+            self.emit_op_breadcrumb(&mut slot, crate::diag::OpKind::BuildAs, dst_as_va, 0, 0);
+        }
         self.rt.cmd_build_accel_structs(slot.buf, builds);
         self.prof.end_scope(
             slot.buf,

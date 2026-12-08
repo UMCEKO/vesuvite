@@ -42,6 +42,14 @@ impl Host {
             return None;
         }
         let completed = self.completed_fence_value();
+        let picked = self.reserve_card_ring_at(total, completed);
+        if let Some((id, _, res)) = &picked {
+            super::war_diag::note_war_write_at(super::WarKind::CardRing, *id, res.offset, res.offset + total, completed);
+        }
+        picked
+    }
+
+    fn reserve_card_ring_at(&self, total: u64, completed: u64) -> Option<(BufferId, *mut u8, RingReserve)> {
         let mut old_ring: Option<CardUploadRing> = None;
         let mut guard = self.card_ring.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
@@ -70,10 +78,7 @@ impl Host {
                     };
                     let res = fresh.state.reserve(completed, total);
                     old_ring = guard.replace(fresh);
-                    let picked = res.and_then(|r| {
-                        let cur = guard.as_ref()?;
-                        Some((cur.buffer.id(), cur.ptr, r))
-                    });
+                    let picked = res.and_then(|r| guard.as_ref().map(|cur| (cur.buffer.id(), cur.ptr, r)));
                     drop(guard);
                     drop(old_ring);
                     return picked;

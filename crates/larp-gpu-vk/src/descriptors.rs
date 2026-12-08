@@ -537,6 +537,38 @@ impl DescriptorManager {
     fn tlas_lookup(&self, va: u64) -> Option<(vk::AccelerationStructureKHR, u64)> {
         self.tlas_by_va.read().unwrap().get(&va).copied()
     }
+
+    pub(crate) fn live_va_hit(&self, va: u64) -> Option<crate::diag::LiveHit> {
+        if let Some((handle, base, size)) = self.descbuf.as_ref().and_then(DescBufSet0::va_span)
+            && va >= base
+            && va - base < size
+        {
+            return Some(crate::diag::LiveHit {
+                kind: crate::diag::VaKind::DescriptorBuffer,
+                handle,
+                base,
+                size,
+                label: "desc_buf_set0",
+            });
+        }
+        let map = self.tlas_by_va.try_read().ok()?;
+        map.iter().find_map(|(&gpu_va, &(accel, addr))| {
+            let base = if gpu_va == va {
+                gpu_va
+            } else if addr != 0 && addr == va {
+                addr
+            } else {
+                return None;
+            };
+            Some(crate::diag::LiveHit {
+                kind: crate::diag::VaKind::Tlas,
+                handle: accel.as_raw(),
+                base,
+                size: 1,
+                label: "tlas",
+            })
+        })
+    }
 }
 
 impl Drop for DescriptorManager {
