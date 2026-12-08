@@ -1,5 +1,7 @@
 use super::*;
+use larp_gpu_abi::backend::PipelineCacheFlush;
 use std::cell::Cell;
+use std::sync::{Arc, mpsc};
 
 const UUID: &str = "00112233445566778899aabbccddeeff";
 const OTHER_UUID: &str = "ffeeddccbbaa99887766554433221100";
@@ -208,5 +210,235 @@ fn maint8_uuid_ignores_the_legacy_warmed_names_cache() {
     std::fs::write(&warmed, "#build=b1\n#v=2\nk\n").unwrap();
     assert!(load_warmed_names_from_uuid(&dir, "b1", Some(&maint8)).is_empty());
     assert!(!warmed.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_is_never_due_without_new_pipelines() {
+    assert!(!linux_flush_due(600_000, 0, 0, false, 0));
+    assert!(!linux_flush_due(600_000, 0, 0, true, 0));
+}
+
+#[test]
+fn bulk_flush_needs_a_hundred_new_pipelines_for_the_early_trigger() {
+    assert!(!linux_flush_due(30_000, 0, 99, true, 0));
+    assert!(!linux_flush_due(29_999, 0, 100, true, 500));
+    assert!(linux_flush_due(30_000, 0, 100, true, 500));
+}
+
+#[test]
+fn bulk_flush_backs_off_by_twenty_times_the_last_flush() {
+    assert!(!linux_flush_due(30_000, 0, 100, true, 3_000));
+    assert!(!linux_flush_due(59_999, 0, 100, true, 3_000));
+    assert!(linux_flush_due(60_000, 0, 100, true, 3_000));
+}
+
+#[test]
+fn bulk_flush_falls_back_to_five_minutes_for_few_pipelines() {
+    assert!(!linux_flush_due(299_999, 0, 1, true, 0));
+    assert!(linux_flush_due(300_000, 0, 1, true, 0));
+}
+
+#[test]
+fn non_bulk_flush_waits_a_minute() {
+    assert!(!linux_flush_due(59_999, 0, 1, false, 0));
+    assert!(linux_flush_due(60_000, 0, 1, false, 0));
+    assert!(!linux_flush_due(100_000, 50_000, 1, false, 0));
+}
+
+#[test]
+fn flush_linux_cache_returns_skipped_without_backend() {
+    assert_eq!(flush_linux_cache(false), PipelineCacheFlush::Skipped);
+    assert_eq!(flush_linux_cache(true), PipelineCacheFlush::Skipped);
+}
+
+#[test]
+fn flush_returns_skipped_and_keeps_unflushed_when_save_fails() {
+    let dir = test_dir("save-err");
+    let lock = Mutex::new(());
+    let warmed = RwLock::new(WarmedNames {
+        trusted: [("k1".to_owned(), None)].into_iter().collect(),
+        candidates: HashMap::new(),
+    });
+    let pending = Mutex::new([("k1".to_owned(), 1u64)].into_iter().collect());
+    let dirty = AtomicBool::new(true);
+    let state = FlushState {
+        lock: &lock,
+        warmed: &warmed,
+        pending: &pending,
+        dirty: &dirty,
+    };
+
+    let err_complete = flush_linux_cache_with(
+        &state,
+        false,
+        Some(dir.as_path()),
+        |_| PipelineCacheFlush::Complete,
+        |_, _, _| Err(std::io::Error::other("disk full")),
+    );
+    assert_eq!(err_complete, PipelineCacheFlush::Skipped);
+    assert_eq!(pending.lock().unwrap().get("k1"), Some(&1));
+    assert!(dirty.load(Relaxed));
+
+    let err_partial = flush_linux_cache_with(
+        &state,
+        false,
+        Some(dir.as_path()),
+        |_| PipelineCacheFlush::Partial { flushed_before_epoch: 2 },
+        |_, _, _| Err(std::io::Error::other("disk full")),
+    );
+    assert_eq!(err_partial, PipelineCacheFlush::Skipped);
+    assert_eq!(pending.lock().unwrap().get("k1"), Some(&1));
+    assert!(dirty.load(Relaxed));
+
+    let no_dir = flush_linux_cache_with(
+        &state,
+        false,
+        None,
+        |_| PipelineCacheFlush::Complete,
+        |_, _, _| Ok(()),
+    );
+    assert_eq!(no_dir, PipelineCacheFlush::Skipped);
+    assert_eq!(pending.lock().unwrap().get("k1"), Some(&1));
+
+    let ok = flush_linux_cache_with(
+        &state,
+        false,
+        Some(dir.as_path()),
+        |_| PipelineCacheFlush::Complete,
+        |_, _, _| Ok(()),
+    );
+    assert_eq!(ok, PipelineCacheFlush::Complete);
+    assert!(pending.lock().unwrap().is_empty());
+    assert!(!dirty.load(Relaxed));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_lock_skips_overlapping_opportunistic_and_serializes_final_last() {
+    struct SharedState {
+        lock: Mutex<()>,
+        warmed: RwLock<WarmedNames>,
+        pending: Mutex<HashMap<String, u64>>,
+        dirty: AtomicBool,
+    }
+    impl SharedState {
+        fn as_state(&self) -> FlushState<'_> {
+            FlushState {
+                lock: &self.lock,
+                warmed: &self.warmed,
+                pending: &self.pending,
+                dirty: &self.dirty,
+            }
+        }
+    }
+
+    let dir = test_dir("flush-lock");
+    write_legacy_cache(&dir);
+    let shared = Arc::new(SharedState {
+        lock: Mutex::new(()),
+        warmed: RwLock::new(WarmedNames {
+            trusted: [("first".to_owned(), None)].into_iter().collect(),
+            candidates: HashMap::new(),
+        }),
+        pending: Mutex::new([("first".to_owned(), 1u64)].into_iter().collect()),
+        dirty: AtomicBool::new(true),
+    });
+    let saved_snapshots: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let (opp_entered_tx, opp_entered_rx) = mpsc::channel();
+    let (opp_proceed_tx, opp_proceed_rx) = mpsc::channel();
+
+    let opp_thread = {
+        let shared = Arc::clone(&shared);
+        let saved = Arc::clone(&saved_snapshots);
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let state = shared.as_state();
+            flush_linux_cache_with(
+                &state,
+                false,
+                Some(dir.as_path()),
+                |is_final| {
+                    assert!(!is_final);
+                    opp_entered_tx.send(()).unwrap();
+                    opp_proceed_rx.recv().unwrap();
+                    PipelineCacheFlush::Partial { flushed_before_epoch: 2 }
+                },
+                |d, build, names| {
+                    let mut keys: Vec<String> = names.trusted.keys().cloned().collect();
+                    keys.sort_unstable();
+                    saved.lock().unwrap().push(keys);
+                    save_warmed_names_to_uuid(d, build, names, None)
+                },
+            )
+        })
+    };
+    opp_entered_rx.recv_timeout(Duration::from_secs(5)).expect("opportunistic entered");
+
+    let mut overlapping_called = false;
+    let skipped = flush_linux_cache_with(
+        &shared.as_state(),
+        false,
+        Some(dir.as_path()),
+        |_| {
+            overlapping_called = true;
+            PipelineCacheFlush::Complete
+        },
+        |_, _, _| Ok(()),
+    );
+    assert_eq!(skipped, PipelineCacheFlush::Skipped);
+    assert!(!overlapping_called);
+
+    shared.warmed.write().unwrap().note("second", None);
+    shared.pending.lock().unwrap().insert("second".to_owned(), 2);
+    shared.dirty.store(true, Relaxed);
+
+    let (final_entered_tx, final_entered_rx) = mpsc::channel();
+    let final_thread = {
+        let shared = Arc::clone(&shared);
+        let saved = Arc::clone(&saved_snapshots);
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let state = shared.as_state();
+            flush_linux_cache_with(
+                &state,
+                true,
+                Some(dir.as_path()),
+                |is_final| {
+                    assert!(is_final);
+                    final_entered_tx.send(()).unwrap();
+                    PipelineCacheFlush::Complete
+                },
+                |d, build, names| {
+                    let mut keys: Vec<String> = names.trusted.keys().cloned().collect();
+                    keys.sort_unstable();
+                    saved.lock().unwrap().push(keys);
+                    save_warmed_names_to_uuid(d, build, names, None)
+                },
+            )
+        })
+    };
+    assert!(final_entered_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+    opp_proceed_tx.send(()).unwrap();
+    assert_eq!(
+        opp_thread.join().unwrap(),
+        PipelineCacheFlush::Partial { flushed_before_epoch: 2 }
+    );
+    assert_eq!(final_thread.join().unwrap(), PipelineCacheFlush::Complete);
+
+    let snapshots = saved_snapshots.lock().unwrap();
+    assert_eq!(
+        *snapshots,
+        vec![
+            vec!["first".to_owned()],
+            vec!["first".to_owned(), "second".to_owned()],
+        ]
+    );
+    let on_disk = load_warmed_names_from_uuid(&dir, crate::shader_cache::build_hash_hex(), None);
+    assert!(on_disk.trusted.contains_key("first"));
+    assert!(on_disk.trusted.contains_key("second"));
+    assert!(shared.pending.lock().unwrap().is_empty());
+    assert!(!shared.dirty.load(Relaxed));
     let _ = std::fs::remove_dir_all(&dir);
 }

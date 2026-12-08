@@ -7,8 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use larp_formats::texture::RetileParams;
 use larp_gpu_abi::{
-    BackendError, BarrierAccess, BarrierSync, CmdListHandle, GlobalBarrier, HostBackend, MemoryKind, MemoryPool,
-    QueueKind, RetilePassDesc,
+    BackendError, BarrierAccess, BarrierSync, CmdListHandle, GlobalBarrier, HostBackend, MemoryKind, MemoryPool, RetilePassDesc,
 };
 
 use crate::host::OwnedBuffer;
@@ -28,10 +27,9 @@ struct Slab {
 
 struct State {
     slab: Option<Slab>,
-    pending: Vec<(u64, CmdListHandle)>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { slab: None, pending: Vec::new() });
+static STATE: Mutex<State> = Mutex::new(State { slab: None });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -214,19 +212,6 @@ fn cut_destination(backend: &dyn HostBackend, len: u64) -> Option<(OwnedBuffer, 
     }
 }
 
-fn reap(host: &crate::host::Host, backend: &dyn HostBackend) {
-    let done = host.completed_fence_value();
-    let ready: Vec<CmdListHandle> = {
-        let mut s = state();
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut s.pending).into_iter().partition(|(fence, _)| *fence <= done);
-        s.pending = waiting;
-        ready.into_iter().map(|(_, cmd)| cmd).collect()
-    };
-    for cmd in ready {
-        backend.destroy_cmd_list(cmd);
-    }
-}
-
 fn note_failure(what: &str, e: &BackendError) {
     if matches!(e, BackendError::Unsupported(_)) {
         if !UNSUPPORTED.swap(true, Ordering::Relaxed) {
@@ -237,8 +222,78 @@ fn note_failure(what: &str, e: &BackendError) {
     }
 }
 
-/// Retiles every part of every group from `bytes` on the card into one device buffer laid out as the parts' footprints say; the CPU detiles when this is `None`.
-pub(crate) fn retile_groups(bytes: &[u8], total: u64, groups: &[RetileGroup<'_>]) -> Option<(OwnedBuffer, u64)> {
+const MAX_GROUPS: u32 = 65_535;
+
+/// Whether the backend's retile dispatch accepts `desc`, so recording it later cannot fail.
+fn validate_pass_desc(desc: &RetilePassDesc) -> bool {
+    if desc.width == 0 || desc.height == 0 || desc.depth == 0 {
+        return false;
+    }
+    let linear = desc.linear != 0;
+    let needs_lut = !linear;
+    if desc.src_va == 0 || desc.dst_va == 0 || (needs_lut && desc.lut_va == 0) {
+        return false;
+    }
+    if desc.src_va % 4 != 0 || desc.dst_va % 4 != 0 || (needs_lut && desc.lut_va % 4 != 0) {
+        return false;
+    }
+    if !matches!(desc.element_bytes, 1 | 2 | 4 | 8 | 16) {
+        return false;
+    }
+    let elem_align = desc.element_bytes.min(4);
+    if desc.base % elem_align != 0 || (desc.depth > 1 && desc.slab_bytes % elem_align != 0) {
+        return false;
+    }
+    if desc.align_log2 >= 64 || desc.block_log2.iter().any(|&b| b >= 32) {
+        return false;
+    }
+    if desc.row_pitch % 4 != 0 || (desc.depth > 1 && desc.depth_pitch % 4 != 0) {
+        return false;
+    }
+    if u64::from(desc.row_pitch) < u64::from(desc.width) * u64::from(desc.element_bytes) {
+        return false;
+    }
+    if desc.depth > 1 && u64::from(desc.depth_pitch) < u64::from(desc.row_pitch) * u64::from(desc.height) {
+        return false;
+    }
+    let items = if desc.element_bytes >= 4 { desc.width } else { desc.width.saturating_mul(desc.element_bytes).div_ceil(4) };
+    items.div_ceil(64) <= MAX_GROUPS && desc.height <= MAX_GROUPS && desc.depth <= MAX_GROUPS
+}
+
+/// The compute passes of one retiled texture and the upload memory they read, to keep until the list that records them has finished.
+pub(crate) struct RetileJob {
+    _upload: OwnedBuffer,
+    passes: Vec<RetilePassDesc>,
+}
+
+/// A retile prepared but not recorded: the device buffer it fills, where in it, and the job that fills it.
+pub(crate) struct Retiled {
+    pub(crate) buffer: OwnedBuffer,
+    pub(crate) at: u64,
+    pub(crate) job: RetileJob,
+}
+
+/// Records the passes of `jobs` into `cmd`, then one compute-to-copy barrier; whether any pass was recorded.
+pub(crate) fn record_jobs(backend: &dyn HostBackend, cmd: CmdListHandle, jobs: &[RetileJob]) -> bool {
+    let mut recorded = false;
+    for desc in jobs.iter().flat_map(|job| &job.passes) {
+        match backend.cmd_retile(cmd, desc) {
+            Ok(()) => recorded = true,
+            Err(e) => note_failure("record", &e),
+        }
+    }
+    if recorded {
+        let barrier = GlobalBarrier {
+            sync: [BarrierSync::COMPUTE_SHADING.0, BarrierSync::COPY.0],
+            access: [BarrierAccess::UNORDERED_ACCESS.0, BarrierAccess::COPY_SOURCE.0],
+        };
+        backend.cmd_barrier(cmd, &[barrier], &[], &[]);
+    }
+    recorded
+}
+
+/// Plans the retile of every part of every group from `bytes` into one device buffer laid out as the parts' footprints say, with the bytes uploaded and nothing recorded; the CPU detiles when this is `None`.
+pub(crate) fn prepare_groups(bytes: &[u8], total: u64, groups: &[RetileGroup<'_>]) -> Option<Retiled> {
     if !wanted(total) || groups.is_empty() {
         return None;
     }
@@ -258,50 +313,29 @@ pub(crate) fn retile_groups(bytes: &[u8], total: u64, groups: &[RetileGroup<'_>]
     let (upload, upload_at, data) = crate::texevents::upload_memory(plan.upload_total)?;
     // SAFETY: the cut holds `upload_total` bytes; the plan was checked against `bytes`.
     unsafe { plan.fill(bytes, data) };
-    let src_va = backend.buffer_gpu_address(upload.id()) + upload_at;
-    let dst_va = backend.buffer_gpu_address(dst.id()) + dst_at;
-    if src_va == 0 || dst_va == 0 || src_va % 4 != 0 || dst_va % 4 != 0 {
+    let src_base = backend.buffer_gpu_address(upload.id());
+    let dst_base = backend.buffer_gpu_address(dst.id());
+    let (Some(src_va), Some(dst_va)) = (src_base.checked_add(upload_at), dst_base.checked_add(dst_at)) else {
         return None;
-    }
-    reap(host, backend);
-    let cmd = backend.create_cmd_list(QueueKind::Graphics, true).ok()?;
-    for pass in &plan.passes {
-        if let Err(e) = backend.cmd_retile(cmd, &plan.desc(pass, src_va, dst_va)) {
-            backend.destroy_cmd_list(cmd);
-            note_failure("record", &e);
-            return None;
-        }
-    }
-    let barrier = GlobalBarrier {
-        sync: [BarrierSync::COMPUTE_SHADING.0, BarrierSync::COPY.0],
-        access: [BarrierAccess::UNORDERED_ACCESS.0, BarrierAccess::COPY_SOURCE.0],
     };
-    backend.cmd_barrier(cmd, &[barrier], &[], &[]);
-    if let Err(e) = backend.close_cmd_list(cmd) {
-        backend.destroy_cmd_list(cmd);
-        note_failure("close", &e);
+    if src_base == 0 || dst_base == 0 || src_va % 4 != 0 || dst_va % 4 != 0 {
         return None;
     }
-    match host.submit(QueueKind::Graphics, &[cmd]) {
-        Ok(fence) => state().pending.push((fence, cmd)),
-        Err(e) => {
-            backend.destroy_cmd_list(cmd);
-            note_failure("submit", &e);
-            return None;
-        }
+    let passes: Vec<RetilePassDesc> = plan.passes.iter().map(|pass| plan.desc(pass, src_va, dst_va)).collect();
+    if !passes.iter().all(validate_pass_desc) {
+        note_failure("validate", &BackendError::InvalidArgument("retile pass descriptor".into()));
+        return None;
     }
-    drop(upload);
-    reap(host, backend);
-    Some((dst, dst_at))
+    Some(Retiled { buffer: dst, at: dst_at, job: RetileJob { _upload: upload, passes } })
 }
 
-pub(crate) fn retile_parts(
+pub(crate) fn prepare_parts(
     layout: &larp_formats::texture::Layout,
     bytes: &[u8],
     total: u64,
     parts: &[crate::texture::Part],
-) -> Option<(OwnedBuffer, u64)> {
-    retile_groups(bytes, total, &[RetileGroup { layout, parts }])
+) -> Option<Retiled> {
+    prepare_groups(bytes, total, &[RetileGroup { layout, parts }])
 }
 
 #[cfg(test)]
@@ -388,6 +422,38 @@ mod tests {
         assert_eq!((d.row_pitch, d.depth_pitch, d.base), (256, 2048, 0));
         assert_eq!((d.element_bytes, d.width, d.height, d.depth), (4, 16, 8, 1));
         assert_eq!((d.block_log2, d.thick, d.linear), ([3, 3, 0], 0, 0));
+    }
+
+    #[test]
+    fn pass_descriptors_are_validated_before_recording() {
+        let plan = build_plan(256, 8192, vec![(params(0, 64, false), vec![1; 4], geometry(0))]).unwrap();
+        let ok = plan.desc(&plan.passes[0], 0x1000, 0x9000);
+        assert!(validate_pass_desc(&ok));
+        let linear = build_plan(256, 4096, vec![(params(0, 128, true), Vec::new(), geometry(0))]).unwrap();
+        assert!(validate_pass_desc(&linear.desc(&linear.passes[0], 0x1000, 0x9000)));
+        let bad = |edit: fn(&mut RetilePassDesc)| {
+            let mut d = ok;
+            edit(&mut d);
+            assert!(!validate_pass_desc(&d));
+        };
+        bad(|d| d.src_va = 0);
+        bad(|d| d.dst_va = 0);
+        bad(|d| d.lut_va = 0);
+        bad(|d| d.dst_va += 2);
+        bad(|d| d.width = 0);
+        bad(|d| d.height = 0);
+        bad(|d| d.depth = 0);
+        bad(|d| d.element_bytes = 3);
+        bad(|d| d.base = 2);
+        bad(|d| d.align_log2 = 64);
+        bad(|d| d.block_log2[1] = 32);
+        bad(|d| d.row_pitch = 62);
+        bad(|d| d.row_pitch = 32);
+        bad(|d| d.width = 70_000 * 64);
+        bad(|d| {
+            d.depth = 2;
+            d.depth_pitch = 4;
+        });
     }
 
     #[test]

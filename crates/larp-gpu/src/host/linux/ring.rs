@@ -164,6 +164,7 @@ pub(super) struct SideSendBatch {
     pub(super) card_sync_stats: (u64, u64),
     pub(super) small_send_stats: (u64, u64),
     pub(super) object_hosts: Vec<Arc<crate::resource::HostTexture>>,
+    pub(super) slab_copy_dsts: Vec<BufferId>,
 }
 
 #[derive(Default)]

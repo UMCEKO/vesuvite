@@ -148,6 +148,13 @@ pub enum LatencyMarkerKind {
     PresentEnd = 5,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineCacheFlush {
+    Complete,
+    Partial { flushed_before_epoch: u64 },
+    Skipped,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct CopyBufferRegion {
     pub dst_offset: u64,
@@ -300,6 +307,17 @@ pub trait HostBackend: Send + Sync + 'static {
     fn destroy_pipeline(&self, pipeline: PipelineId);
     fn pipeline_cache_set_dir(&self, dir: &std::path::Path);
     fn pipeline_cache_flush(&self);
+    fn pipeline_cache_flush_final(&self) -> PipelineCacheFlush {
+        self.pipeline_cache_flush();
+        PipelineCacheFlush::Complete
+    }
+    fn pipeline_cache_flush_opportunistic(&self) -> PipelineCacheFlush {
+        self.pipeline_cache_flush();
+        PipelineCacheFlush::Complete
+    }
+    fn pipeline_cache_epoch(&self) -> u64 {
+        0
+    }
     fn pipeline_cache_uuid_hex(&self) -> Option<String> {
         None
     }

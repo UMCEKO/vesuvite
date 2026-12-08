@@ -102,7 +102,6 @@ const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
-#[allow(dead_code)]
 const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
@@ -140,11 +139,9 @@ const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
 const LAYOUT_DISPLAYED: u32 = 31;
 
-/// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
-/// 0x144E3A780; the title's global barrier ORs pending ones): ALL,
-/// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
-/// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
-const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
+/// The sync bits the title's sync mapping (`gctx_state_code_to_barrier_sync` 0x144E3A780) gives, ORed by its global barrier.
+const SYNC_IMAGE: u32 =
+    0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | SYNC_NON_PIXEL_SHADING;
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
 /// 0x144E3A820); NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 =
@@ -680,6 +677,24 @@ fn record(cmd: larp_gpu_abi::CmdListHandle, globals: &[Global], textures: &[Text
         })
         .collect();
     crate::backend::require_backend().cmd_barrier(cmd, &g, &t, &[]);
+}
+
+/// Records the wait `wait` of the layer's own onto `cmd`, with no site stats.
+#[cfg(target_os = "linux")]
+pub(crate) fn wait_cmd(cmd: larp_gpu_abi::CmdListHandle, wait: Wait) {
+    record(cmd, &[wait.global()], &[]);
+}
+
+/// `LARP_VK_UAV_NARROW=1`, off unless set.
+#[cfg(target_os = "linux")]
+pub(crate) fn uav_narrow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_uav_narrow(std::env::var("LARP_VK_UAV_NARROW").ok().as_deref()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_uav_narrow(val: Option<&str>) -> bool {
+    val == Some("1")
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one

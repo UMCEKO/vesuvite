@@ -490,7 +490,11 @@ pub(super) fn record(list: CmdListHandle, copies: &[Copy]) {
         return;
     }
     let Some(backend) = crate::backend::backend() else { return };
-    backend.cmd_legacy_barriers(list, &[LegacyBarrier::Uav { buffer: None }]);
+    if crate::barriers::uav_narrow() {
+        crate::barriers::wait_cmd(list, crate::barriers::Wait::CopyBefore);
+    } else {
+        backend.cmd_legacy_barriers(list, &[LegacyBarrier::Uav { buffer: None }]);
+    }
     emit_readback_ranges(
         copies.iter().map(|c| (c.buffer.id(), c.shadow.buffer, c.ranges.as_slice())),
         |dst, src, regions| backend.cmd_copy_buffer_regions(list, dst, src, regions),

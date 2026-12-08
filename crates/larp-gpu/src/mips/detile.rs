@@ -262,13 +262,21 @@ pub(super) fn detile(
             .iter()
             .map(|s| crate::retile::RetileGroup { layout: s.relocated.as_ref().unwrap_or(layout), parts: &s.parts })
             .collect();
-        crate::retile::retile_groups(bytes, total, &groups)
+        crate::retile::prepare_groups(bytes, total, &groups)
     } else {
         None
     };
     #[cfg(not(target_os = "linux"))]
     let on_card: Option<(HostBuffer, u64)> = None;
+    #[cfg(target_os = "linux")]
+    let mut retile = None;
     let (buffer, at, data) = match on_card {
+        #[cfg(target_os = "linux")]
+        Some(r) => {
+            retile = Some(r.job);
+            (r.buffer, r.at, None)
+        }
+        #[cfg(not(target_os = "linux"))]
         Some((buffer, at)) => (buffer, at, None),
         None => {
             let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
@@ -324,7 +332,13 @@ pub(super) fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload {
+            into: hosted.clone(),
+            buffer,
+            copies,
+            #[cfg(target_os = "linux")]
+            retile,
+        });
         if let Some(data) = data {
             d.base = data.wrapping_sub(at as usize).cast_const();
         }

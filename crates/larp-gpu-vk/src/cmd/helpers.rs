@@ -119,7 +119,8 @@ pub(super) fn map_sync(sync: u32, has_mesh: bool, has_accel: bool) -> vk::Pipeli
     }
     if (sync & BarrierSync::VERTEX_SHADING.0) != 0 {
         out |= vk::PipelineStageFlags2::VERTEX_SHADER
-            | vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT;
+            | vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT
+            | vk::PipelineStageFlags2::GEOMETRY_SHADER;
         if has_mesh {
             out |= vk::PipelineStageFlags2::TASK_SHADER_EXT
                 | vk::PipelineStageFlags2::MESH_SHADER_EXT;
@@ -157,7 +158,10 @@ pub(super) fn map_sync(sync: u32, has_mesh: bool, has_accel: bool) -> vk::Pipeli
         out |= vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER;
     }
     if (sync & BarrierSync::NON_PIXEL_SHADING.0) != 0 {
-        out |= vk::PipelineStageFlags2::VERTEX_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER;
+        out |= vk::PipelineStageFlags2::VERTEX_SHADER
+            | vk::PipelineStageFlags2::VERTEX_ATTRIBUTE_INPUT
+            | vk::PipelineStageFlags2::GEOMETRY_SHADER
+            | vk::PipelineStageFlags2::COMPUTE_SHADER;
         if has_mesh {
             out |= vk::PipelineStageFlags2::TASK_SHADER_EXT
                 | vk::PipelineStageFlags2::MESH_SHADER_EXT;
@@ -285,6 +289,36 @@ pub(super) fn mask_for_queue(
         a
     };
     (out_stage, out_access)
+}
+
+pub(super) fn legacy_uav_masks(
+    has_accel: bool,
+) -> (
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+    vk::PipelineStageFlags2,
+    vk::AccessFlags2,
+) {
+    let mut src_stage = vk::PipelineStageFlags2::ALL_GRAPHICS
+        | vk::PipelineStageFlags2::COMPUTE_SHADER
+        | vk::PipelineStageFlags2::TRANSFER;
+    let mut src_access = vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE;
+    let mut dst_stage = src_stage | vk::PipelineStageFlags2::DRAW_INDIRECT;
+    let mut dst_access = vk::AccessFlags2::SHADER_READ
+        | vk::AccessFlags2::SHADER_WRITE
+        | vk::AccessFlags2::TRANSFER_READ
+        | vk::AccessFlags2::TRANSFER_WRITE
+        | vk::AccessFlags2::INDIRECT_COMMAND_READ
+        | vk::AccessFlags2::INDEX_READ
+        | vk::AccessFlags2::VERTEX_ATTRIBUTE_READ;
+    if has_accel {
+        src_stage |= vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
+        src_access |= vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR;
+        dst_stage |= vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
+        dst_access |= vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR;
+    }
+    (src_stage, src_access, dst_stage, dst_access)
 }
 
 pub(super) fn legacy_state_to_vk(
@@ -603,51 +637,78 @@ pub(super) fn is_maintenance8_depth_color_compatible(
         if color_aspect != vk::ImageAspectFlags::COLOR {
             return false;
         }
+        let depth_32 = matches!(
+            color_fmt,
+            vk::Format::R32_UINT | vk::Format::R32_SINT | vk::Format::R32_SFLOAT
+        );
+        let depth_16 = matches!(
+            color_fmt,
+            vk::Format::R16_UINT
+                | vk::Format::R16_SINT
+                | vk::Format::R16_UNORM
+                | vk::Format::R16_SNORM
+                | vk::Format::R16_SFLOAT
+        );
+        let stencil_8 = matches!(
+            color_fmt,
+            vk::Format::R8_UINT | vk::Format::R8_SINT | vk::Format::R8_UNORM | vk::Format::R8_SNORM
+        );
+        let is_depth = ds_aspect == vk::ImageAspectFlags::DEPTH;
+        let is_stencil = ds_aspect == vk::ImageAspectFlags::STENCIL;
         match ds_fmt {
-            vk::Format::D32_SFLOAT => {
-                ds_aspect == vk::ImageAspectFlags::DEPTH
-                    && matches!(
-                        color_fmt,
-                        vk::Format::R32_UINT | vk::Format::R32_SINT | vk::Format::R32_SFLOAT
-                    )
-            }
-            vk::Format::D16_UNORM => {
-                ds_aspect == vk::ImageAspectFlags::DEPTH
-                    && matches!(
-                        color_fmt,
-                        vk::Format::R16_UINT
-                            | vk::Format::R16_SINT
-                            | vk::Format::R16_UNORM
-                            | vk::Format::R16_SFLOAT
-                    )
-            }
-            vk::Format::S8_UINT => {
-                ds_aspect == vk::ImageAspectFlags::STENCIL
-                    && matches!(
-                        color_fmt,
-                        vk::Format::R8_UINT | vk::Format::R8_SINT | vk::Format::R8_UNORM
-                    )
-            }
-            vk::Format::D32_SFLOAT_S8_UINT => {
-                if ds_aspect == vk::ImageAspectFlags::DEPTH {
-                    matches!(
-                        color_fmt,
-                        vk::Format::R32_UINT | vk::Format::R32_SINT | vk::Format::R32_SFLOAT
-                    )
-                } else if ds_aspect == vk::ImageAspectFlags::STENCIL {
-                    matches!(
-                        color_fmt,
-                        vk::Format::R8_UINT | vk::Format::R8_SINT | vk::Format::R8_UNORM
-                    )
-                } else {
-                    false
-                }
+            vk::Format::D32_SFLOAT | vk::Format::X8_D24_UNORM_PACK32 => is_depth && depth_32,
+            vk::Format::D16_UNORM => is_depth && depth_16,
+            vk::Format::S8_UINT => is_stencil && stencil_8,
+            vk::Format::D16_UNORM_S8_UINT => (is_depth && depth_16) || (is_stencil && stencil_8),
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => {
+                (is_depth && depth_32) || (is_stencil && stencil_8)
             }
             _ => false,
         }
     };
     pair(src_fmt, dst_fmt, src_aspect, dst_aspect)
         || pair(dst_fmt, src_fmt, dst_aspect, src_aspect)
+}
+
+pub(super) struct StagedCopySig {
+    pub src_fmt: vk::Format,
+    pub dst_fmt: vk::Format,
+    pub src_aspect: vk::ImageAspectFlags,
+    pub dst_aspect: vk::ImageAspectFlags,
+    pub width: u32,
+    pub height: u32,
+    pub sample_count: u32,
+    pub queue: QueueKind,
+    pub dims_valid: bool,
+}
+
+const STAGED_COPY_SIG_LOG_CAP: usize = 8;
+
+pub(super) fn log_staged_image_copy_once(sig: &StagedCopySig) {
+    if !crate::prof::stats_enabled() {
+        return;
+    }
+    static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    let key = format!(
+        "{:?}->{:?} {:?}->{:?} {}x{} samples={} {:?} dims_valid={}",
+        sig.src_fmt,
+        sig.dst_fmt,
+        sig.src_aspect,
+        sig.dst_aspect,
+        sig.width,
+        sig.height,
+        sig.sample_count,
+        sig.queue,
+        sig.dims_valid
+    );
+    let Ok(mut seen) = SEEN.get_or_init(|| Mutex::new(Vec::new())).lock() else {
+        return;
+    };
+    if seen.len() >= STAGED_COPY_SIG_LOG_CAP || seen.contains(&key) {
+        return;
+    }
+    tracing::info!(target: "larp_gpu_vk::cmd", "staged image copy (maintenance8 direct path not taken): {key}");
+    seen.push(key);
 }
 
 pub(super) fn depth_color_copy_bpp(

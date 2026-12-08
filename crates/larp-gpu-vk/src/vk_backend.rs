@@ -297,6 +297,15 @@ impl HostBackend for VulkanBackend {
     fn pipeline_cache_flush(&self) {
         self.pipelines.pipeline_cache_flush();
     }
+    fn pipeline_cache_flush_final(&self) -> larp_gpu_abi::PipelineCacheFlush {
+        self.pipelines.pipeline_cache_flush_final()
+    }
+    fn pipeline_cache_flush_opportunistic(&self) -> larp_gpu_abi::PipelineCacheFlush {
+        self.pipelines.pipeline_cache_flush_opportunistic()
+    }
+    fn pipeline_cache_epoch(&self) -> u64 {
+        self.pipelines.pipeline_cache_epoch()
+    }
     fn pipeline_cache_uuid_hex(&self) -> Option<String> {
         Some(self.pipelines.pipeline_cache_uuid_hex())
     }

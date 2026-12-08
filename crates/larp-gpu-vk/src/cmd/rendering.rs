@@ -588,41 +588,8 @@ impl CmdManager {
         slot.scratch_buf_barriers.clear();
         slot.scratch_img_barriers.clear();
         let mut has_uav = false;
-        let uav_src_stage = vk::PipelineStageFlags2::ALL_GRAPHICS
-            | vk::PipelineStageFlags2::COMPUTE_SHADER
-            | vk::PipelineStageFlags2::TRANSFER
-            | if has_accel {
-                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
-            } else {
-                vk::PipelineStageFlags2::empty()
-            };
-        let uav_src_access = vk::AccessFlags2::SHADER_WRITE
-            | vk::AccessFlags2::TRANSFER_WRITE
-            | if has_accel {
-                vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
-            } else {
-                vk::AccessFlags2::empty()
-            };
-        let uav_dst_stage = vk::PipelineStageFlags2::ALL_GRAPHICS
-            | vk::PipelineStageFlags2::COMPUTE_SHADER
-            | vk::PipelineStageFlags2::TRANSFER
-            | vk::PipelineStageFlags2::DRAW_INDIRECT
-            | if has_accel {
-                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
-            } else {
-                vk::PipelineStageFlags2::empty()
-            };
-        let uav_dst_access = vk::AccessFlags2::SHADER_READ
-            | vk::AccessFlags2::SHADER_WRITE
-            | vk::AccessFlags2::TRANSFER_READ
-            | vk::AccessFlags2::TRANSFER_WRITE
-            | vk::AccessFlags2::INDIRECT_COMMAND_READ
-            | if has_accel {
-                vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                    | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR
-            } else {
-                vk::AccessFlags2::empty()
-            };
+        let (uav_src_stage, uav_src_access, uav_dst_stage, uav_dst_access) =
+            legacy_uav_masks(has_accel);
         let mut skipped_copy_img = false;
         let probe_class = crate::prof::stats_enabled().then(|| uav_stage_class(&slot));
         let mut probe_global = 0u64;

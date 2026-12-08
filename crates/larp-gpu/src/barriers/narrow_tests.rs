@@ -429,11 +429,37 @@ fn a_batch_of_only_dropped_entries_stays_empty() {
 fn an_unknown_value_becomes_the_full_barrier_and_is_kept() {
     let mut read = read_of(&[
         SHADER_PAIR,
-        global([SYNC_NON_PIXEL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2]),
+        global([SYNC_RAYTRACING; 2], [ACCESS_SHADER_RESOURCE; 2]),
     ]);
     assert_eq!(read.kept, [SHADER_PAIR, FULL]);
     read.host_access_with(true);
     assert_eq!(read.kept, [SHADER_PAIR, FULL]);
+}
+
+#[test]
+fn non_pixel_shading_entries_are_kept_exact() {
+    let entry = global([SYNC_NON_PIXEL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2]);
+    assert_eq!(read_of(&[entry]).kept, [entry]);
+}
+
+#[test]
+fn non_pixel_shading_with_sync_after_none_is_dropped() {
+    let read = read_of(&[global(
+        [SYNC_NON_PIXEL_SHADING, SYNC_NONE],
+        [ACCESS_SHADER_RESOURCE; 2],
+    )]);
+    assert!(read.kept.is_empty());
+    assert_eq!(read.dropped, [0, 1]);
+}
+
+#[test]
+fn uav_narrow_is_on_only_for_one() {
+    assert!(!parse_uav_narrow(None));
+    assert!(!parse_uav_narrow(Some("0")));
+    assert!(parse_uav_narrow(Some("1")));
+    assert!(!parse_uav_narrow(Some("true")));
+    assert!(!parse_uav_narrow(Some("false")));
+    assert!(!parse_uav_narrow(Some("")));
 }
 
 fn indirect_entry() -> Global {

@@ -106,6 +106,8 @@ pub(crate) struct Upload {
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
     pub(super) from: Option<(HostBuffer, u64, Arc<Shape>)>,
+    #[cfg(target_os = "linux")]
+    pub(crate) retile: Option<crate::retile::RetileJob>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -207,8 +209,16 @@ pub(crate) fn take() -> Option<Drained> {
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
+        #[cfg(target_os = "linux")]
+        let mut retile = None;
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
+            Bytes::Read(Some((buffer, offset)), _, _job) => {
+                #[cfg(target_os = "linux")]
+                {
+                    retile = _job;
+                }
+                Some((buffer, offset, late.shape.clone()))
+            }
             _ => None,
         };
         if let Some((_, _, shape)) = &from
@@ -216,7 +226,12 @@ pub(crate) fn take() -> Option<Drained> {
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        uploads.push(Upload {
+            hosted: late.hosted.clone(),
+            from,
+            #[cfg(target_os = "linux")]
+            retile,
+        });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);

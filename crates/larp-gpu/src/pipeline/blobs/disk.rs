@@ -65,9 +65,11 @@ pub(super) fn send(job: Job) -> bool {
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
+                        #[cfg(target_os = "linux")]
+                        CREATED_QUEUED.store(false, std::sync::atomic::Ordering::Release);
                         save_created();
                         #[cfg(target_os = "linux")]
-                        flush_linux_cache();
+                        flush_opportunistic();
                         say("a save of the list");
                     }
                 }
@@ -123,34 +125,22 @@ pub(super) fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 }
 
 pub(super) static SAVE_LAST: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 pub(super) static SAVE_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Called once a second by the host's sweep: at most
 /// every 20 s, when the title created pipelines the list lacks or
 /// entries were written since the last time, the writer appends to the
 /// list and says the counts.
+#[cfg(windows)]
 pub(crate) fn save_soon() {
-    #[cfg(windows)]
     let interval_ms: u64 = 20_000;
-    #[cfg(target_os = "linux")]
-    let interval_ms: u64 = {
-        const INTERVAL_MS: u64 = 60_000;
-        const BULK_WARM_INTERVAL_MS: u64 = 300_000;
-        if super::super::make::is_bulk_warming() {
-            BULK_WARM_INTERVAL_MS
-        } else {
-            INTERVAL_MS
-        }
-    };
     let now = crate::host::now_ms();
     let prev = SAVE_LAST.load(Relaxed);
     if now < prev + interval_ms {
         return;
     }
-    #[cfg(windows)]
     let written = COUNTS.written.load(Relaxed);
-    #[cfg(target_os = "linux")]
-    let written = MADE.load(Relaxed);
     if !super::super::created::waiting() && SAVE_WRITTEN.load(Relaxed) == written {
         return;
     }
@@ -162,11 +152,69 @@ pub(crate) fn save_soon() {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn flush_now_async() {
+static CREATED_QUEUED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static FLUSH_LAST_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+static FLUSH_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the Linux writer should flush the Vulkan pipeline cache now.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_flush_due(now_ms: u64, last_ms: u64, made_since: u64, bulk: bool, last_flush_ms: u64) -> bool {
+    if made_since == 0 {
+        return false;
+    }
+    let elapsed = now_ms.saturating_sub(last_ms);
+    if !bulk {
+        return elapsed >= 60_000;
+    }
+    elapsed >= 300_000 || (made_since >= 100 && elapsed >= 30_000_u64.max(last_flush_ms.saturating_mul(20)))
+}
+
+#[cfg(target_os = "linux")]
+fn queue_created() {
+    use std::sync::atomic::Ordering::{AcqRel, Release};
+    if !CREATED_QUEUED.swap(true, AcqRel) && !send(Job::Created) {
+        CREATED_QUEUED.store(false, Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn flush_opportunistic() {
+    let made = MADE.load(Relaxed);
+    match flush_linux_cache(false) {
+        larp_gpu_abi::PipelineCacheFlush::Complete => {
+            FLUSH_MADE.store(made, Relaxed);
+            FLUSH_LAST_MS.store(crate::host::now_ms(), Relaxed);
+        }
+        larp_gpu_abi::PipelineCacheFlush::Partial { .. } | larp_gpu_abi::PipelineCacheFlush::Skipped => {
+            FLUSH_LAST_MS.store(crate::host::now_ms(), Relaxed);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn save_soon() {
+    let bulk = super::super::make::is_bulk_warming();
     let now = crate::host::now_ms();
-    SAVE_LAST.store(now, Relaxed);
-    SAVE_WRITTEN.store(MADE.load(Relaxed), Relaxed);
-    send(Job::Created);
+    let made_since = MADE.load(Relaxed).saturating_sub(FLUSH_MADE.load(Relaxed));
+    let flush_due = linux_flush_due(now, FLUSH_LAST_MS.load(Relaxed), made_since, bulk, last_flush_ms());
+    let list_interval_ms: u64 = if bulk { 300_000 } else { 60_000 };
+    let prev = SAVE_LAST.load(Relaxed);
+    let list_due = super::super::created::waiting() && now >= prev + list_interval_ms;
+    if !flush_due && !list_due {
+        return;
+    }
+    if SAVE_LAST.compare_exchange(prev, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    queue_created();
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn flush_now_async() {
+    SAVE_LAST.store(crate::host::now_ms(), Relaxed);
+    queue_created();
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
@@ -177,7 +225,7 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     #[cfg(target_os = "linux")]
-    flush_linux_cache();
+    let _ = flush_linux_cache(true);
     say("the end");
 }
 

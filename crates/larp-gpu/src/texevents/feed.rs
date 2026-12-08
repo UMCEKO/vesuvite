@@ -142,10 +142,18 @@ pub(super) fn feed_made(
             // one's contents: counted apart.
             let tiled = &tiled[..layout.size as usize];
             #[cfg(target_os = "linux")]
-            let retiled = crate::retile::retile_parts(&layout, tiled, f.total, &f.parts);
+            let retiled = crate::retile::prepare_parts(&layout, tiled, f.total, &f.parts);
             #[cfg(not(target_os = "linux"))]
             let retiled: Option<(HostBuffer, u64)> = None;
+            #[cfg(target_os = "linux")]
+            let mut retile = None;
             let (buffer, offset) = match retiled {
+                #[cfg(target_os = "linux")]
+                Some(r) => {
+                    retile = Some(r.job);
+                    (r.buffer, r.at)
+                }
+                #[cfg(not(target_os = "linux"))]
                 Some(placed) => placed,
                 None => {
                     let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
@@ -183,7 +191,13 @@ pub(super) fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| q.objects.push(ObjectUpload {
+                host: host.clone(),
+                buffer,
+                copies,
+                #[cfg(target_os = "linux")]
+                retile,
+            }));
             fed.push((resource, host));
         }
     });

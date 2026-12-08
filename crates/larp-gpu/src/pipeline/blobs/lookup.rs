@@ -138,8 +138,8 @@ pub(crate) fn pipeline(
     }
     COUNTS.without[kind].add(elapsed);
     note_in_play(false, elapsed);
-    MADE.fetch_add(1, Relaxed);
     linux_note_warmed(name);
+    MADE.fetch_add(1, Relaxed);
     save_soon();
     crate::host::trail(|| {
         format!("pipeline blobs: made {} in {:.1} ms", label_now(), elapsed.as_secs_f64() * 1e3)

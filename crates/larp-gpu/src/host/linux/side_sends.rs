@@ -4,7 +4,7 @@ use super::*;
 impl Host {
     pub(super) fn record_side_sends(
         &self,
-        object_uploads: Vec<crate::texevents::ObjectUpload>,
+        mut object_uploads: Vec<crate::texevents::ObjectUpload>,
         small_readback: Vec<crate::shadow::OwnedSend>,
     ) -> SideSendBatch {
         use larp_gpu_abi::{
@@ -148,6 +148,9 @@ impl Host {
                 }
             }
             self.backend.cmd_barrier(cmd, &[], &to_copy, &[]);
+            let retile_jobs: Vec<_> = object_uploads.iter_mut().filter_map(|u| u.retile.take()).collect();
+            crate::retile::record_jobs(self.backend, cmd, &retile_jobs);
+            batch.held.push(Box::new(retile_jobs));
             for u in &object_uploads {
                 for &(subresource, footprint) in &u.copies {
                     let dst = TextureCopyLocation::SubresourceIndex { image: u.host.image, subresource };
@@ -247,6 +250,7 @@ impl Host {
                     COPY_BYTES.fetch_add(op.size, Ordering::Relaxed);
                 }
                 batcher.flush(&mut emit);
+                batch.slab_copy_dsts = slab_copies.iter().map(|op| op.dst).collect();
                 batch.held.push(Box::new(slab_copies));
             }
 
@@ -263,6 +267,7 @@ impl Host {
             batch.card_ring_reserve = None;
             batch.card_seq = None;
             batch.object_hosts.clear();
+            batch.slab_copy_dsts.clear();
             return batch;
         }
         for h in batch.object_hosts.drain(..) {
@@ -281,6 +286,10 @@ impl Host {
         }
         if let Some(seq) = side.card_seq.take() {
             self.card_send_submitted.fetch_max(seq, Ordering::Release);
+        }
+        if !side.slab_copy_dsts.is_empty() {
+            crate::titleslab::note_submitted_copies(&side.slab_copy_dsts, fence_val);
+            side.slab_copy_dsts.clear();
         }
         if vk_stats_on() {
             if side.small_send_stats.0 > 0 {

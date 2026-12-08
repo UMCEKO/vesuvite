@@ -1,29 +1,120 @@
 #[allow(unused_imports)]
 use super::*;
 
-impl HostList {
-    pub(super) fn run_before_submit(&self) {
-        let d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
-        for f in &d.work {
-            f();
+pub(super) const WIDE_FROM: usize = 4;
+
+pub(super) type RunGathered = Arc<dyn Fn(Gathered) + Send + Sync>;
+
+pub(super) struct Gathered {
+    pub(super) shadow: Arc<crate::shadow::Shadow>,
+    pub(super) ops: Vec<(bool, usize, usize)>,
+}
+
+#[derive(Default)]
+pub(super) struct RefreshBatch {
+    gathered: Vec<Gathered>,
+    index: FastMap<usize, usize>,
+}
+
+fn run_gathered(gathered: Gathered) {
+    for (exact, addr, len) in gathered.ops {
+        if exact {
+            gathered.shadow.take_exact(&[(addr, addr.saturating_add(len))]);
+        } else {
+            gathered.shadow.update(addr, len);
         }
-        for step in &d.steps {
-            match step {
-                LinuxStep::Copy(dst, src, len) => copy_mapped(*dst as *mut u8, *src as *const u8, *len, true),
-                LinuxStep::Fill(dst, src, len) => copy_mapped(*dst as *mut u8, *src as *const u8, *len, false),
-                LinuxStep::Refresh(shadow, addr, len, _ask) => {
-                    shadow.update(*addr, *len);
-                }
-                LinuxStep::Exact(shadow, addr, len, _ask) => {
-                    shadow.take_exact(&[(*addr, addr.saturating_add(*len))]);
-                }
-                LinuxStep::GpuWrite(shadow, addr, len) => {
-                    shadow.writing(*addr, *len);
-                }
+    }
+}
+
+fn run_title_step(step: &LinuxStep) {
+    match step {
+        LinuxStep::Copy(dst, src, len) => copy_mapped(*dst as *mut u8, *src as *const u8, *len, true),
+        LinuxStep::Fill(dst, src, len) => copy_mapped(*dst as *mut u8, *src as *const u8, *len, false),
+        LinuxStep::GpuWrite(shadow, addr, len) => {
+            shadow.writing(*addr, *len);
+        }
+        LinuxStep::Refresh(..) | LinuxStep::Exact(..) => {}
+    }
+}
+
+impl RefreshBatch {
+    fn add(&mut self, shadow: &Arc<crate::shadow::Shadow>, exact: bool, addr: usize, len: usize) {
+        let key = Arc::as_ptr(shadow) as usize;
+        let at = *self.index.entry(key).or_insert_with(|| {
+            self.gathered.push(Gathered { shadow: shadow.clone(), ops: Vec::new() });
+            self.gathered.len() - 1
+        });
+        self.gathered[at].ops.push((exact, addr, len));
+    }
+
+    fn flush_one(&mut self, shadow: &Arc<crate::shadow::Shadow>, run: &RunGathered) {
+        let Some(at) = self.index.remove(&(Arc::as_ptr(shadow) as usize)) else {
+            return;
+        };
+        let gathered = self.gathered.swap_remove(at);
+        if let Some(moved) = self.gathered.get(at) {
+            self.index.insert(Arc::as_ptr(&moved.shadow) as usize, at);
+        }
+        run(gathered);
+    }
+
+    pub(super) fn flush(&mut self, run: &RunGathered) {
+        self.index.clear();
+        if self.gathered.len() >= WIDE_FROM {
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
+                .gathered
+                .drain(..)
+                .map(|gathered| {
+                    let run = run.clone();
+                    Box::new(move || run(gathered)) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+        } else {
+            for gathered in self.gathered.drain(..) {
+                run(gathered);
             }
         }
     }
 
+    pub(super) fn step(&mut self, step: &LinuxStep, run: &RunGathered, title_step: &mut impl FnMut(&LinuxStep)) {
+        match step {
+            LinuxStep::Refresh(shadow, addr, len, _ask) => self.add(shadow, false, *addr, *len),
+            LinuxStep::Exact(shadow, addr, len, _ask) => self.add(shadow, true, *addr, *len),
+            LinuxStep::GpuWrite(shadow, ..) => {
+                self.flush_one(shadow, run);
+                title_step(step);
+            }
+            LinuxStep::Copy(..) | LinuxStep::Fill(..) => {
+                self.flush(run);
+                title_step(step);
+            }
+        }
+    }
+}
+
+fn run_lists_before_submit(lists: &[&HostList], run: &RunGathered, title_step: &mut impl FnMut(&LinuxStep)) {
+    let mut batch = RefreshBatch::default();
+    for l in lists {
+        let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.work.is_empty() {
+            batch.flush(run);
+            for f in &d.work {
+                f();
+            }
+        }
+        for step in &d.steps {
+            batch.step(step, run, title_step);
+        }
+    }
+    batch.flush(run);
+}
+
+pub(super) fn run_before_submit_batch(lists: &[&HostList]) {
+    run_lists_before_submit(lists, &(Arc::new(run_gathered) as RunGathered), &mut run_title_step);
+}
+
+impl HostList {
     pub(super) fn layouts_submitted(&self) {
         let d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
         for (copy, sub, layout) in &d.entries {

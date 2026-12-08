@@ -35,6 +35,8 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: HostBuffer,
     pub(crate) copies: Vec<(u32, HostFootprint)>,
+    #[cfg(target_os = "linux")]
+    pub(crate) retile: Option<crate::retile::RetileJob>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}

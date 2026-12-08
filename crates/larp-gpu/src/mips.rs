@@ -556,7 +556,13 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: HostBuffer, copies: Vec<(u32, HostFootprint)> },
+    Upload {
+        into: Arc<Hosted>,
+        buffer: HostBuffer,
+        copies: Vec<(u32, HostFootprint)>,
+        #[cfg(target_os = "linux")]
+        retile: Option<crate::retile::RetileJob>,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },

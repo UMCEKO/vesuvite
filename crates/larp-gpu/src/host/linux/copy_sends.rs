@@ -177,7 +177,7 @@ impl Host {
             TextureCopyLocation,
         };
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let mut ops = crate::mips::take();
         if ops.is_empty() {
             return;
         }
@@ -249,12 +249,20 @@ impl Host {
             tracing::warn!("host: mips_send failed to create command list");
             return;
         };
+        let retile_jobs: Vec<_> = ops
+            .iter_mut()
+            .filter_map(|op| match op {
+                Op::Upload { retile, .. } => retile.take(),
+                _ => None,
+            })
+            .collect();
+        crate::retile::record_jobs(self.backend, cmd, &retile_jobs);
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut barriers: Vec<LegacyBarrier> = Vec::new();
         for op in &ops {
             match op {
-                Op::Upload { into, buffer, copies } => {
+                Op::Upload { into, buffer, copies, .. } => {
                     let Some(i) = find(&mut seen, into) else { continue };
                     move_to(self.backend, cmd, &mut seen, i, ResourceState::COPY_DEST.0, &mut barriers);
                     if !barriers.is_empty() {
@@ -314,6 +322,7 @@ impl Host {
         }
         drop(seen);
         drop(ops);
+        drop(retile_jobs);
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
@@ -323,7 +332,7 @@ impl Host {
         }
     }
 
-    pub(super) fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
+    pub(super) fn texture_drain(&self, number: u64, mut drained: crate::texevents::Drained) {
         use larp_gpu_abi::{
             BarrierAccess, BarrierLayout, BarrierSync, LegacyBarrier, ResourceState, TextureBarrier,
             TextureCopyLocation,
@@ -332,6 +341,7 @@ impl Host {
             crate::texevents::linger(handle, hosted, number);
         }
         if !drained.uploads.is_empty() {
+            let retile_jobs: Vec<_> = drained.uploads.iter_mut().filter_map(|u| u.retile.take()).collect();
             let read = crate::texevents::shader_read();
             let mut seen = std::collections::BTreeSet::new();
             let textures: Vec<(&crate::texevents::Hosted, ImageId)> = drained
@@ -370,6 +380,7 @@ impl Host {
                 if !to_copy.is_empty() {
                     self.backend.cmd_legacy_barriers(cmd, &to_copy);
                 }
+                crate::retile::record_jobs(self.backend, cmd, &retile_jobs);
                 for upload in &drained.uploads {
                     let Some((buffer, copies)) = upload.copies() else { continue };
                     let Some(&image) = upload.hosted.made() else { continue };
@@ -397,6 +408,7 @@ impl Host {
                         h.set_sent(number);
                     }
                 }
+                drop(retile_jobs);
             } else {
                 tracing::warn!("host: texture_drain failed to create command list");
             }

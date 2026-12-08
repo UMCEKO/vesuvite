@@ -284,7 +284,7 @@ pub(super) fn release(start: u64, len: u64, why: usize) -> u64 {
                         let mut state = p.late.state();
                         match std::mem::replace(&mut *state, Bytes::Dropped) {
                             Bytes::Dropped => continue,
-                            Bytes::Read(_, bytes) => freed += bytes,
+                            Bytes::Read(_, bytes, _) => freed += bytes,
                             Bytes::Waiting | Bytes::Reading => {}
                         }
                         drop(state);

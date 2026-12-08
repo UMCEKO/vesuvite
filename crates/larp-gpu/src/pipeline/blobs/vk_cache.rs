@@ -1,5 +1,7 @@
 #[allow(unused_imports)]
 use super::*;
+#[cfg(target_os = "linux")]
+use larp_gpu_abi::backend::PipelineCacheFlush;
 
 #[cfg(target_os = "linux")]
 pub(super) const VK_CACHE_FILE: &str = "vk-pipeline-cache.bin";
@@ -11,6 +13,27 @@ const MAINT8_SUFFIX: &str = "-maint8";
 pub(super) static LINUX_WARMED: OnceLock<RwLock<WarmedNames>> = OnceLock::new();
 #[cfg(target_os = "linux")]
 pub(super) static LINUX_WARMED_DIRTY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+static LINUX_UNFLUSHED: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "linux")]
+fn linux_unflushed() -> &'static Mutex<HashMap<String, u64>> {
+    LINUX_UNFLUSHED.get_or_init(Default::default)
+}
+
+#[cfg(target_os = "linux")]
+fn unflushed() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
+    linux_unflushed().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(target_os = "linux")]
+fn current_cache_epoch() -> u64 {
+    crate::backend::backend().map_or(0, |b| b.pipeline_cache_epoch())
+}
 
 #[cfg(target_os = "linux")]
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -125,7 +148,7 @@ pub(super) fn vk_cache_file_matches(path: &Path, uuid_hex: Option<&str>) -> bool
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    if file.metadata().is_err_and(|_| true) || file.metadata().is_ok_and(|m| m.len() <= 32) {
+    if !file.metadata().is_ok_and(|m| m.len() > 32) {
         return false;
     }
     let mut hdr = [0u8; 32];
@@ -247,7 +270,14 @@ fn note_warmed(key: &str, fp: Option<[u8; 16]>) {
     if known {
         return;
     }
-    if state.write().unwrap_or_else(|e| e.into_inner()).note(key, fp) {
+    note_tagged(state, key, fp, current_cache_epoch());
+}
+
+#[cfg(target_os = "linux")]
+fn note_tagged(state: &RwLock<WarmedNames>, key: &str, fp: Option<[u8; 16]>, epoch: u64) {
+    let mut names = state.write().unwrap_or_else(|e| e.into_inner());
+    if names.note(key, fp) {
+        unflushed().insert(key.to_owned(), epoch);
         LINUX_WARMED_DIRTY.store(true, Relaxed);
     }
 }
@@ -289,9 +319,7 @@ pub(crate) fn linux_warm_check(key: &str, fp: impl FnOnce() -> Option<[u8; 16]>)
     let Some(expected) = expected else { return WarmCheck::Compile };
     match fp() {
         Some(actual) if actual == expected => {
-            if state.write().unwrap_or_else(|e| e.into_inner()).note(key, Some(actual)) {
-                LINUX_WARMED_DIRTY.store(true, Relaxed);
-            }
+            note_tagged(state, key, Some(actual), 0);
             WarmCheck::Verified
         }
         _ => WarmCheck::Compile,
@@ -318,21 +346,206 @@ impl Drop for CompileScopeGuard {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn flush_linux_cache() {
-    if let Some(b) = crate::backend::backend() {
-        b.pipeline_cache_flush();
+static LAST_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+pub(super) fn last_flush_ms() -> u64 {
+    LAST_FLUSH_MS.load(Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+fn flushed_bound(flushed: PipelineCacheFlush) -> u64 {
+    match flushed {
+        PipelineCacheFlush::Complete => u64::MAX,
+        PipelineCacheFlush::Partial { flushed_before_epoch } => flushed_before_epoch,
+        PipelineCacheFlush::Skipped => 0,
     }
-    if !LINUX_WARMED_DIRTY.swap(false, Relaxed) {
-        return;
+}
+
+#[cfg(target_os = "linux")]
+fn persistable(mut names: WarmedNames, tags: &HashMap<String, u64>, bound: u64) -> (WarmedNames, Vec<(String, u64)>) {
+    let mut confirmed = Vec::new();
+    names.trusted.retain(|key, _| match tags.get(key) {
+        Some(&tag) if tag >= bound => false,
+        Some(&tag) => {
+            confirmed.push((key.clone(), tag));
+            true
+        }
+        None => true,
+    });
+    (names, confirmed)
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_flushed(pending: &Mutex<HashMap<String, u64>>, dirty: &AtomicBool, confirmed: &[(String, u64)]) {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    for (key, tag) in confirmed {
+        if pending.get(key) == Some(tag) {
+            pending.remove(key);
+        }
     }
-    let Some(dir) = DIR.get() else { return };
-    let build_hex = crate::shader_cache::build_hash_hex();
-    let snapshot = WarmedNames {
-        trusted: linux_warmed().read().unwrap_or_else(|e| e.into_inner()).trusted.clone(),
-        candidates: HashMap::new(),
+    dirty.store(!pending.is_empty(), Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct FlushState<'a> {
+    pub(super) lock: &'a Mutex<()>,
+    pub(super) warmed: &'a RwLock<WarmedNames>,
+    pub(super) pending: &'a Mutex<HashMap<String, u64>>,
+    pub(super) dirty: &'a AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn flush_linux_cache_with<F, S>(
+    state: &FlushState<'_>,
+    final_: bool,
+    dir: Option<&Path>,
+    flush_backend: F,
+    save_names: S,
+) -> PipelineCacheFlush
+where
+    F: FnOnce(bool) -> PipelineCacheFlush,
+    S: FnOnce(&Path, &str, &WarmedNames) -> std::io::Result<()>,
+{
+    let _guard = if final_ {
+        state.lock.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match state.lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return PipelineCacheFlush::Skipped,
+        }
     };
-    if let Err(e) = save_warmed_names_to(dir, build_hex, &snapshot) {
-        LINUX_WARMED_DIRTY.store(true, Relaxed);
-        tracing::warn!(error = %e, "pipeline blobs: failed to save vk-warmed-names.txt");
+    let (snapshot, tags) = {
+        let names = state.warmed.read().unwrap_or_else(|e| e.into_inner());
+        let tags = state.pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let snapshot = WarmedNames {
+            trusted: names.trusted.clone(),
+            candidates: HashMap::new(),
+        };
+        (snapshot, tags)
+    };
+    let began = Instant::now();
+    let flushed = flush_backend(final_);
+    if flushed == PipelineCacheFlush::Skipped {
+        return flushed;
+    }
+    LAST_FLUSH_MS.store(began.elapsed().as_millis() as u64, Relaxed);
+    let Some(dir) = dir else {
+        return PipelineCacheFlush::Skipped;
+    };
+    let (safe, confirmed) = persistable(snapshot, &tags, flushed_bound(flushed));
+    if confirmed.is_empty() {
+        return flushed;
+    }
+    let build_hex = crate::shader_cache::build_hash_hex();
+    match save_names(dir, build_hex, &safe) {
+        Ok(()) => {
+            confirm_flushed(state.pending, state.dirty, &confirmed);
+            flushed
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "pipeline blobs: failed to save vk-warmed-names.txt");
+            PipelineCacheFlush::Skipped
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn flush_linux_cache(final_: bool) -> PipelineCacheFlush {
+    let Some(b) = crate::backend::backend() else {
+        return PipelineCacheFlush::Skipped;
+    };
+    let state = FlushState {
+        lock: &FLUSH_LOCK,
+        warmed: linux_warmed(),
+        pending: linux_unflushed(),
+        dirty: &LINUX_WARMED_DIRTY,
+    };
+    flush_linux_cache_with(
+        &state,
+        final_,
+        DIR.get().map(PathBuf::as_path),
+        |is_final| {
+            if is_final {
+                b.pipeline_cache_flush_final()
+            } else {
+                b.pipeline_cache_flush_opportunistic()
+            }
+        },
+        |dir, build_hex, names| {
+            let uuid = vk_cache_uuid_hex();
+            if !vk_cache_valid_for(dir, uuid.as_deref()) {
+                let _ = std::fs::remove_file(vk_warmed_path(dir, uuid.as_deref()));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "pipeline cache missing or mismatched",
+                ));
+            }
+            save_warmed_names_to_uuid(dir, build_hex, names, uuid.as_deref())
+        },
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod epoch_tests {
+    use super::*;
+
+    fn names(keys: &[&str]) -> WarmedNames {
+        WarmedNames {
+            trusted: keys.iter().map(|k| ((*k).to_owned(), None)).collect(),
+            candidates: HashMap::new(),
+        }
+    }
+
+    fn tags(pairs: &[(&str, u64)]) -> HashMap<String, u64> {
+        pairs.iter().map(|(k, t)| ((*k).to_owned(), *t)).collect()
+    }
+
+    fn sorted_keys(names: &WarmedNames) -> Vec<&str> {
+        let mut keys: Vec<&str> = names.trusted.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn partial_persists_only_names_before_the_epoch() {
+        let tags = tags(&[("old", 1), ("busy", 2), ("late", 3)]);
+        let (safe, confirmed) = persistable(names(&["disk", "old", "busy", "late"]), &tags, 2);
+        assert_eq!(sorted_keys(&safe), vec!["disk", "old"]);
+        assert_eq!(confirmed, vec![("old".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn complete_persists_every_name() {
+        let tags = tags(&[("a", 1), ("b", 7)]);
+        let (safe, confirmed) = persistable(names(&["disk", "a", "b"]), &tags, flushed_bound(PipelineCacheFlush::Complete));
+        assert_eq!(sorted_keys(&safe), vec!["a", "b", "disk"]);
+        assert_eq!(confirmed.len(), 2);
+    }
+
+    #[test]
+    fn partial_with_nothing_before_the_epoch_confirms_nothing() {
+        let tags = tags(&[("a", 4)]);
+        let (safe, confirmed) = persistable(names(&["disk", "a"]), &tags, 4);
+        assert_eq!(sorted_keys(&safe), vec!["disk"]);
+        assert!(confirmed.is_empty());
+    }
+
+    #[test]
+    fn confirm_keeps_names_renoted_since_the_snapshot() {
+        let (stale, renoted, held) = ("epoch_stale_key", "epoch_renoted_key", "epoch_held_key");
+        {
+            let mut pending = unflushed();
+            pending.insert(stale.to_owned(), 1);
+            pending.insert(renoted.to_owned(), 5);
+            pending.insert(held.to_owned(), 9);
+        }
+        confirm_flushed(linux_unflushed(), &LINUX_WARMED_DIRTY, &[(stale.to_owned(), 1), (renoted.to_owned(), 1)]);
+        let pending = unflushed();
+        assert!(!pending.contains_key(stale));
+        assert_eq!(pending.get(renoted), Some(&5));
+        assert_eq!(pending.get(held), Some(&9));
+        assert!(LINUX_WARMED_DIRTY.load(Relaxed));
     }
 }

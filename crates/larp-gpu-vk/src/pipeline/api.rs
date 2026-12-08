@@ -1,4 +1,7 @@
+use super::private_cache::{MergeMode, MergeOutcome};
 use super::*;
+use larp_gpu_abi::PipelineCacheFlush;
+use std::sync::TryLockError;
 
 impl PipelineManager {
     pub fn new(device: Arc<VkDevice>, descriptors: Arc<DescriptorManager>) -> BackendResult<Self> {
@@ -60,14 +63,18 @@ impl PipelineManager {
         (lease, raw.unwrap_or_else(vk::PipelineCache::null))
     }
 
-    fn merge_private(&self) {
-        let merged = self.private.merge_into(|| {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|c| (c.raw, Arc::clone(c)))
-        });
-        if merged {
+    fn merge_private(&self, mode: MergeMode) -> MergeOutcome {
+        let outcome = self.private.merge_into(
+            || {
+                let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().map(|c| (c.raw, Arc::clone(c)))
+            },
+            mode,
+        );
+        if matches!(outcome, MergeOutcome::Merged { .. }) {
             self.cache_dirty.store(true, Ordering::Release);
         }
+        outcome
     }
 
     pub fn create_graphics_pipeline(
@@ -171,7 +178,9 @@ impl PipelineManager {
                 .into_iter()
                 .next()
                 .ok_or_else(|| BackendError::Other("empty compute pipeline result".into()))?;
-            self.cache_dirty.store(true, Ordering::Release);
+            if current_compile_scope() != CompileScope::Prewarm {
+                self.cache_dirty.store(true, Ordering::Release);
+            }
             Ok(Arc::new(GplLib {
                 device: Arc::clone(&self.device),
                 pipeline: vk_pipeline,
@@ -296,24 +305,59 @@ impl PipelineManager {
     }
 
     pub fn pipeline_cache_flush(&self) {
-        let _flush = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.flush_with(MergeMode::Final);
+    }
+
+    pub fn pipeline_cache_flush_final(&self) -> PipelineCacheFlush {
+        self.flush_with(MergeMode::Final)
+    }
+
+    pub fn pipeline_cache_flush_opportunistic(&self) -> PipelineCacheFlush {
+        self.flush_with(MergeMode::Opportunistic)
+    }
+
+    pub fn pipeline_cache_epoch(&self) -> u64 {
+        self.private.current_epoch()
+    }
+
+    fn flush_with(&self, mode: MergeMode) -> PipelineCacheFlush {
+        let _flush = match mode {
+            MergeMode::Final => self.flush_lock.lock().unwrap_or_else(|e| e.into_inner()),
+            MergeMode::Opportunistic => match self.flush_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return PipelineCacheFlush::Skipped,
+            },
+        };
         self.cache_load.wait_ready();
-        self.merge_private();
+        let outcome = self.merge_private(mode);
+        match outcome {
+            MergeOutcome::Busy => return PipelineCacheFlush::Skipped,
+            MergeOutcome::Failed => return PipelineCacheFlush::Skipped,
+            _ => {}
+        }
+        let ok_outcome = match outcome {
+            MergeOutcome::Merged { flushed_before_epoch } if flushed_before_epoch != u64::MAX => {
+                PipelineCacheFlush::Partial { flushed_before_epoch }
+            }
+            _ => PipelineCacheFlush::Complete,
+        };
         let Some(path) = self
             .cache_path
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         else {
-            return;
+            return PipelineCacheFlush::Skipped;
         };
         let disk_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if disk_bytes > 0 && !self.cache_dirty.swap(false, Ordering::AcqRel) {
-            return;
+            return ok_outcome;
         }
         let (_cache_guard, cache) = self.main_cache();
         if cache == vk::PipelineCache::null() {
-            return;
+            self.cache_dirty.store(true, Ordering::Release);
+            return PipelineCacheFlush::Skipped;
         }
         let began = Instant::now();
         match unsafe { self.device.raw.get_pipeline_cache_data(cache) } {
@@ -322,7 +366,7 @@ impl PipelineManager {
                 let floor = self.loaded_cache_bytes.load(Ordering::Relaxed);
                 let new_bytes = data.len() as u64;
                 if disk_bytes > 0 && floor > 0 && new_bytes == floor {
-                    return;
+                    return ok_outcome;
                 }
                 if should_skip_cache_shrink(floor, disk_bytes, new_bytes) {
                     tracing::info!(
@@ -332,7 +376,8 @@ impl PipelineManager {
                         disk_bytes,
                         "preserving larger Vulkan pipeline cache on disk (vkGetPipelineCacheData returned fewer bytes)"
                     );
-                    return;
+                    self.cache_dirty.store(true, Ordering::Release);
+                    return PipelineCacheFlush::Skipped;
                 }
                 let seq = self.flush_seq.fetch_add(1, Ordering::Relaxed);
                 let base_name = path
@@ -344,27 +389,32 @@ impl PipelineManager {
                 if let Err(e) = std::fs::write(&tmp, &data) {
                     self.cache_dirty.store(true, Ordering::Release);
                     tracing::warn!(path = %tmp.display(), error = %e, "failed to write Vulkan pipeline cache");
-                    return;
+                    return PipelineCacheFlush::Skipped;
                 }
                 if let Err(e) = std::fs::rename(&tmp, &path) {
                     let _ = std::fs::remove_file(&tmp);
                     self.cache_dirty.store(true, Ordering::Release);
                     tracing::warn!(path = %path.display(), error = %e, "failed to rename Vulkan pipeline cache");
-                } else {
-                    self.loaded_cache_bytes.store(new_bytes, Ordering::Relaxed);
-                    tracing::info!(
-                        path = %path.display(),
-                        bytes = data.len(),
-                        get_ms,
-                        ms = began.elapsed().as_millis() as u64,
-                        "flushed Vulkan pipeline cache"
-                    );
+                    return PipelineCacheFlush::Skipped;
                 }
+                self.loaded_cache_bytes.store(new_bytes, Ordering::Relaxed);
+                tracing::info!(
+                    path = %path.display(),
+                    bytes = data.len(),
+                    get_ms,
+                    ms = began.elapsed().as_millis() as u64,
+                    "flushed Vulkan pipeline cache"
+                );
+                ok_outcome
             }
-            Ok(_) => {}
+            Ok(_) => {
+                self.cache_dirty.store(true, Ordering::Release);
+                PipelineCacheFlush::Skipped
+            }
             Err(e) => {
                 self.cache_dirty.store(true, Ordering::Release);
                 tracing::warn!(error = ?e, "vkGetPipelineCacheData failed");
+                PipelineCacheFlush::Skipped
             }
         }
     }

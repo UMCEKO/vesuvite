@@ -255,9 +255,7 @@ impl Host {
             let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
             let object_uploads = crate::texevents::take_objects();
             crate::shadow::preparing(this_submission);
-            for l in lists {
-                l.run_before_submit();
-            }
+            run_before_submit_batch(lists);
             crate::shadow::take_snapshots();
             let pieces_copies = crate::pieces::take();
             self.texture_send(this_submission);

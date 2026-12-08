@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use super::{
-    CopyRegionBatcher, CopySyncInput, CopySyncPlan, HostList, SyncConfig, UploadRingState,
-    can_sweep_retired, intern_pipeline_name, plan_copy_sync, resolve_sync_config,
-    retire_present_lag, sparse_needs_copy_bridge,
+    CopyRegionBatcher, CopySyncInput, CopySyncPlan, GfxSubmitInput, GfxSubmitPlan, HostList, SyncConfig,
+    UploadRingState, can_sweep_retired, intern_pipeline_name, plan_copy_sync, plan_gfx_submit,
+    resolve_sync_config, retire_present_lag, sparse_needs_copy_bridge,
 };
-use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion};
+use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion, QueueKind};
 
 #[test]
 fn frame_latency_defaults_and_slot_clamping() {
@@ -340,6 +340,88 @@ fn copy_sync_plan_enforces_sparse_prior_gfx_inter_phase_and_empty_invariants() {
     assert!(three_phases_gfx_ahead.gfx_wait_copy);
 }
 
+fn gfx_input(wait_copy: bool, track_gfx_work: bool) -> GfxSubmitInput {
+    GfxSubmitInput {
+        queue: QueueKind::Graphics,
+        cur: 7,
+        prev_queue: Some(QueueKind::Graphics),
+        prev_was_sparse: false,
+        pending_copy: 3,
+        waited_copy: 1,
+        wait_copy,
+        track_gfx_work,
+    }
+}
+
+#[test]
+fn async_gfx_submit_neither_waits_on_copy_nor_holds_the_copy_queue() {
+    let plan = plan_gfx_submit(gfx_input(false, false));
+    assert_eq!(
+        plan,
+        GfxSubmitPlan { next: 8, wait_timeline: None, wait_copy_value: None, new_gfx_submitted: None, new_waited_copy: None }
+    );
+    let copy = plan_copy_sync(CopySyncInput {
+        phase_count: 1,
+        sparse_sent: 0,
+        sparse_waited: 0,
+        prior_gfx_value: 6,
+        has_unwaited_copy: true,
+    });
+    assert_eq!(copy.wait_prior_gfx, Some(6));
+}
+
+#[test]
+fn tracked_gfx_submit_absorbs_pending_copy_and_is_waited_by_copy() {
+    let plan = plan_gfx_submit(gfx_input(true, true));
+    assert_eq!(plan.next, 8);
+    assert_eq!(plan.wait_timeline, None);
+    assert_eq!(plan.wait_copy_value, Some(3));
+    assert_eq!(plan.new_gfx_submitted, Some(8));
+    assert_eq!(plan.new_waited_copy, Some(3));
+    let caught_up = plan_gfx_submit(GfxSubmitInput { waited_copy: 3, ..gfx_input(true, true) });
+    assert_eq!(caught_up.wait_copy_value, None);
+    assert_eq!(caught_up.new_waited_copy, None);
+    assert_eq!(caught_up.new_gfx_submitted, Some(8));
+    let copy = plan_copy_sync(CopySyncInput {
+        phase_count: 1,
+        sparse_sent: 0,
+        sparse_waited: 0,
+        prior_gfx_value: plan.new_gfx_submitted.unwrap(),
+        has_unwaited_copy: false,
+    });
+    assert_eq!(copy.wait_prior_gfx, Some(8));
+    assert!(copy.gfx_wait_copy);
+    let off_graphics = plan_gfx_submit(GfxSubmitInput { queue: QueueKind::Compute, ..gfx_input(true, true) });
+    assert_eq!(off_graphics.wait_copy_value, None);
+    assert_eq!(off_graphics.new_gfx_submitted, None);
+    assert_eq!(off_graphics.new_waited_copy, None);
+}
+
+#[test]
+fn async_submit_leaves_copy_wait_for_the_next_tracked_submit() {
+    let async_plan = plan_gfx_submit(gfx_input(false, false));
+    assert_eq!(async_plan.new_waited_copy, None);
+    let tracked = plan_gfx_submit(GfxSubmitInput { cur: async_plan.next, ..gfx_input(true, true) });
+    assert_eq!(tracked.next, 9);
+    assert_eq!(tracked.wait_copy_value, Some(3));
+    assert_eq!(tracked.new_waited_copy, Some(3));
+    assert_eq!(tracked.new_gfx_submitted, Some(9));
+}
+
+#[test]
+fn queue_switch_waits_on_timeline_even_when_async() {
+    let other_queue = plan_gfx_submit(GfxSubmitInput { prev_queue: Some(QueueKind::Copy), ..gfx_input(false, false) });
+    assert_eq!(other_queue.wait_timeline, Some(7));
+    assert_eq!(other_queue.wait_copy_value, None);
+    let after_sparse = plan_gfx_submit(GfxSubmitInput { prev_was_sparse: true, ..gfx_input(false, false) });
+    assert_eq!(after_sparse.wait_timeline, Some(7));
+    let first_ever = plan_gfx_submit(GfxSubmitInput { cur: 0, prev_queue: None, prev_was_sparse: true, ..gfx_input(false, false) });
+    assert_eq!(first_ever.wait_timeline, None);
+    assert_eq!(first_ever.next, 1);
+    let same_queue = plan_gfx_submit(gfx_input(false, false));
+    assert_eq!(same_queue.wait_timeline, None);
+}
+
 #[test]
 fn can_sweep_retired_requires_both_gfx_and_copy_timelines() {
     assert!(can_sweep_retired(0, 0, 0, 0));
@@ -358,4 +440,135 @@ fn sparse_needs_copy_bridge_triggers_only_for_unwaited_copy_work() {
     assert!(!sparse_needs_copy_bridge(3, 4));
     assert!(sparse_needs_copy_bridge(1, 0));
     assert!(sparse_needs_copy_bridge(5, 4));
+}
+
+mod refresh_batch {
+    use std::sync::{Arc, Mutex};
+
+    use super::super::{Gathered, LinuxStep, RefreshBatch, RunGathered, WIDE_FROM};
+    use crate::askwhy::{Ask, Who};
+    use crate::shadow::Shadow;
+    use larp_gpu_abi::BufferId;
+
+    type Ops = Vec<(bool, usize, usize)>;
+
+    #[derive(Debug, PartialEq)]
+    enum Ev {
+        Run(usize, Ops),
+        Title(&'static str),
+    }
+
+    fn shadows(n: u32) -> Vec<Arc<Shadow>> {
+        (0..n).map(|i| Arc::new(Shadow::pieces(BufferId::from_parts(900 + i, 1), 0x10_0000 + u64::from(i) * 0x1_0000, 0x1_0000))).collect()
+    }
+
+    fn id(s: &Arc<Shadow>) -> usize {
+        Arc::as_ptr(s) as usize
+    }
+
+    fn refresh(s: &Arc<Shadow>, at: usize) -> LinuxStep {
+        LinuxStep::Refresh(s.clone(), at, 4, Ask::sizeless(Who::Fill))
+    }
+
+    fn exact(s: &Arc<Shadow>, at: usize) -> LinuxStep {
+        LinuxStep::Exact(s.clone(), at, 4, Ask::sizeless(Who::Fill))
+    }
+
+    fn drive(steps: &[LinuxStep]) -> Vec<Ev> {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let run: RunGathered = {
+            let log = log.clone();
+            Arc::new(move |g: Gathered| log.lock().unwrap().push(Ev::Run(id(&g.shadow), g.ops)))
+        };
+        let mut batch = RefreshBatch::default();
+        let mut title = |s: &LinuxStep| {
+            let kind = match s {
+                LinuxStep::Copy(..) => "copy",
+                LinuxStep::Fill(..) => "fill",
+                _ => "gpu",
+            };
+            log.lock().unwrap().push(Ev::Title(kind));
+        };
+        for step in steps {
+            batch.step(step, &run, &mut title);
+        }
+        batch.flush(&run);
+        drop(run);
+        drop(title);
+        Arc::try_unwrap(log).ok().unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn refreshes_flush_before_a_copy_or_fill_and_later_ones_run_after_it() {
+        let s = shadows(2);
+        let (a, b) = (&s[0], &s[1]);
+        let steps = [
+            refresh(a, 0x10_0000),
+            LinuxStep::Copy(0x2_0000, 0x3_0000, 8),
+            refresh(a, 0x10_0100),
+            exact(b, 0x11_0000),
+            LinuxStep::Fill(0x2_0000, 0x3_0000, 8),
+            refresh(b, 0x11_0100),
+        ];
+        let want = vec![
+            Ev::Run(id(a), vec![(false, 0x10_0000, 4)]),
+            Ev::Title("copy"),
+            Ev::Run(id(a), vec![(false, 0x10_0100, 4)]),
+            Ev::Run(id(b), vec![(true, 0x11_0000, 4)]),
+            Ev::Title("fill"),
+            Ev::Run(id(b), vec![(false, 0x11_0100, 4)]),
+        ];
+        assert_eq!(drive(&steps), want);
+    }
+
+    #[test]
+    fn consecutive_steps_of_one_copy_stay_in_order_in_one_run() {
+        let s = shadows(1);
+        let a = &s[0];
+        let steps = [refresh(a, 0x10_0000), exact(a, 0x10_0200), refresh(a, 0x10_0100)];
+        let want = vec![Ev::Run(id(a), vec![(false, 0x10_0000, 4), (true, 0x10_0200, 4), (false, 0x10_0100, 4)])];
+        assert_eq!(drive(&steps), want);
+    }
+
+    #[test]
+    fn a_gpu_write_flushes_only_its_own_copy() {
+        let s = shadows(2);
+        let (a, b) = (&s[0], &s[1]);
+        let steps = [refresh(a, 0x10_0000), refresh(b, 0x11_0000), LinuxStep::GpuWrite(a.clone(), 0x10_0000, 4)];
+        let want = vec![
+            Ev::Run(id(a), vec![(false, 0x10_0000, 4)]),
+            Ev::Title("gpu"),
+            Ev::Run(id(b), vec![(false, 0x11_0000, 4)]),
+        ];
+        assert_eq!(drive(&steps), want);
+    }
+
+    #[test]
+    fn wide_flush_runs_every_copy_once_with_its_steps_in_order_before_the_next_copy_step() {
+        let s = shadows(WIDE_FROM as u32 + 3);
+        let mut steps = Vec::new();
+        for (i, sh) in s.iter().enumerate() {
+            steps.push(refresh(sh, 0x10_0000 + i * 0x1_0000));
+            steps.push(exact(sh, 0x10_0800 + i * 0x1_0000));
+            steps.push(refresh(sh, 0x10_0400 + i * 0x1_0000));
+        }
+        steps.push(LinuxStep::Copy(0x2_0000, 0x3_0000, 8));
+        let log = drive(&steps);
+        assert_eq!(log.last(), Some(&Ev::Title("copy")));
+        let mut runs: Vec<(usize, Ops)> = log
+            .into_iter()
+            .filter_map(|e| if let Ev::Run(id, ops) = e { Some((id, ops)) } else { None })
+            .collect();
+        runs.sort_by_key(|r| r.0);
+        let mut want: Vec<(usize, Ops)> = s
+            .iter()
+            .enumerate()
+            .map(|(i, sh)| {
+                let base = 0x10_0000 + i * 0x1_0000;
+                (id(sh), vec![(false, base, 4), (true, base + 0x800, 4), (false, base + 0x400, 4)])
+            })
+            .collect();
+        want.sort_by_key(|r| r.0);
+        assert_eq!(runs, want);
+    }
 }

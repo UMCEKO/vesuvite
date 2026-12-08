@@ -30,6 +30,11 @@ unsafe impl Send for Late {}
 // SAFETY: as above.
 unsafe impl Sync for Late {}
 
+#[cfg(target_os = "linux")]
+pub(crate) type Retile = Option<crate::retile::RetileJob>;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type Retile = ();
+
 pub(super) enum Bytes {
     /// Not read yet.
     Waiting,
@@ -37,7 +42,7 @@ pub(super) enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(HostBuffer, u64)>, u64),
+    Read(Option<(HostBuffer, u64)>, u64, Retile),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -86,7 +91,7 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
+        if settle(Bytes::Read(None, 0, Default::default())) {
             add(REFUSED, 1);
             let gone = {
                 let mut shard = registry().addr_bucket(late.address).lock.write().unwrap_or_else(|e| e.into_inner());
@@ -125,12 +130,14 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
     let memory = if gpu { None } else { footprints.and_then(|f| cut(f.total)) };
     let Some(f) = footprints.filter(|_| gpu || memory.is_some()) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        settle(if by_drain { Bytes::Read(None, 0, Default::default()) } else { Bytes::Waiting });
         return;
     };
     let mut hash = None;
     let mut memory = memory;
     let mut placed: Option<(HostBuffer, u64)> = None;
+    #[allow(unused_mut)]
+    let mut retile: Retile = Default::default();
     let mut cut_failed = false;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
@@ -139,8 +146,9 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
         }
         #[cfg(target_os = "linux")]
         if gpu {
-            placed = crate::retile::retile_parts(&late.shape.layout, tiled, f.total, &f.parts);
-            if placed.is_some() {
+            if let Some(r) = crate::retile::prepare_parts(&late.shape.layout, tiled, f.total, &f.parts) {
+                placed = Some((r.buffer, r.at));
+                retile = Some(r.job);
                 if !by_drain {
                     with_queue(|q| q.bytes += f.total);
                 }
@@ -156,11 +164,11 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     if cut_failed {
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        settle(if by_drain { Bytes::Read(None, 0, Default::default()) } else { Bytes::Waiting });
         return;
     }
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(placed.filter(|_| detiled), counted)) {
+    if !settle(Bytes::Read(placed.filter(|_| detiled), counted, retile)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;

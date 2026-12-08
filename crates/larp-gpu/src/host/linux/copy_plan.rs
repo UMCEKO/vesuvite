@@ -150,6 +150,41 @@ pub(super) fn plan_copy_sync(input: CopySyncInput) -> CopySyncPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GfxSubmitInput {
+    pub(super) queue: QueueKind,
+    pub(super) cur: u64,
+    pub(super) prev_queue: Option<QueueKind>,
+    pub(super) prev_was_sparse: bool,
+    pub(super) pending_copy: u64,
+    pub(super) waited_copy: u64,
+    pub(super) wait_copy: bool,
+    pub(super) track_gfx_work: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GfxSubmitPlan {
+    pub(super) next: u64,
+    pub(super) wait_timeline: Option<u64>,
+    pub(super) wait_copy_value: Option<u64>,
+    pub(super) new_gfx_submitted: Option<u64>,
+    pub(super) new_waited_copy: Option<u64>,
+}
+
+pub(super) fn plan_gfx_submit(input: GfxSubmitInput) -> GfxSubmitPlan {
+    let next = input.cur + 1;
+    let switched = input.prev_was_sparse || input.prev_queue.is_some_and(|prev| prev != input.queue);
+    let on_graphics = input.queue == QueueKind::Graphics;
+    let copy_wait = (input.wait_copy && on_graphics && input.pending_copy > input.waited_copy).then_some(input.pending_copy);
+    GfxSubmitPlan {
+        next,
+        wait_timeline: (input.cur > 0 && switched).then_some(input.cur),
+        wait_copy_value: copy_wait,
+        new_gfx_submitted: (on_graphics && input.track_gfx_work).then_some(next),
+        new_waited_copy: copy_wait,
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Repeat {
     pub(crate) syncs: bool,

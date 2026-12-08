@@ -146,8 +146,10 @@ impl Shadow {
             return;
         }
         let unrecorded = crate::titleslab::drain_pending_for_dst(self.buffer);
-        if let Some(b) = crate::backend::backend() {
-            b.wait_idle();
+        if let Some(fence) = crate::titleslab::take_submitted_fence(self.buffer)
+            && let Some(host) = crate::host::host_if_initialized()
+        {
+            host.wait_fence(fence);
         }
         for op in unrecorded {
             if op.slab.host_ptr.is_null() || self.data.is_null() || op.dst_offset + op.size > self.len {

@@ -342,6 +342,17 @@ impl CmdManager {
             }
             crate::prof::inc_img_copies();
             crate::prof::inc_img_copies_staged();
+            log_staged_image_copy_once(&StagedCopySig {
+                src_fmt: s.vk_format,
+                dst_fmt: d.vk_format,
+                src_aspect,
+                dst_aspect,
+                width: s.desc.width as u32,
+                height: s.desc.height,
+                sample_count: s.desc.sample_desc.count,
+                queue: slot.queue,
+                dims_valid,
+            });
             let q_start = self
                 .prof
                 .begin_scope(slot.buf, slot.queue, slot.rendering_active);
@@ -573,6 +584,17 @@ impl CmdManager {
                         };
                         crate::prof::inc_img_copies();
                         crate::prof::inc_img_copies_staged();
+                        log_staged_image_copy_once(&StagedCopySig {
+                            src_fmt: s.vk_format,
+                            dst_fmt: d.vk_format,
+                            src_aspect: s_aspect,
+                            dst_aspect: d_aspect,
+                            width: extent.width,
+                            height: extent.height,
+                            sample_count: s.desc.sample_desc.count,
+                            queue: slot.queue,
+                            dims_valid,
+                        });
                         let q_start = self
                             .prof
                             .begin_scope(slot.buf, slot.queue, slot.rendering_active);

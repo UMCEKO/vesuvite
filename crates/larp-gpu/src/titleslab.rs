@@ -55,6 +55,7 @@ mod slabs {
     static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static PENDING: AtomicBool = AtomicBool::new(false);
     static QUEUE: Mutex<Vec<SlabCopyOp>> = Mutex::new(Vec::new());
+    static SUBMITTED_FENCES: Mutex<BTreeMap<BufferId, u64>> = Mutex::new(BTreeMap::new());
     static RETIRE_DELAY: Mutex<VecDeque<(u64, Arc<ImportedSlab>)>> = Mutex::new(VecDeque::new());
     static SLABS: Mutex<Slabs> = Mutex::new(Slabs {
         sections: BTreeMap::new(),
@@ -485,10 +486,27 @@ mod slabs {
         PENDING.load(Ordering::Acquire)
     }
 
+    /// Takes every queued copy for recording.
     pub(crate) fn take_pending_copies() -> Vec<SlabCopyOp> {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         PENDING.store(false, Ordering::Release);
         std::mem::take(&mut *queue)
+    }
+
+    /// Copies into `dsts` went to the card with `fence`.
+    pub(crate) fn note_submitted_copies(dsts: &[BufferId], fence: u64) {
+        let completed = crate::host::host_if_initialized().map_or(0, |h| h.completed_fence_value());
+        let mut fences = SUBMITTED_FENCES.lock().unwrap_or_else(|e| e.into_inner());
+        fences.retain(|_, f| *f > completed);
+        for &dst in dsts {
+            let at = fences.entry(dst).or_insert(0);
+            *at = (*at).max(fence);
+        }
+    }
+
+    /// The fence of the last submission that recorded copies into `dst`; `None` if none is outstanding.
+    pub(crate) fn take_submitted_fence(dst: BufferId) -> Option<u64> {
+        SUBMITTED_FENCES.lock().unwrap_or_else(|e| e.into_inner()).remove(&dst)
     }
 
     /// Takes the copies into `dst` not yet recorded, in queue order; the others stay queued.
@@ -872,6 +890,30 @@ mod slabs {
             let rest = drain_pending_for_dst(b);
             assert_eq!(rest.iter().map(|o| o.size).collect::<Vec<_>>(), [2, 4]);
             assert!(!has_pending_copies() && take_pending_copies().is_empty());
+        }
+
+        #[test]
+        fn submitted_copies_leave_a_fence_per_destination() {
+            let _g = serial();
+            take_pending_copies();
+            SUBMITTED_FENCES.lock().unwrap().clear();
+            let slab = fake(8, 4096, false, None);
+            let (a, b, unrecorded) = (BufferId::from_parts(40, 1), BufferId::from_parts(41, 1), BufferId::from_parts(42, 1));
+            let op = |dst| SlabCopyOp { dst, dst_offset: 0, src: slab.buffer, src_offset: 0, size: 4, slab: slab.clone() };
+            queue_slab_copy(op(a));
+            queue_slab_copy(op(b));
+            queue_slab_copy(op(unrecorded));
+            drop(drain_pending_for_dst(unrecorded));
+            drop(take_pending_copies());
+            assert_eq!(take_submitted_fence(a), None);
+            note_submitted_copies(&[a, b], 42);
+            assert_eq!(take_submitted_fence(a), Some(42));
+            assert_eq!(take_submitted_fence(a), None);
+            assert_eq!(take_submitted_fence(unrecorded), None);
+            queue_slab_copy(op(b));
+            drop(take_pending_copies());
+            note_submitted_copies(&[b], 40);
+            assert_eq!(take_submitted_fence(b), Some(42));
         }
 
         #[test]
