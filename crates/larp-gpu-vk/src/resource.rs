@@ -1,5 +1,4 @@
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -14,14 +13,18 @@ use super::device::VkDevice;
 use super::handles::HandleTable;
 use super::memory::{AllocToken, MemoryManager, align_up, vk_err};
 
+#[cfg(test)]
+mod bench;
 mod helpers;
 mod store;
 mod store_vk;
 #[cfg(test)]
 mod tests;
+mod view_cache;
 
-pub use helpers::{resolve_texel_buffer_view_range, vk_format_texel_block_size};
 use helpers::*;
+pub use helpers::{resolve_texel_buffer_view_range, vk_format_texel_block_size};
+use view_cache::ViewCache;
 
 const DIM_BUFFER: u32 = 1;
 const DIM_TEXTURE1D: u32 = 2;
@@ -223,7 +226,7 @@ pub struct VkImageEntry {
 unsafe impl Send for VkImageEntry {}
 unsafe impl Sync for VkImageEntry {}
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ImageViewKey {
     view_type: i32,
     format: i32,
@@ -236,76 +239,25 @@ struct ImageViewKey {
     usage: vk::ImageUsageFlags,
 }
 
+impl std::hash::Hash for ImageViewKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+        let [r, g, b, a] = self.swizzle.map(|c| c as u32);
+        state.write_u64(pack(self.view_type as u32, self.format as u32));
+        state.write_u64(pack(self.aspect, self.usage.as_raw()));
+        state.write_u64(pack(self.base_mip, self.mip_count));
+        state.write_u64(pack(self.base_layer, self.layer_count));
+        state.write_u64(pack(r, g));
+        state.write_u64(pack(b, a));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct BufferViewKey {
     format: i32,
     offset: u64,
     range: u64,
-}
-
-struct ViewCache<K, V> {
-    alive: RwLock<bool>,
-    map: Mutex<HashMap<K, V>>,
-}
-
-impl<K: Eq + std::hash::Hash, V: Copy> ViewCache<K, V> {
-    fn new() -> Self {
-        Self {
-            alive: RwLock::new(true),
-            map: Mutex::new(HashMap::new()),
-        }
-    }
-
-    #[inline]
-    fn get_cached(&self, key: &K) -> Option<V> {
-        self.map
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .copied()
-    }
-
-    fn get_or_create(
-        &self,
-        key: K,
-        kind: &'static str,
-        create: impl FnOnce() -> BackendResult<V>,
-        destroy: impl FnOnce(V),
-    ) -> BackendResult<V> {
-        // Hold per-resource alive read lock outside table and map locks so destruction waits.
-        let alive = self.alive.read().unwrap_or_else(|e| e.into_inner());
-        if !*alive {
-            return Err(BackendError::InvalidHandle(kind));
-        }
-        if let Some(view) = self.get_cached(&key) {
-            return Ok(view);
-        }
-        let created = create()?;
-        let duplicate = {
-            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            match map.entry(key) {
-                Entry::Occupied(occ) => Some(*occ.get()),
-                Entry::Vacant(vac) => {
-                    vac.insert(created);
-                    None
-                }
-            }
-        };
-        if let Some(existing) = duplicate {
-            destroy(created);
-            return Ok(existing);
-        }
-        Ok(created)
-    }
-
-    fn destroy_all(&self, mut destroy: impl FnMut(V)) {
-        let mut alive = self.alive.write().unwrap_or_else(|e| e.into_inner());
-        *alive = false;
-        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, view) in map.drain() {
-            destroy(view);
-        }
-    }
 }
 
 struct BufferRecord {

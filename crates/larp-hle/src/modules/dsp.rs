@@ -35,31 +35,38 @@ const BLOCK_SIZE: usize = 1024;
 const FFT_SIZE: usize = 2048;
 const HALF_BINS: usize = 1024;
 const FFT_LOG2: u32 = 11;
+const CFFT_SIZE: usize = FFT_SIZE / 2;
+const CFFT_LOG2: u32 = FFT_LOG2 - 1;
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
+/// Partitions folded into one pass over the accumulator.
+const MAC_GROUP: usize = 4;
 
 struct FftPlan {
-    bit_rev: [u16; FFT_SIZE],
+    bit_rev: [u16; CFFT_SIZE],
     fwd_re: Vec<f32>,
     fwd_im: Vec<f32>,
     inv_re: Vec<f32>,
     inv_im: Vec<f32>,
+    /// `cos`/`sin` of `2 pi k / FFT_SIZE`: the split twiddles of the real transforms.
+    split_cos: Vec<f32>,
+    split_sin: Vec<f32>,
 }
 
 static FFT_PLAN: OnceLock<FftPlan> = OnceLock::new();
 
 fn fft_plan() -> &'static FftPlan {
     FFT_PLAN.get_or_init(|| {
-        let mut bit_rev = [0u16; FFT_SIZE];
-        let shift = u16::BITS - FFT_LOG2;
-        for i in 0..FFT_SIZE {
-            bit_rev[i] = (i as u16).reverse_bits() >> shift;
+        let mut bit_rev = [0u16; CFFT_SIZE];
+        let shift = u16::BITS - CFFT_LOG2;
+        for (i, slot) in bit_rev.iter_mut().enumerate() {
+            *slot = (i as u16).reverse_bits() >> shift;
         }
-        let mut fwd_re = Vec::with_capacity(FFT_SIZE - 1);
-        let mut fwd_im = Vec::with_capacity(FFT_SIZE - 1);
-        let mut inv_re = Vec::with_capacity(FFT_SIZE - 1);
-        let mut inv_im = Vec::with_capacity(FFT_SIZE - 1);
-        for stage in 0..FFT_LOG2 {
+        let mut fwd_re = Vec::with_capacity(CFFT_SIZE - 1);
+        let mut fwd_im = Vec::with_capacity(CFFT_SIZE - 1);
+        let mut inv_re = Vec::with_capacity(CFFT_SIZE - 1);
+        let mut inv_im = Vec::with_capacity(CFFT_SIZE - 1);
+        for stage in 0..CFFT_LOG2 {
             let half = 1usize << stage;
             let len = (half << 1) as f64;
             for k in 0..half {
@@ -72,12 +79,20 @@ fn fft_plan() -> &'static FftPlan {
                 inv_im.push(s);
             }
         }
+        let (split_cos, split_sin) = (0..CFFT_SIZE)
+            .map(|k| {
+                let (sin, cos) = (2.0 * std::f64::consts::PI * (k as f64) / (FFT_SIZE as f64)).sin_cos();
+                (cos as f32, sin as f32)
+            })
+            .unzip();
         FftPlan {
             bit_rev,
             fwd_re,
             fwd_im,
             inv_re,
             inv_im,
+            split_cos,
+            split_sin,
         }
     })
 }
@@ -119,9 +134,9 @@ fn fft_butterfly_block(
 
 /// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
 /// both forward and inverse) so butterfly stages auto-vectorize cleanly.
-fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
-    let plan = fft_plan();
-    for i in 0..FFT_SIZE {
+#[inline(always)]
+fn fft(plan: &FftPlan, re: &mut [f32; CFFT_SIZE], im: &mut [f32; CFFT_SIZE], inverse: bool) {
+    for i in 0..CFFT_SIZE {
         let j = plan.bit_rev[i] as usize;
         if i < j {
             re.swap(i, j);
@@ -157,7 +172,7 @@ fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
         rc[3] = a1r - t1r;
         ic[3] = a1i - t1i;
     }
-    for stage in 2..FFT_LOG2 {
+    for stage in 2..CFFT_LOG2 {
         let half = 1usize << stage;
         let step = half << 1;
         let wr = &tw_re[(half - 1)..(half - 1 + half)];
@@ -170,6 +185,90 @@ fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
     }
 }
 
+/// Bins `0..HALF_BINS` of a zero-padded real block's transform, via one half-size complex FFT.
+#[inline(always)]
+fn forward_real(
+    plan: &FftPlan,
+    input: &[f32],
+    zr: &mut [f32; CFFT_SIZE],
+    zi: &mut [f32; CFFT_SIZE],
+    out_re: &mut [f32; HALF_BINS],
+    out_im: &mut [f32; HALF_BINS],
+) {
+    let (head_r, tail_r) = zr.split_at_mut(BLOCK_SIZE / 2);
+    let (head_i, tail_i) = zi.split_at_mut(BLOCK_SIZE / 2);
+    for ((r, i), pair) in head_r.iter_mut().zip(head_i).zip(input[..BLOCK_SIZE].chunks_exact(2)) {
+        (*r, *i) = (pair[0], pair[1]);
+    }
+    tail_r.fill(0.0);
+    tail_i.fill(0.0);
+    fft(plan, zr, zi, false);
+    (out_re[0], out_im[0]) = (zr[0] + zi[0], 0.0);
+    let (cos, sin) = (&plan.split_cos[..], &plan.split_sin[..]);
+    for k in 1..=CFFT_SIZE / 2 {
+        let m = CFFT_SIZE - k;
+        let (zkr, zki, zmr, zmi) = (zr[k], zi[k], zr[m], zi[m]);
+        let (er, ei) = ((zkr + zmr) * 0.5, (zki - zmi) * 0.5);
+        let (or, oi) = ((zki + zmi) * 0.5, (zmr - zkr) * 0.5);
+        out_re[k] = er + cos[k] * or + sin[k] * oi;
+        out_im[k] = ei + cos[k] * oi - sin[k] * or;
+        out_re[m] = er + cos[m] * or - sin[m] * oi;
+        out_im[m] = -ei - cos[m] * oi - sin[m] * or;
+    }
+}
+
+/// Inverse of the Hermitian spectrum of bins `0..HALF_BINS` (bin 0 real, Nyquist 0): sample `2m` in `zr[m]`, `2m + 1` in `zi[m]`.
+#[inline(always)]
+fn inverse_real(
+    plan: &FftPlan,
+    y_re: &[f32; HALF_BINS],
+    y_im: &[f32; HALF_BINS],
+    zr: &mut [f32; CFFT_SIZE],
+    zi: &mut [f32; CFFT_SIZE],
+) {
+    (zr[0], zi[0]) = (y_re[0], y_re[0]);
+    let (cos, sin) = (&plan.split_cos[..], &plan.split_sin[..]);
+    for k in 1..=CFFT_SIZE / 2 {
+        let m = CFFT_SIZE - k;
+        let (ar, ai) = (y_re[k] + y_re[m], y_im[k] - y_im[m]);
+        let (dr, di) = (y_re[k] - y_re[m], y_im[k] + y_im[m]);
+        let (br, bi) = (dr * cos[k] - di * sin[k], dr * sin[k] + di * cos[k]);
+        zr[k] = ar - bi;
+        zi[k] = ai + br;
+        zr[m] = ar + bi;
+        zi[m] = br - ai;
+    }
+    fft(plan, zr, zi, true);
+}
+
+fn partition(v: &[f32], index: usize) -> &[f32; HALF_BINS] {
+    v[index * HALF_BINS..(index + 1) * HALF_BINS]
+        .try_into()
+        .expect("a partition is HALF_BINS long")
+}
+
+/// Adds `G` partitions' products to the accumulator in order, so the sums match one at a time.
+#[inline(always)]
+fn mac_group<const G: usize>(
+    acc_re: &mut [f32; HALF_BINS],
+    acc_im: &mut [f32; HALF_BINS],
+    x_re: [&[f32; HALF_BINS]; G],
+    x_im: [&[f32; HALF_BINS]; G],
+    h_re: [&[f32; HALF_BINS]; G],
+    h_im: [&[f32; HALF_BINS]; G],
+) {
+    for b in 0..HALF_BINS {
+        let (mut re, mut im) = (acc_re[b], acc_im[b]);
+        for g in 0..G {
+            let (xr, xi, hr, hi) = (x_re[g][b], x_im[g][b], h_re[g][b], h_im[g][b]);
+            re += xr * hr - xi * hi;
+            im += xr * hi + xi * hr;
+        }
+        acc_re[b] = re;
+        acc_im[b] = im;
+    }
+}
+
 struct ConvolutionState {
     ir_re: Vec<f32>,
     ir_im: Vec<f32>,
@@ -177,8 +276,10 @@ struct ConvolutionState {
     ring_re: Vec<f32>,
     ring_im: Vec<f32>,
     ring_head: usize,
-    fft_re: Box<[f32; FFT_SIZE]>,
-    fft_im: Box<[f32; FFT_SIZE]>,
+    work_re: Box<[f32; CFFT_SIZE]>,
+    work_im: Box<[f32; CFFT_SIZE]>,
+    acc_re: Box<[f32; HALF_BINS]>,
+    acc_im: Box<[f32; HALF_BINS]>,
 }
 
 impl ConvolutionState {
@@ -217,76 +318,88 @@ impl ConvolutionState {
             ring_re: vec![0.0; num_partitions * HALF_BINS],
             ring_im: vec![0.0; num_partitions * HALF_BINS],
             ring_head: 0,
-            fft_re: Box::new([0.0; FFT_SIZE]),
-            fft_im: Box::new([0.0; FFT_SIZE]),
+            work_re: Box::new([0.0; CFFT_SIZE]),
+            work_im: Box::new([0.0; CFFT_SIZE]),
+            acc_re: Box::new([0.0; HALF_BINS]),
+            acc_im: Box::new([0.0; HALF_BINS]),
         })
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
-        self.fft_re[BLOCK_SIZE..].fill(0.0);
-        self.fft_im.fill(0.0);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected.
+            unsafe { self.process_avx2(input, output, gains) };
+            return;
+        }
+        self.process_portable(input, output, gains);
+    }
 
-        fft(&mut self.fft_re, &mut self.fft_im, false);
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn process_avx2(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        self.process_portable(input, output, gains);
+    }
 
+    #[inline(always)]
+    fn process_portable(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        let plan = fft_plan();
         let head = self.ring_head;
-        let head_offset = head * HALF_BINS;
-        self.ring_re[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_re[..HALF_BINS]);
-        self.ring_im[head_offset..head_offset + HALF_BINS].copy_from_slice(&self.fft_im[..HALF_BINS]);
-
-        let split = head_offset + HALF_BINS;
-        let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
-        let (ring_im_first, ring_im_second) = self.ring_im.split_at(split);
-        let (ir_re_first, ir_re_second) = self.ir_re.split_at(split);
-        let (ir_im_first, ir_im_second) = self.ir_im.split_at(split);
-
-        let acc_re = &mut self.fft_re[..HALF_BINS];
-        let acc_im = &mut self.fft_im[..HALF_BINS];
-        acc_re.fill(0.0);
-        acc_im.fill(0.0);
-        for (rr, ri, ir, ii) in [
-            (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
-            (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
-        ] {
-            for (((xr, xi), ir_p), ii_p) in rr
-                .chunks_exact(HALF_BINS)
-                .rev()
-                .zip(ri.chunks_exact(HALF_BINS).rev())
-                .zip(ir.chunks_exact(HALF_BINS))
-                .zip(ii.chunks_exact(HALF_BINS))
-            {
-                for b in 0..HALF_BINS {
-                    let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                    acc_re[b] += xr * ir_v - xi * ii_v;
-                    acc_im[b] += xr * ii_v + xi * ir_v;
-                }
-            }
-        }
-
-        self.ring_head = if head + 1 == self.num_partitions {
-            0
-        } else {
-            head + 1
-        };
-
-        self.fft_re[HALF_BINS] = 0.0;
-        self.fft_im[HALF_BINS] = 0.0;
-        for b in 1..HALF_BINS {
-            self.fft_re[FFT_SIZE - b] = self.fft_re[b];
-            self.fft_im[FFT_SIZE - b] = -self.fft_im[b];
-        }
-
-        fft(&mut self.fft_re, &mut self.fft_im, true);
+        let start = head * HALF_BINS;
+        forward_real(
+            plan,
+            input,
+            &mut self.work_re,
+            &mut self.work_im,
+            (&mut self.ring_re[start..start + HALF_BINS]).try_into().expect("one partition"),
+            (&mut self.ring_im[start..start + HALF_BINS]).try_into().expect("one partition"),
+        );
+        self.accumulate(head);
+        self.ring_head = if head + 1 == self.num_partitions { 0 } else { head + 1 };
+        inverse_real(plan, &self.acc_re, &self.acc_im, &mut self.work_re, &mut self.work_im);
 
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for (i, (dst, &re)) in output[..BLOCK_SIZE]
-            .iter_mut()
-            .zip(&self.fft_re[BLOCK_SIZE..FFT_SIZE])
-            .enumerate()
-        {
-            let gain = gain_start + gain_step * (i as f32);
-            *dst = re * IFFT_SCALE * gain;
+        let (zr, zi) = (&self.work_re[CFFT_SIZE / 2..], &self.work_im[CFFT_SIZE / 2..]);
+        for (j, ((dst, &re), &im)) in output[..BLOCK_SIZE].chunks_exact_mut(2).zip(zr).zip(zi).enumerate() {
+            let gain_even = gain_start + gain_step * ((2 * j) as f32);
+            let gain_odd = gain_start + gain_step * ((2 * j + 1) as f32);
+            dst[0] = re * IFFT_SCALE * gain_even;
+            dst[1] = im * IFFT_SCALE * gain_odd;
+        }
+    }
+
+    /// Sums every partition's spectrum times its stage of the IR into `acc`, newest input first.
+    #[inline(always)]
+    fn accumulate(&mut self, head: usize) {
+        let n = self.num_partitions;
+        let Self { ir_re, ir_im, ring_re, ring_im, acc_re, acc_im, .. } = self;
+        acc_re.fill(0.0);
+        acc_im.fill(0.0);
+        let slot = |k: usize| if k <= head { head - k } else { head + n - k };
+        let mut k = 0;
+        while k + MAC_GROUP <= n {
+            let at = |g: usize| slot(k + g);
+            mac_group::<MAC_GROUP>(
+                acc_re,
+                acc_im,
+                std::array::from_fn(|g| partition(ring_re, at(g))),
+                std::array::from_fn(|g| partition(ring_im, at(g))),
+                std::array::from_fn(|g| partition(ir_re, k + g)),
+                std::array::from_fn(|g| partition(ir_im, k + g)),
+            );
+            k += MAC_GROUP;
+        }
+        while k < n {
+            mac_group::<1>(
+                acc_re,
+                acc_im,
+                [partition(ring_re, slot(k))],
+                [partition(ring_im, slot(k))],
+                [partition(ir_re, k)],
+                [partition(ir_im, k)],
+            );
+            k += 1;
         }
     }
 }
@@ -519,6 +632,11 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -673,78 +791,5 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
-    }
-
-    #[test]
-    fn fft_roundtrip_and_multi_partition_wrap_match_reference() {
-        let mut re = [0.0f32; FFT_SIZE];
-        let mut im = [0.0f32; FFT_SIZE];
-        let orig_re: [f32; FFT_SIZE] = std::array::from_fn(|i| ((i * 17) as f32 * 0.031).sin());
-        let orig_im: [f32; FFT_SIZE] = std::array::from_fn(|i| ((i * 11) as f32 * 0.019).cos() * 0.5);
-        re.copy_from_slice(&orig_re);
-        im.copy_from_slice(&orig_im);
-
-        fft(&mut re, &mut im, false);
-        fft(&mut re, &mut im, true);
-        let inv_n = 1.0 / (FFT_SIZE as f32);
-        for i in 0..FFT_SIZE {
-            let err_re = (re[i] * inv_n - orig_re[i]).abs();
-            let err_im = (im[i] * inv_n - orig_im[i]).abs();
-            assert!(err_re < 1e-4 && err_im < 1e-4, "roundtrip mismatch at {i}: {err_re}, {err_im}");
-        }
-
-        // 3 partitions: process 5 blocks so ring_head wraps completely twice and exercises split_at.
-        let partitions = 3usize;
-        let ir: Vec<f32> = (0..partitions * FFT_SIZE)
-            .map(|i| ((i % 97) as f32 - 48.0) * 0.002)
-            .collect();
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("3-partition convolution");
-
-        let mut ref_ring_re = vec![0.0f32; partitions * HALF_BINS];
-        let mut ref_ring_im = vec![0.0f32; partitions * HALF_BINS];
-        for step in 0..5usize {
-            let input: Vec<f32> = (0..BLOCK_SIZE)
-                .map(|i| (((step * BLOCK_SIZE + i) as f32) * 0.07).sin() * 0.5)
-                .collect();
-            let mut got = vec![0.0f32; BLOCK_SIZE];
-            conv.process(&input, &mut got, [0.5, 1.0]);
-
-            let mut x_re = [0.0f32; FFT_SIZE];
-            let mut x_im = [0.0f32; FFT_SIZE];
-            x_re[..BLOCK_SIZE].copy_from_slice(&input);
-            fft(&mut x_re, &mut x_im, false);
-            let head = step % partitions;
-            ref_ring_re[head * HALF_BINS..(head + 1) * HALF_BINS].copy_from_slice(&x_re[..HALF_BINS]);
-            ref_ring_im[head * HALF_BINS..(head + 1) * HALF_BINS].copy_from_slice(&x_im[..HALF_BINS]);
-
-            x_re.fill(0.0);
-            x_im.fill(0.0);
-            for k in 0..partitions {
-                let slot = (head + partitions - k) % partitions;
-                for b in 0..HALF_BINS {
-                    let xr = ref_ring_re[slot * HALF_BINS + b];
-                    let xi = ref_ring_im[slot * HALF_BINS + b];
-                    let ir_re = ir[k * FFT_SIZE + 2 * b];
-                    let ir_im = ir[k * FFT_SIZE + 2 * b + 1];
-                    x_re[b] += xr * ir_re - xi * ir_im;
-                    x_im[b] += xr * ir_im + xi * ir_re;
-                }
-            }
-            for b in 1..HALF_BINS {
-                x_re[FFT_SIZE - b] = x_re[b];
-                x_im[FFT_SIZE - b] = -x_im[b];
-            }
-            fft(&mut x_re, &mut x_im, true);
-            for i in 0..BLOCK_SIZE {
-                let gain = 0.5 + 0.5 * (i as f32 / BLOCK_SIZE as f32);
-                let expected = x_re[BLOCK_SIZE + i] * IFFT_SCALE * gain;
-                assert!(
-                    (got[i] - expected).abs() < 1e-4,
-                    "step {step} sample {i}: got {}, expected {expected}",
-                    got[i]
-                );
-            }
-        }
     }
 }

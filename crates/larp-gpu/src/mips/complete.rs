@@ -30,7 +30,9 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
-        r.shown = Some((c.first, shape, hosted));
+        if let Some(old) = r.shown.replace((c.first, shape, hosted)) {
+            store.gone.push(Box::new(old));
+        }
         (r.shown_name, r.shown_whole, r.shown_hashes) = (Some(name), true, c.found_hashes);
         return;
     }
@@ -106,7 +108,9 @@ pub(super) fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change
     if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
         store.release(old_name, old);
     }
-    r.shown = Some((c.first, shape, hosted));
+    if let Some(old) = r.shown.replace((c.first, shape, hosted)) {
+        store.gone.push(Box::new(old));
+    }
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
 }
 
