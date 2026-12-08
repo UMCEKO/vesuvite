@@ -33,6 +33,7 @@ pub(super) struct View {
     pub insts: HashMap<BlockId, Vec<Inst>>,
     pub defs: HashMap<SpvId, (BlockId, usize)>,
     pub builtin_of: HashMap<SpvId, u32>,
+    pub decorations: HashMap<SpvId, Vec<Vec<u32>>>,
     pub fn_vars: HashSet<SpvId>,
     pub wg_vars: HashSet<SpvId>,
     pub preds: HashMap<BlockId, Vec<BlockId>>,

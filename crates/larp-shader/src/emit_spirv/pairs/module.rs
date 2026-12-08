@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::builder::{SpvBuilder, for_each_id_operand, is_void_op};
 use super::super::types::{BlockId, SpvId, dec, group_op, op, scope, storage};
-use super::{Inst, MALFORMED, View, Why};
+use super::{Facts, Inst, MALFORMED, View, Why};
 
 const NO_LINE: u16 = 317;
 const TERMINATE_INVOCATION: u16 = 4416;
@@ -19,6 +19,7 @@ pub(super) fn read_view(b: &SpvBuilder, order: &[BlockId]) -> Result<View, Why> 
         insts: HashMap::new(),
         defs: HashMap::new(),
         builtin_of: HashMap::new(),
+        decorations: HashMap::new(),
         fn_vars: HashSet::new(),
         wg_vars: HashSet::new(),
         preds: HashMap::new(),
@@ -29,8 +30,14 @@ pub(super) fn read_view(b: &SpvBuilder, order: &[BlockId]) -> Result<View, Why> 
         type_of: HashMap::new(),
     };
     for inst in decode_words(&b.annotations)? {
-        if inst.opc == op::DECORATE && inst.words.len() >= 4 && inst.words[2] == dec::BUILTIN {
-            v.builtin_of.insert(inst.words[1], inst.words[3]);
+        let w = &inst.words;
+        if inst.opc != op::DECORATE || w.len() < 3 {
+            continue;
+        }
+        if w[2] == dec::BUILTIN {
+            v.builtin_of.insert(w[1], *w.get(3).ok_or(MALFORMED)?);
+        } else {
+            v.decorations.entry(w[1]).or_default().push(w[2..].to_vec());
         }
     }
     let mut pointee: HashMap<SpvId, SpvId> = HashMap::new();
@@ -195,17 +202,19 @@ pub(super) fn is_supported_subgroup_op(inst: &Inst, v: &View) -> bool {
     }
 }
 
-pub(super) fn is_uniform_subgroup_result(inst: &Inst, v: &View) -> bool {
+pub(super) fn is_uniform_subgroup_result(inst: &Inst, v: &View, f: &Facts) -> bool {
+    let uniform_at = |k: usize| inst.words.get(k).is_some_and(|x| !f.var.contains(x));
     match inst.opc {
         op::GROUP_NON_UNIFORM_BALLOT
-        | op::GROUP_NON_UNIFORM_BALLOT_FIND_LSB
-        | op::GROUP_NON_UNIFORM_BALLOT_FIND_MSB
         | op::GROUP_NON_UNIFORM_ALL
         | op::GROUP_NON_UNIFORM_ANY
         | op::GROUP_NON_UNIFORM_ALL_EQUAL
         | op::GROUP_NON_UNIFORM_BROADCAST_FIRST
         | op::GROUP_NON_UNIFORM_BROADCAST => true,
-        op::GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => inst.words.get(4) == Some(&group_op::REDUCE),
+        op::GROUP_NON_UNIFORM_BALLOT_FIND_LSB | op::GROUP_NON_UNIFORM_BALLOT_FIND_MSB => uniform_at(4),
+        op::GROUP_NON_UNIFORM_BALLOT_BIT_COUNT => {
+            inst.words.get(4) == Some(&group_op::REDUCE) && uniform_at(5)
+        }
         opc if is_arith(opc) => match inst.words.get(4).copied() {
             Some(group_op::REDUCE) => true,
             Some(group_op::CLUSTERED_REDUCE) => const_at(inst, v, 6) == Some(64),

@@ -1,7 +1,7 @@
 use super::super::tests::{minimal_osg1_dxbc, run_spirv_val, with_host_wave32, words_to_bytes};
 use super::super::types::{glsl_op, group_op};
 use super::super::*;
-use super::{IN_REGION, LEAVES, LOOPS, MEMORY, NOT_KNOWN, Why, pair_lanes};
+use super::{IN_REGION, JOINED, LEAVES, LOOPS, MEMORY, NOT_KNOWN, Why, pair_lanes};
 
 const REAL_SHADER: &str = "/projects/.hz-tmp/larp-vk/spv_test/rdna/f133e35efed2a48a.dxbc";
 const RDNA_DIR: &str = "/projects/.hz-tmp/larp-vk/spv_test/rdna";
@@ -509,6 +509,103 @@ fn t8_unterminated_dispatch_merge_pairs_as_unreachable() {
     assert_eq!(size.as_deref(), Some(&[32, 1, 1][..]));
     assert_eq!(count_op(&spirv, op::UNREACHABLE), 1);
     check_valid(&spirv);
+}
+
+fn decorated(words: &[u32], which: u32) -> Vec<u32> {
+    insts(words).iter().filter(|(o, w)| *o == op::DECORATE && w.get(1) == Some(&which)).map(|(_, w)| w[0]).collect()
+}
+
+#[test]
+fn t9_lane_b_copies_keep_their_decorations() {
+    let mut k = Kit::new([64, 1, 1]);
+    k.b.require_cap(cap::SHADER_NON_UNIFORM);
+    let (e, lane, flat) = (k.entry, k.lane, k.flat);
+    let one = k.c(1);
+    let x = k.u(e, op::I_ADD, &[lane, one]);
+    k.b.decorate(x, dec::NON_UNIFORM, &[]);
+    k.store(e, flat, x);
+    let cond = k.below(e, 40);
+    let (guarded, join) = (k.b.new_block(), k.b.new_block());
+    k.b.terminate_selection(e, cond, guarded, join, join);
+    let three = k.c(3);
+    let y = k.u(guarded, op::I_MUL, &[x, three]);
+    k.b.decorate(y, dec::NON_UNIFORM, &[]);
+    let c64 = k.c(64);
+    let at = k.u(guarded, op::I_ADD, &[flat, c64]);
+    k.store(guarded, at, y);
+    k.b.terminate_branch(guarded, join);
+    let z = k.b.emit_phi(join, k.u32_ty);
+    k.b.set_phi_operands(join, z, &[(one, e), (y, guarded)]);
+    k.b.decorate(z, dec::NON_UNIFORM, &[]);
+    let c128 = k.c(128);
+    let at2 = k.u(join, op::I_ADD, &[flat, c128]);
+    k.store(join, at2, z);
+    k.b.terminate_return(join);
+    let (spirv, _) = k.pair(&[e, guarded, join]).expect("pair decorated per-lane values");
+    let targets = decorated(&spirv, dec::NON_UNIFORM);
+    let unique: HashSet<u32> = targets.iter().copied().collect();
+    assert_eq!(targets.len(), 6, "x, y and the joined phi, each once per lane: {targets:?}");
+    assert_eq!(unique.len(), 6, "{targets:?}");
+    assert!(unique.contains(&x) && unique.contains(&y) && unique.contains(&z));
+    check_valid(&spirv);
+}
+
+#[test]
+fn t10_varying_ballot_find_and_count_stay_per_lane() {
+    let mut k = Kit::new([64, 1, 1]);
+    k.b.require_cap(cap::GROUP_NON_UNIFORM_BALLOT);
+    let (e, sg, lane, flat) = (k.entry, k.sg, k.lane, k.flat);
+    let uvec4 = k.b.ty_vec(ScalarTy::U32, 4);
+    let zero = k.c(0);
+    let v = k.b.emit_res(e, op::COMPOSITE_CONSTRUCT, uvec4, &[lane, lane, zero, zero]);
+    let lsb = k.u(e, op::GROUP_NON_UNIFORM_BALLOT_FIND_LSB, &[sg, v]);
+    let count = k.u(e, op::GROUP_NON_UNIFORM_BALLOT_BIT_COUNT, &[sg, group_op::REDUCE, v]);
+    let mask = k.c(0x5a);
+    let a = k.u(e, op::BITWISE_XOR, &[lsb, mask]);
+    let b = k.u(e, op::BITWISE_XOR, &[count, mask]);
+    k.store(e, flat, a);
+    let c64 = k.c(64);
+    let at = k.u(e, op::I_ADD, &[flat, c64]);
+    k.store(e, at, b);
+    k.b.terminate_return(e);
+    let (spirv, _) = k.pair(&[e]).expect("pair ballot ops over a per-lane value");
+    assert_eq!(count_op(&spirv, op::BITWISE_XOR), 4, "both consumers run once per lane");
+    let stored: Vec<u32> = insts(&spirv).iter().filter(|(o, _)| *o == op::STORE).map(|(_, w)| w[1]).collect();
+    let unique: HashSet<u32> = stored.iter().copied().collect();
+    assert_eq!(unique.len(), 4, "lane B stores its own results: {stored:?}");
+    check_valid(&spirv);
+}
+
+#[test]
+fn t11_merge_headers_bound_regions() {
+    let why = refused(|k| {
+        let (e, flat) = (k.entry, k.flat);
+        let cond = k.below(e, 40);
+        let (hdr, body, cont, merge) = (k.b.new_block(), k.b.new_block(), k.b.new_block(), k.b.new_block());
+        k.b.terminate_branch(e, hdr);
+        k.b.terminate_loop_branch(hdr, merge, cont, Some((cond, body, merge)), None);
+        k.store(body, flat, flat);
+        k.b.terminate_branch(body, merge);
+        k.b.terminate_branch(cont, hdr);
+        k.b.terminate_return(merge);
+        vec![e, hdr, body, cont, merge]
+    });
+    assert_eq!(why, LOOPS, "a loop header whose own branch varies per lane");
+    let why = refused(|k| {
+        let (e, flat) = (k.entry, k.flat);
+        let (c0, c1) = (k.c(0), k.c(1));
+        let wave = k.bool(e, op::I_EQUAL, &[c0, c1]);
+        let cond = k.below(e, 40);
+        let (h, inner, gone, merge) = (k.b.new_block(), k.b.new_block(), k.b.new_block(), k.b.new_block());
+        k.b.terminate_selection(e, wave, h, gone, merge);
+        k.b.terminate_cond_branch(h, cond, inner, merge);
+        k.store(inner, flat, flat);
+        k.b.terminate_branch(inner, merge);
+        k.b.terminate_return(gone);
+        k.b.terminate_return(merge);
+        vec![e, h, inner, gone, merge]
+    });
+    assert_eq!(why, JOINED, "a per-lane branch joining at another header's merge");
 }
 
 fn paired_directly(bytes: &[u8]) -> Result<SpirvShader, ShaderError> {

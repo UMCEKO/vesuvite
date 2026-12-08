@@ -91,6 +91,17 @@ impl<'b> Pairing<'b> {
         self.map.insert(old, pair);
     }
 
+    // a fresh copy of `orig` carries every decoration `orig` has, such as NonUniform or NoContraction
+    fn copy_decorations(&mut self, orig: SpvId, new_id: SpvId) {
+        if orig == new_id {
+            return;
+        }
+        let Some(decs) = self.v.decorations.get(&orig) else { return };
+        for d in decs {
+            self.b.decorate(new_id, d[0], &d[1..]);
+        }
+    }
+
     pub(super) fn run(
         b: &'b mut SpvBuilder,
         v: View,
@@ -160,6 +171,7 @@ impl<'b> Pairing<'b> {
             words[0] = ((words.len() as u32) << 16) | u32::from(op::VARIABLE);
             self.b.local_vars.extend_from_slice(&words);
             self.var_b.insert(var, id);
+            self.copy_decorations(var, id);
         }
         Ok(())
     }
@@ -341,6 +353,7 @@ impl<'b> Pairing<'b> {
         self.put(blk, inst, words, res)?;
         if let (Some(orig), Some(id)) = (inst.result, res) {
             self.map.entry(orig).or_insert([orig, orig])[k] = id;
+            self.copy_decorations(orig, id);
         }
         Ok(())
     }
@@ -362,6 +375,7 @@ impl<'b> Pairing<'b> {
         self.put(blk, inst, wb, second)?;
         if let (Some(orig), Some(id)) = (inst.result, second) {
             self.set_pair(orig, [orig, id]);
+            self.copy_decorations(orig, id);
         }
         Ok(())
     }
@@ -410,6 +424,7 @@ impl<'b> Pairing<'b> {
                 let second = self.b.alloc_id();
                 self.add_phi(w, blk, second, ty, inc, 1);
                 self.set_pair(id, [id, second]);
+                self.copy_decorations(id, second);
             }
         }
         Ok(())
@@ -551,6 +566,7 @@ impl<'b> Pairing<'b> {
             let first = self.b.alloc_id();
             self.add_phi(w, first_join, first, *ty, inc.clone(), 0);
             self.set_pair(*id, [first, *id]);
+            self.copy_decorations(*id, first);
         }
         self.b
             .terminate_selection(first_join, cb, to_copy(t), to_copy(f), j);
@@ -589,6 +605,7 @@ impl<'b> Pairing<'b> {
             let inc: Vec<(SpvId, BlockId)> = inc.into_iter().map(|(v, q)| (v, pred(q))).collect();
             self.add_phi(w, blk, new, ty, inc, k);
             self.map.entry(id).or_insert([id, id])[k] = new;
+            self.copy_decorations(id, new);
         }
         for inst in self.body(from) {
             if self.map_builtin(w, &inst)? {

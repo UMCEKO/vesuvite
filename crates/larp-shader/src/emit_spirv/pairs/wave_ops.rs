@@ -289,10 +289,9 @@ impl<'b> Pairing<'b> {
                 out[1] = out[0];
                 continue;
             }
-            let x = self.extract(blk, vs[k], 0);
-            let y = self.extract(blk, vs[k], 1);
-            let low = self.below_32(blk, is[k]);
-            let word = self.select(blk, u32_ty, low, x, y);
+            let k5 = self.b.const_u32(5);
+            let at = self.emit2(blk, op::SHIFT_RIGHT_LOGICAL, u32_ty, is[k], k5);
+            let word = self.emit2(blk, op::VECTOR_EXTRACT_DYNAMIC, u32_ty, vs[k], at);
             let sh = self.low5(blk, is[k]);
             out[k] = self.bit_at(blk, word, sh);
         }
@@ -617,7 +616,13 @@ impl<'b> Pairing<'b> {
                     self.group(blk, opc, ty, &[scope, gop, xb])
                 };
                 let ra = self.group(blk, opc, ty, &[scope, group_op::REDUCE, xa]);
-                let b = self.combine(blk, c, ty, ra, sb);
+                let mut b = self.combine(blk, c, ty, ra, sb);
+                if gop == group_op::EXCLUSIVE_SCAN {
+                    // lane B's first lane sees exactly half A, not half A folded with the identity (NaN-safe)
+                    let (bool_ty, zero) = (self.b.ty_bool(), self.b.const_u32(0));
+                    let first = self.emit2(blk, op::I_EQUAL, bool_ty, self.lane[0], zero);
+                    b = self.select(blk, ty, first, ra, b);
+                }
                 self.set_pair(res, [sa, b]);
             }
             group_op::CLUSTERED_REDUCE => {

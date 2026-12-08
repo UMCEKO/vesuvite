@@ -6,7 +6,7 @@ use super::super::builder::SpvBuilder;
 use super::super::types::{BlockId, SpvId, builtin, op, storage};
 use super::module::{
     decode_words, for_each_operand_id, has_side_effect, is_exit_term, is_subgroup_op,
-    is_supported_subgroup_op, is_uniform_subgroup_result, term_cond_targets,
+    is_supported_subgroup_op, is_uniform_subgroup_result, merge_target, term_cond_targets,
 };
 use super::{
     ENTERED, Facts, IN_REGION, Inst, JOINED, LEAVES, LOOPS, MALFORMED, MEMORY, NOT_KNOWN, View,
@@ -36,7 +36,7 @@ pub(super) fn analyze(b: &SpvBuilder, v: &View, order: &[BlockId]) -> Result<Fac
     if !v.wg_vars.is_empty() {
         return Err(MEMORY);
     }
-    if v.builtin_of.values().any(|bi| MASK_BUILTINS.contains(bi)) {
+    if v.builtin_of.values().any(|bi| MASK_BUILTINS.contains(bi) || *bi == builtin::WORKGROUP_SIZE) {
         return Err(NOT_KNOWN);
     }
     let private = decode_words(&b.globals)?
@@ -99,18 +99,22 @@ pub(super) fn analyze(b: &SpvBuilder, v: &View, order: &[BlockId]) -> Result<Fac
         }
     }
     for blk in order {
-        let data = &b.blocks[blk];
         if !f.head.contains_key(blk) {
             continue;
         }
         if v.insts[blk].iter().any(|i| is_subgroup_op(i.opc)) {
             return Err(IN_REGION);
         }
-        if data.merge.as_ref().and_then(|m| m.first()).is_some_and(|&h| (h & 0xffff) as u16 == op::LOOP_MERGE) {
+        if is_loop_header(b, *blk) {
             return Err(LOOPS);
         }
     }
     Ok(f)
+}
+
+fn is_loop_header(b: &SpvBuilder, blk: BlockId) -> bool {
+    let merge = b.blocks.get(&blk).and_then(|d| d.merge.as_deref());
+    merge.and_then(|m| m.first()).is_some_and(|&w| (w & 0xffff) as u16 == op::LOOP_MERGE)
 }
 
 // The variable a pointer is rooted in, through access chains and copies.
@@ -204,7 +208,7 @@ fn is_varying(inst: &Inst, b: &SpvBuilder, v: &View, f: &Facts, held: &HashSet<S
         return true;
     }
     if is_subgroup_op(inst.opc) {
-        return !is_uniform_subgroup_result(inst, v);
+        return !is_uniform_subgroup_result(inst, v, f);
     }
     match inst.opc {
         op::LOAD if inst.words.len() > 3 => {
@@ -288,6 +292,12 @@ fn regions(
 ) -> Result<(HashMap<BlockId, BlockId>, HashMap<BlockId, BlockId>), Why> {
     let mut head: HashMap<BlockId, BlockId> = HashMap::new();
     let mut join: HashMap<BlockId, BlockId> = HashMap::new();
+    let mut header_of: HashMap<BlockId, BlockId> = HashMap::new();
+    for &u in order {
+        if let Some(m) = b.blocks[&u].merge.as_deref().and_then(merge_target) {
+            header_of.insert(m, u);
+        }
+    }
     for &h in order {
         if head.contains_key(&h) {
             continue;
@@ -301,6 +311,9 @@ fn regions(
         let Some((c, t, e)) = term_cond_targets(term) else { continue };
         if t == e || !f.var.contains(&c) {
             continue;
+        }
+        if is_loop_header(b, h) {
+            return Err(LOOPS);
         }
         let j = ipdom[idx[&h]];
         if j >= order.len() {
@@ -331,7 +344,7 @@ fn regions(
         if region.iter().any(|x| !v.preds[x].iter().all(inside)) {
             return Err(ENTERED);
         }
-        if !v.preds[&j].iter().all(inside) {
+        if !v.preds[&j].iter().all(inside) || header_of.get(&j).is_some_and(|&u| u != h) {
             return Err(JOINED);
         }
         join.insert(h, j);
