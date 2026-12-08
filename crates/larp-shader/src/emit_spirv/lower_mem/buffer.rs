@@ -29,18 +29,7 @@ pub(super) fn descriptor_data(ctx: &mut LowerCtx<'_>, inst: &Inst, site: Site) -
         }
         return Ok(());
     }
-    let uses = |of: Site| {
-        ctx.res
-            .descriptors
-            .iter()
-            .filter(|d| d.role == Role::Resource)
-            .filter_map(move |d| {
-                d.source.leaves().into_iter().find_map(|l| match *l {
-                    Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                    _ => None,
-                })
-            })
-    };
+    let uses = |of: Site| ctx.loaded_uses.get(&of).into_iter().flatten().copied();
     let use_of = |of: Site| {
         uses(of)
             .find(|u| !matches!(ctx.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. }))

@@ -34,7 +34,6 @@ impl SpvBuilder {
                 ret: u32_ty,
                 params: vec![u64_ty, u32_ty, u32_ty, u64_ty],
             });
-            let c4 = self.const_u32(4);
             let c_align = self.const_u32(!3u32);
             let c0_64 = self.const_u64(0);
             let fid = self.alloc_id();
@@ -44,11 +43,9 @@ impl SpvBuilder {
             let p_zero = self.alloc_id();
             let l_entry = self.alloc_id();
             let aligned_off = self.alloc_id();
-            let end_off = self.alloc_id();
-            let no_wrap = self.alloc_id();
+            let limit = self.alloc_id();
             let in_sz = self.alloc_id();
             let non_null = self.alloc_id();
-            let ok0 = self.alloc_id();
             let ok = self.alloc_id();
             let off64 = self.alloc_id();
             let addr_off = self.alloc_id();
@@ -63,12 +60,10 @@ impl SpvBuilder {
             push_inst(w, op::FUNCTION_PARAMETER, &[u64_ty, p_zero]);
             push_inst(w, op::LABEL, &[l_entry]);
             push_inst(w, op::BITWISE_AND, &[u32_ty, aligned_off, p_off, c_align]);
-            push_inst(w, op::I_ADD, &[u32_ty, end_off, aligned_off, c4]);
-            push_inst(w, op::U_GREATER_THAN_EQUAL, &[bool_ty, no_wrap, end_off, aligned_off]);
-            push_inst(w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_sz, end_off, p_size]);
+            push_inst(w, op::BITWISE_AND, &[u32_ty, limit, p_size, c_align]);
+            push_inst(w, op::U_LESS_THAN, &[bool_ty, in_sz, aligned_off, limit]);
             push_inst(w, op::I_NOT_EQUAL, &[bool_ty, non_null, p_addr, c0_64]);
-            push_inst(w, op::LOGICAL_AND, &[bool_ty, ok0, no_wrap, in_sz]);
-            push_inst(w, op::LOGICAL_AND, &[bool_ty, ok, ok0, non_null]);
+            push_inst(w, op::LOGICAL_AND, &[bool_ty, ok, in_sz, non_null]);
             push_inst(w, op::U_CONVERT, &[u64_ty, off64, aligned_off]);
             push_inst(w, op::I_ADD, &[u64_ty, addr_off, p_addr, off64]);
             push_inst(w, op::SELECT, &[u64_ty, va, ok, addr_off, p_zero]);
@@ -112,7 +107,6 @@ impl SpvBuilder {
                 ret: void_ty,
                 params: vec![u64_ty, u32_ty, u32_ty, u32_ty, u64_ty],
             });
-            let c4 = self.const_u32(4);
             let c_align = self.const_u32(!3u32);
             let c0_64 = self.const_u64(0);
             let fid = self.alloc_id();
@@ -123,11 +117,9 @@ impl SpvBuilder {
             let p_sink = self.alloc_id();
             let l_entry = self.alloc_id();
             let aligned_off = self.alloc_id();
-            let end_off = self.alloc_id();
-            let no_wrap = self.alloc_id();
+            let limit = self.alloc_id();
             let in_sz = self.alloc_id();
             let non_null = self.alloc_id();
-            let ok0 = self.alloc_id();
             let ok = self.alloc_id();
             let off64 = self.alloc_id();
             let addr_off = self.alloc_id();
@@ -142,12 +134,10 @@ impl SpvBuilder {
             push_inst(w, op::FUNCTION_PARAMETER, &[u64_ty, p_sink]);
             push_inst(w, op::LABEL, &[l_entry]);
             push_inst(w, op::BITWISE_AND, &[u32_ty, aligned_off, p_off, c_align]);
-            push_inst(w, op::I_ADD, &[u32_ty, end_off, aligned_off, c4]);
-            push_inst(w, op::U_GREATER_THAN_EQUAL, &[bool_ty, no_wrap, end_off, aligned_off]);
-            push_inst(w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_sz, end_off, p_size]);
+            push_inst(w, op::BITWISE_AND, &[u32_ty, limit, p_size, c_align]);
+            push_inst(w, op::U_LESS_THAN, &[bool_ty, in_sz, aligned_off, limit]);
             push_inst(w, op::I_NOT_EQUAL, &[bool_ty, non_null, p_addr, c0_64]);
-            push_inst(w, op::LOGICAL_AND, &[bool_ty, ok0, no_wrap, in_sz]);
-            push_inst(w, op::LOGICAL_AND, &[bool_ty, ok, ok0, non_null]);
+            push_inst(w, op::LOGICAL_AND, &[bool_ty, ok, in_sz, non_null]);
             push_inst(w, op::U_CONVERT, &[u64_ty, off64, aligned_off]);
             push_inst(w, op::I_ADD, &[u64_ty, addr_off, p_addr, off64]);
             push_inst(w, op::SELECT, &[u64_ty, va, ok, addr_off, p_sink]);
@@ -174,3 +164,7 @@ impl SpvBuilder {
         self.fn_bda_store_u32 == Some(fid) || self.fn_bda_store_vec.contains(&Some(fid))
     }
 }
+
+#[cfg(test)]
+#[path = "bda_tests.rs"]
+mod bda_tests;

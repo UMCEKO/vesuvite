@@ -1,6 +1,61 @@
 use super::*;
 
 impl SpvBuilder {
+    fn push_vec_all_ok(
+        &mut self,
+        w: &mut Vec<u32>,
+        aligned_off: SpvId,
+        p_size: SpvId,
+        p_addr: SpvId,
+        c0_64: SpvId,
+        c_bytes: SpvId,
+    ) -> (SpvId, SpvId) {
+        let u32_ty = self.ty_u32();
+        let bool_ty = self.ty_bool();
+        let has_room = self.alloc_id();
+        let max_off = self.alloc_id();
+        let in_off = self.alloc_id();
+        let in_sz_all = self.alloc_id();
+        let non_null = self.alloc_id();
+        let all_ok = self.alloc_id();
+        push_inst(w, op::U_GREATER_THAN_EQUAL, &[bool_ty, has_room, p_size, c_bytes]);
+        push_inst(w, op::I_SUB, &[u32_ty, max_off, p_size, c_bytes]);
+        push_inst(w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_off, aligned_off, max_off]);
+        push_inst(w, op::LOGICAL_AND, &[bool_ty, in_sz_all, has_room, in_off]);
+        push_inst(w, op::I_NOT_EQUAL, &[bool_ty, non_null, p_addr, c0_64]);
+        push_inst(w, op::LOGICAL_AND, &[bool_ty, all_ok, in_sz_all, non_null]);
+        (all_ok, non_null)
+    }
+
+    fn push_vec_slow_ok(
+        &mut self,
+        w: &mut Vec<u32>,
+        aligned_off: SpvId,
+        limit: SpvId,
+        non_null: SpvId,
+        k: usize,
+        c_off_k: SpvId,
+    ) -> (SpvId, SpvId) {
+        let u32_ty = self.ty_u32();
+        let bool_ty = self.ty_bool();
+        let in_k = self.alloc_id();
+        let ok_f = self.alloc_id();
+        if k == 0 {
+            push_inst(w, op::U_LESS_THAN, &[bool_ty, in_k, aligned_off, limit]);
+            push_inst(w, op::LOGICAL_AND, &[bool_ty, ok_f, in_k, non_null]);
+            return (aligned_off, ok_f);
+        }
+        let off_k = self.alloc_id();
+        let nw_k = self.alloc_id();
+        let ok_a = self.alloc_id();
+        push_inst(w, op::I_ADD, &[u32_ty, off_k, aligned_off, c_off_k]);
+        push_inst(w, op::U_GREATER_THAN_EQUAL, &[bool_ty, nw_k, off_k, aligned_off]);
+        push_inst(w, op::U_LESS_THAN, &[bool_ty, in_k, off_k, limit]);
+        push_inst(w, op::LOGICAL_AND, &[bool_ty, ok_a, nw_k, in_k]);
+        push_inst(w, op::LOGICAL_AND, &[bool_ty, ok_f, ok_a, non_null]);
+        (off_k, ok_f)
+    }
+
     pub fn call_bda_load_vec(
         &mut self,
         block: BlockId,
@@ -24,7 +79,6 @@ impl SpvBuilder {
         } else {
             let u32_ty = self.ty_u32();
             let u64_ty = self.ty_u64();
-            let bool_ty = self.ty_bool();
             let ptr_u32 = self.ty_psb_ptr(u32_ty, true);
             let ptr_vec = if count != 3 {
                 Some(self.ty_psb_ptr(vec_ty, true))
@@ -57,12 +111,6 @@ impl SpvBuilder {
             let l_slow = self.alloc_id();
             let l_merge = self.alloc_id();
             let aligned_off = self.alloc_id();
-            let end_all = self.alloc_id();
-            let no_wrap = self.alloc_id();
-            let in_sz_all = self.alloc_id();
-            let non_null = self.alloc_id();
-            let ok0 = self.alloc_id();
-            let all_ok = self.alloc_id();
             let mut w = Vec::new();
             push_inst(&mut w, op::FUNCTION, &[vec_ty, fid, Self::bda_fn_control(), fn_ty]);
             push_inst(&mut w, op::FUNCTION_PARAMETER, &[u64_ty, p_addr]);
@@ -71,12 +119,8 @@ impl SpvBuilder {
             push_inst(&mut w, op::FUNCTION_PARAMETER, &[u64_ty, p_zero]);
             push_inst(&mut w, op::LABEL, &[l_entry]);
             push_inst(&mut w, op::BITWISE_AND, &[u32_ty, aligned_off, p_off, c_align]);
-            push_inst(&mut w, op::I_ADD, &[u32_ty, end_all, aligned_off, c_bytes]);
-            push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, no_wrap, end_all, aligned_off]);
-            push_inst(&mut w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_sz_all, end_all, p_size]);
-            push_inst(&mut w, op::I_NOT_EQUAL, &[bool_ty, non_null, p_addr, c0_64]);
-            push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok0, no_wrap, in_sz_all]);
-            push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, all_ok, ok0, non_null]);
+            let (all_ok, non_null) =
+                self.push_vec_all_ok(&mut w, aligned_off, p_size, p_addr, c0_64, c_bytes);
             push_inst(&mut w, op::SELECTION_MERGE, &[l_merge, sel_ctrl::NONE]);
             push_inst(&mut w, op::BRANCH_CONDITIONAL, &[all_ok, l_fast, l_slow]);
             push_inst(&mut w, op::LABEL, &[l_fast]);
@@ -113,39 +157,12 @@ impl SpvBuilder {
             };
             push_inst(&mut w, op::BRANCH, &[l_merge]);
             push_inst(&mut w, op::LABEL, &[l_slow]);
+            let limit = self.alloc_id();
+            push_inst(&mut w, op::BITWISE_AND, &[u32_ty, limit, p_size, c_align]);
             let mut slow_vals = Vec::with_capacity(count as usize);
             for k in 0..count as usize {
-                let (off_k, ok_k) = if k == 0 {
-                    let end_k = self.alloc_id();
-                    let nw_k = self.alloc_id();
-                    let in_k = self.alloc_id();
-                    let ok_a = self.alloc_id();
-                    let ok_f = self.alloc_id();
-                    push_inst(&mut w, op::I_ADD, &[u32_ty, end_k, aligned_off, c4]);
-                    push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, nw_k, end_k, aligned_off]);
-                    push_inst(&mut w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_k, end_k, p_size]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_a, nw_k, in_k]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_f, ok_a, non_null]);
-                    (aligned_off, ok_f)
-                } else {
-                    let off_k = self.alloc_id();
-                    let nw1 = self.alloc_id();
-                    let end_k = self.alloc_id();
-                    let nw2 = self.alloc_id();
-                    let in_k = self.alloc_id();
-                    let ok_a = self.alloc_id();
-                    let ok_b = self.alloc_id();
-                    let ok_f = self.alloc_id();
-                    push_inst(&mut w, op::I_ADD, &[u32_ty, off_k, aligned_off, c_offs[k]]);
-                    push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, nw1, off_k, aligned_off]);
-                    push_inst(&mut w, op::I_ADD, &[u32_ty, end_k, off_k, c4]);
-                    push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, nw2, end_k, off_k]);
-                    push_inst(&mut w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_k, end_k, p_size]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_a, nw1, nw2]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_b, ok_a, in_k]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_f, ok_b, non_null]);
-                    (off_k, ok_f)
-                };
+                let (off_k, ok_k) =
+                    self.push_vec_slow_ok(&mut w, aligned_off, limit, non_null, k, c_offs[k]);
                 let off_k64 = self.alloc_id();
                 let addr_k = self.alloc_id();
                 let va_k = self.alloc_id();
@@ -205,7 +222,6 @@ impl SpvBuilder {
         } else {
             let u32_ty = self.ty_u32();
             let u64_ty = self.ty_u64();
-            let bool_ty = self.ty_bool();
             let vec_ty = self.ty_vec(ScalarTy::U32, count as u8);
             let ptr_u32 = self.ty_psb_ptr(u32_ty, true);
             let ptr_vec = if count != 3 {
@@ -240,12 +256,6 @@ impl SpvBuilder {
             let l_slow = self.alloc_id();
             let l_merge = self.alloc_id();
             let aligned_off = self.alloc_id();
-            let end_all = self.alloc_id();
-            let no_wrap = self.alloc_id();
-            let in_sz_all = self.alloc_id();
-            let non_null = self.alloc_id();
-            let ok0 = self.alloc_id();
-            let all_ok = self.alloc_id();
             let mut w = Vec::new();
             push_inst(&mut w, op::FUNCTION, &[void_ty, fid, Self::bda_fn_control(), fn_ty]);
             push_inst(&mut w, op::FUNCTION_PARAMETER, &[u64_ty, p_addr]);
@@ -255,12 +265,8 @@ impl SpvBuilder {
             push_inst(&mut w, op::FUNCTION_PARAMETER, &[u64_ty, p_sink]);
             push_inst(&mut w, op::LABEL, &[l_entry]);
             push_inst(&mut w, op::BITWISE_AND, &[u32_ty, aligned_off, p_off, c_align]);
-            push_inst(&mut w, op::I_ADD, &[u32_ty, end_all, aligned_off, c_bytes]);
-            push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, no_wrap, end_all, aligned_off]);
-            push_inst(&mut w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_sz_all, end_all, p_size]);
-            push_inst(&mut w, op::I_NOT_EQUAL, &[bool_ty, non_null, p_addr, c0_64]);
-            push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok0, no_wrap, in_sz_all]);
-            push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, all_ok, ok0, non_null]);
+            let (all_ok, non_null) =
+                self.push_vec_all_ok(&mut w, aligned_off, p_size, p_addr, c0_64, c_bytes);
             push_inst(&mut w, op::SELECTION_MERGE, &[l_merge, sel_ctrl::NONE]);
             push_inst(&mut w, op::BRANCH_CONDITIONAL, &[all_ok, l_fast, l_slow]);
             push_inst(&mut w, op::LABEL, &[l_fast]);
@@ -295,38 +301,11 @@ impl SpvBuilder {
             }
             push_inst(&mut w, op::BRANCH, &[l_merge]);
             push_inst(&mut w, op::LABEL, &[l_slow]);
+            let limit = self.alloc_id();
+            push_inst(&mut w, op::BITWISE_AND, &[u32_ty, limit, p_size, c_align]);
             for k in 0..count as usize {
-                let (off_k, ok_k) = if k == 0 {
-                    let end_k = self.alloc_id();
-                    let nw_k = self.alloc_id();
-                    let in_k = self.alloc_id();
-                    let ok_a = self.alloc_id();
-                    let ok_f = self.alloc_id();
-                    push_inst(&mut w, op::I_ADD, &[u32_ty, end_k, aligned_off, c4]);
-                    push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, nw_k, end_k, aligned_off]);
-                    push_inst(&mut w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_k, end_k, p_size]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_a, nw_k, in_k]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_f, ok_a, non_null]);
-                    (aligned_off, ok_f)
-                } else {
-                    let off_k = self.alloc_id();
-                    let nw1 = self.alloc_id();
-                    let end_k = self.alloc_id();
-                    let nw2 = self.alloc_id();
-                    let in_k = self.alloc_id();
-                    let ok_a = self.alloc_id();
-                    let ok_b = self.alloc_id();
-                    let ok_f = self.alloc_id();
-                    push_inst(&mut w, op::I_ADD, &[u32_ty, off_k, aligned_off, c_offs[k]]);
-                    push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, nw1, off_k, aligned_off]);
-                    push_inst(&mut w, op::I_ADD, &[u32_ty, end_k, off_k, c4]);
-                    push_inst(&mut w, op::U_GREATER_THAN_EQUAL, &[bool_ty, nw2, end_k, off_k]);
-                    push_inst(&mut w, op::U_LESS_THAN_EQUAL, &[bool_ty, in_k, end_k, p_size]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_a, nw1, nw2]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_b, ok_a, in_k]);
-                    push_inst(&mut w, op::LOGICAL_AND, &[bool_ty, ok_f, ok_b, non_null]);
-                    (off_k, ok_f)
-                };
+                let (off_k, ok_k) =
+                    self.push_vec_slow_ok(&mut w, aligned_off, limit, non_null, k, c_offs[k]);
                 let off_k64 = self.alloc_id();
                 let addr_k = self.alloc_id();
                 let va_k = self.alloc_id();

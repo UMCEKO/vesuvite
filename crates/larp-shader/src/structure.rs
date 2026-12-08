@@ -87,12 +87,12 @@ impl Atom {
 pub struct Bools {
     /// (variable, low, high); nodes 0 and 1 are the constants.
     nodes: Vec<(u32, Bool, Bool)>,
-    /// Intrusive hash-chain next pointer per node (`u32::MAX` = end).
-    next: Vec<u32>,
-    /// Power-of-two bucket heads into [`Self::nodes`] (`u32::MAX` = empty).
-    buckets: Vec<u32>,
-    /// Direct-mapped CUDD-style `ite(f, g, h) -> r` cache (power-of-two length).
-    ite_cache: Vec<(Bool, Bool, Bool, Bool)>,
+    /// Open-addressed table, at most half full, of node numbers tagged with hash top bits ([`tables::unique_slot`]); 0 is empty.
+    unique: Vec<u32>,
+    /// Lossy `ite` memo of (f, g, h, result), one entry per argument hash (`u32::MAX`: empty); forgetting makes no new node.
+    memo: Vec<[u32; 4]>,
+    /// Results stored in `memo` since it last grew.
+    memo_stored: usize,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -145,10 +145,6 @@ const MAX_MEETS: usize = 1 << 18;
 pub struct Meets {
     none: Set<Box<[u32]>>,
 }
-
-const ITE_EMPTY: (Bool, Bool, Bool, Bool) = (Bool(u32::MAX), Bool(0), Bool(0), Bool(0));
-const ITE_INIT_LEN: usize = 1 << 11; // 2048 slots (32 KiB)
-const ITE_MAX_LEN: usize = 1 << 19;  // 524288 slots (8 MiB)
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
 /// the root: the form they are lowered to code from.
@@ -338,5 +334,6 @@ mod bools;
 mod entry;
 mod build;
 mod walk;
+mod tables;
 use self::entry::*;
 pub use self::entry::{live_quad_sources, without_live_quads, structure, structure_wide};
