@@ -52,6 +52,8 @@ impl VkDevice {
         let has_vertex_divisor = has_vertex_divisor_khr || has_vertex_divisor_ext;
         let has_external_memory_host =
             has_ext(&avail_exts, ash::ext::external_memory_host::NAME);
+        let has_eds3 = has_ext(&avail_exts, vk::EXT_EXTENDED_DYNAMIC_STATE3_NAME);
+        let has_smi_ext = has_ext(&avail_exts, vk::EXT_SHADER_MODULE_IDENTIFIER_NAME);
 
         let mut ext_names: Vec<&CStr> = vec![vk::KHR_SWAPCHAIN_NAME];
         let mut add_ext = |cond: bool, name: &'static CStr| {
@@ -194,6 +196,8 @@ impl VkDevice {
         let mut q_swap_maint1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
         let mut q_vertex_divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default();
         let mut q_device_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        let mut q_eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        let mut q_smi = vk::PhysicalDeviceShaderModuleIdentifierFeaturesEXT::default();
 
         let q_core = {
             let mut q_features = vk::PhysicalDeviceFeatures2::default()
@@ -265,6 +269,12 @@ impl VkDevice {
             }
             if has_device_fault {
                 q_features = q_features.push_next(&mut q_device_fault);
+            }
+            if has_eds3 {
+                q_features = q_features.push_next(&mut q_eds3);
+            }
+            if has_smi_ext {
+                q_features = q_features.push_next(&mut q_smi);
             }
             unsafe { vk_inst.get_physical_device_features2(pdevice, &mut q_features) };
             q_features.features
@@ -467,6 +477,31 @@ impl VkDevice {
         e_device_fault.device_fault = q_device_fault.device_fault;
         e_device_fault.device_fault_vendor_binary = q_device_fault.device_fault_vendor_binary;
 
+        let eds3_env_on = parse_default_on_env(std::env::var("LARP_VK_EDS3").ok().as_deref());
+        let eds3 = eds3_caps(
+            has_eds3,
+            &q_eds3,
+            has_depth_clip && q_depth_clip.depth_clip_enable == vk::TRUE,
+            eds3_env_on,
+        );
+        let mut e_eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+            .extended_dynamic_state3_depth_clip_enable(eds3.depth_clip)
+            .extended_dynamic_state3_polygon_mode(eds3.polygon_mode);
+        let smi_env_on = parse_default_on_env(std::env::var("LARP_VK_SMI").ok().as_deref());
+        let has_smi = smi_enabled(
+            has_smi_ext,
+            q_smi.shader_module_identifier == vk::TRUE,
+            e_vk13.pipeline_creation_cache_control == vk::TRUE,
+            smi_env_on,
+        );
+        let mut e_smi =
+            vk::PhysicalDeviceShaderModuleIdentifierFeaturesEXT::default().shader_module_identifier(true);
+        if eds3.any() && !all_ext_names.contains(&vk::EXT_EXTENDED_DYNAMIC_STATE3_NAME) {
+            ext_ptrs.push(vk::EXT_EXTENDED_DYNAMIC_STATE3_NAME.as_ptr());
+        }
+        if has_smi && !all_ext_names.contains(&vk::EXT_SHADER_MODULE_IDENTIFIER_NAME) {
+            ext_ptrs.push(vk::EXT_SHADER_MODULE_IDENTIFIER_NAME.as_ptr());
+        }
         let mesh_enabled = has_mesh_shader && e_mesh.mesh_shader == vk::TRUE;
         let accel_enabled = has_accel_struct && e_accel.acceleration_structure == vk::TRUE;
         let ray_query_enabled = has_ray_query && e_ray_query.ray_query == vk::TRUE;
@@ -602,6 +637,12 @@ impl VkDevice {
         if has_device_fault {
             enabled_features2 = enabled_features2.push_next(&mut e_device_fault);
         }
+        if eds3.any() {
+            enabled_features2 = enabled_features2.push_next(&mut e_eds3);
+        }
+        if has_smi {
+            enabled_features2 = enabled_features2.push_next(&mut e_smi);
+        }
 
         let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
@@ -639,6 +680,7 @@ impl VkDevice {
         let mut desc_idx_props = vk::PhysicalDeviceDescriptorIndexingProperties::default();
         let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut host_ptr_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut gpl_props = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut desc_idx_props);
         if desc_buf_available {
             props2 = props2.push_next(&mut desc_buf_props);
@@ -649,26 +691,33 @@ impl VkDevice {
         if has_external_memory_host {
             props2 = props2.push_next(&mut host_ptr_props);
         }
+        if gpl_enabled {
+            props2 = props2.push_next(&mut gpl_props);
+        }
         unsafe { vk_inst.get_physical_device_properties2(pdevice, &mut props2) };
+        let base_props = props2.properties;
+        let gpl_fast_linking =
+            gpl_enabled && gpl_props.graphics_pipeline_library_fast_linking == vk::TRUE;
+        let gpl_independent_interpolation = gpl_enabled
+            && gpl_props.graphics_pipeline_library_independent_interpolation_decoration
+                == vk::TRUE;
+        let gpl_lto = gpl_lto_enabled(
+            gpl_enabled,
+            parse_default_on_env(std::env::var("LARP_VK_GPL_LTO").ok().as_deref()),
+        );
 
-        let max_sampler_lod_bias = props2.properties.limits.max_sampler_lod_bias;
-        let min_storage_buffer_offset_alignment = props2
-            .properties
-            .limits
-            .min_storage_buffer_offset_alignment
-            .max(1);
-        let min_texel_buffer_offset_alignment = props2
-            .properties
-            .limits
-            .min_texel_buffer_offset_alignment
-            .max(1);
-        let max_texel_buffer_elements = props2.properties.limits.max_texel_buffer_elements;
-        let max_storage_buffer_range = u64::from(props2.properties.limits.max_storage_buffer_range);
-        let per_stage_res = props2.properties.limits.max_per_stage_resources;
-        let max_compute_work_group_count = props2.properties.limits.max_compute_work_group_count;
-        let limits = props2.properties.limits;
+        let max_sampler_lod_bias = base_props.limits.max_sampler_lod_bias;
+        let min_storage_buffer_offset_alignment =
+            base_props.limits.min_storage_buffer_offset_alignment.max(1);
+        let min_texel_buffer_offset_alignment =
+            base_props.limits.min_texel_buffer_offset_alignment.max(1);
+        let max_texel_buffer_elements = base_props.limits.max_texel_buffer_elements;
+        let max_storage_buffer_range = u64::from(base_props.limits.max_storage_buffer_range);
+        let per_stage_res = base_props.limits.max_per_stage_resources;
+        let max_compute_work_group_count = base_props.limits.max_compute_work_group_count;
+        let limits = base_props.limits;
 
-        let is_lavapipe = props2.properties.device_type == vk::PhysicalDeviceType::CPU
+        let is_lavapipe = base_props.device_type == vk::PhysicalDeviceType::CPU
             || instance
                 .device_name
                 .to_ascii_lowercase()
@@ -823,6 +872,20 @@ impl VkDevice {
         } else {
             tracing::info!("VK_EXT_external_memory_host absent; host-pointer import unavailable");
         }
+        let ext_eds3 = eds3
+            .any()
+            .then(|| ash::ext::extended_dynamic_state3::Device::new(vk_inst, &raw));
+        let ext_smi = has_smi
+            .then(|| ash::ext::shader_module_identifier::Device::new(vk_inst, &raw));
+        tracing::info!(
+            eds3_depth_clip = eds3.depth_clip,
+            eds3_polygon_mode = eds3.polygon_mode,
+            smi = has_smi,
+            gpl_fast_linking,
+            gpl_independent_interpolation,
+            gpl_lto,
+            "Vulkan pipeline capability seam"
+        );
         let diag = BreadcrumbTracker::new(vk_inst, pdevice, &raw);
         let busy_tracker = GpuBusyTracker::new();
 
@@ -870,6 +933,11 @@ impl VkDevice {
             ext_external_memory_host,
             has_external_memory_host,
             min_imported_host_pointer_alignment,
+            ext_eds3,
+            eds3,
+            ext_smi,
+            gpl_fast_linking,
+            gpl_lto,
             has_gpl: gpl_enabled,
             has_ray_query: ray_query_enabled,
             has_memory_budget,

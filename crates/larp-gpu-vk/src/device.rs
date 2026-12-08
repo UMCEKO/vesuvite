@@ -158,6 +158,18 @@ pub(crate) fn non_uab_view_limits(limits: &vk::PhysicalDeviceLimits) -> [u32; 3]
     ]
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Eds3Caps {
+    pub depth_clip: bool,
+    pub polygon_mode: bool,
+}
+
+impl Eds3Caps {
+    pub const fn any(self) -> bool {
+        self.depth_clip || self.polygon_mode
+    }
+}
+
 pub struct QueueSlot {
     pub family: u32,
     pub index: u32,
@@ -183,6 +195,11 @@ pub struct VkDevice {
     pub(crate) ext_external_memory_host: Option<ash::ext::external_memory_host::Device>,
     pub(crate) has_external_memory_host: bool,
     pub(crate) min_imported_host_pointer_alignment: u64,
+    pub ext_eds3: Option<ash::ext::extended_dynamic_state3::Device>,
+    pub eds3: Eds3Caps,
+    pub ext_smi: Option<ash::ext::shader_module_identifier::Device>,
+    pub gpl_fast_linking: bool,
+    pub gpl_lto: bool,
     pub has_gpl: bool,
     pub has_ray_query: bool,
     pub has_memory_budget: bool,

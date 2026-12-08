@@ -1,7 +1,10 @@
 use ash::vk;
 use larp_gpu_abi::{BarrierAccess, BarrierSync, ResourceState};
 
+use super::lifecycle::{UnsubmittedGfxTracker, eds3_updates};
 use super::state::{Set0BindPlan, other_bind_point_after_plan, set0_bind_plan};
+use crate::device::Eds3Caps;
+use crate::pipeline::DynamicGraphicsState;
 use super::{
     Set0Bind, is_maintenance8_depth_color_compatible, legacy_state_to_vk, legacy_uav_masks,
     map_access, map_sync, mask_for_queue, parse_indirect_direct_env, post_image_copy_barrier,
@@ -330,4 +333,112 @@ fn set0_bind_plan_buffer_bind_resets_other_bind_point() {
     assert_eq!(q, plan(false, true));
     // without a buffer bind the other bind point keeps its state
     assert_eq!(other_bind_point_after_plan(q, r0), r0);
+}
+
+const EDS3_NONE: Eds3Caps = Eds3Caps { depth_clip: false, polygon_mode: false };
+const EDS3_BOTH: Eds3Caps = Eds3Caps { depth_clip: true, polygon_mode: true };
+const EDS3_POLY_ONLY: Eds3Caps = Eds3Caps { depth_clip: false, polygon_mode: true };
+
+fn dyn_state(depth_clip_enable: bool, polygon_mode: vk::PolygonMode) -> DynamicGraphicsState {
+    DynamicGraphicsState { depth_clip_enable, polygon_mode, ..DynamicGraphicsState::default() }
+}
+
+#[test]
+fn eds3_updates_caps_off_never_emit() {
+    let a = dyn_state(true, vk::PolygonMode::FILL);
+    let b = dyn_state(false, vk::PolygonMode::LINE);
+    assert_eq!(eds3_updates(None, &b, EDS3_NONE), (None, None));
+    assert_eq!(eds3_updates(Some(&a), &b, EDS3_NONE), (None, None));
+}
+
+#[test]
+fn eds3_updates_first_state_emits_both() {
+    let next = dyn_state(false, vk::PolygonMode::LINE);
+    assert_eq!(
+        eds3_updates(None, &next, EDS3_BOTH),
+        (Some(false), Some(vk::PolygonMode::LINE))
+    );
+}
+
+#[test]
+fn eds3_updates_unchanged_emits_nothing() {
+    let s = dyn_state(false, vk::PolygonMode::LINE);
+    assert_eq!(eds3_updates(Some(&s), &s, EDS3_BOTH), (None, None));
+}
+
+#[test]
+fn eds3_updates_only_depth_clip_changed() {
+    let prev = dyn_state(true, vk::PolygonMode::FILL);
+    let next = dyn_state(false, vk::PolygonMode::FILL);
+    assert_eq!(eds3_updates(Some(&prev), &next, EDS3_BOTH), (Some(false), None));
+}
+
+#[test]
+fn eds3_updates_only_polygon_mode_changed() {
+    let prev = dyn_state(true, vk::PolygonMode::FILL);
+    let next = dyn_state(true, vk::PolygonMode::LINE);
+    assert_eq!(
+        eds3_updates(Some(&prev), &next, EDS3_BOTH),
+        (None, Some(vk::PolygonMode::LINE))
+    );
+}
+
+#[test]
+fn eds3_updates_partial_cap_never_emits_depth_clip() {
+    let prev = dyn_state(true, vk::PolygonMode::FILL);
+    let next = dyn_state(false, vk::PolygonMode::LINE);
+    assert_eq!(
+        eds3_updates(None, &next, EDS3_POLY_ONLY),
+        (None, Some(vk::PolygonMode::LINE))
+    );
+    assert_eq!(
+        eds3_updates(Some(&prev), &next, EDS3_POLY_ONLY),
+        (None, Some(vk::PolygonMode::LINE))
+    );
+    let clip_only_change = dyn_state(false, vk::PolygonMode::FILL);
+    assert_eq!(eds3_updates(Some(&prev), &clip_only_change, EDS3_POLY_ONLY), (None, None));
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_empty_is_max() {
+    let t = UnsubmittedGfxTracker::new();
+    assert_eq!(t.safe_gen(), u64::MAX);
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_pre_swap_list_holds_swap_gen() {
+    let swap_gen = 2;
+    let mut t = UnsubmittedGfxTracker::new();
+    t.begin((7, 1), 1);
+    t.begin((8, 1), 2);
+    assert_eq!(t.safe_gen(), 1);
+    assert!(t.safe_gen() < swap_gen);
+    t.remove((7, 1));
+    assert_eq!(t.safe_gen(), 2);
+    assert!(swap_gen <= t.safe_gen());
+    t.remove((8, 1));
+    assert_eq!(t.safe_gen(), u64::MAX);
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_rebegin_updates_generation() {
+    let mut t = UnsubmittedGfxTracker::new();
+    t.begin((3, 1), 1);
+    t.begin((4, 1), 5);
+    assert_eq!(t.safe_gen(), 1);
+    t.begin((3, 1), 6);
+    assert_eq!(t.safe_gen(), 5);
+    t.remove((99, 1));
+    assert_eq!(t.safe_gen(), 5);
+}
+
+#[test]
+fn unsubmitted_gfx_tracker_stale_generation_cannot_remove_reused_slot() {
+    let mut t = UnsubmittedGfxTracker::new();
+    t.begin((5, 1), 1);
+    t.begin((5, 2), 2);
+    t.remove((5, 1));
+    assert_eq!(t.safe_gen(), 2);
+    t.remove((5, 2));
+    assert_eq!(t.safe_gen(), u64::MAX);
 }

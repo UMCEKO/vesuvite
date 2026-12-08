@@ -34,11 +34,11 @@ impl PipelineManager {
             .create_frag_pipeline_layout(&desc.ps_schema.static_samplers)?;
         let mut libs = Vec::with_capacity(4);
         if !is_mesh {
-            libs.push(self.get_or_create_vi_lib(desc)?);
+            libs.push(self.get_or_create_vi_lib(desc, true)?);
         }
-        libs.push(self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh)?);
-        libs.push(self.get_or_create_frag_lib(desc, frag_layout)?);
-        libs.push(self.get_or_create_frag_out_lib(desc)?);
+        libs.push(self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh, true)?);
+        libs.push(self.get_or_create_frag_lib(desc, frag_layout, true)?);
+        libs.push(self.get_or_create_frag_out_lib(desc, true)?);
 
         let raw_libs: Vec<vk::Pipeline> = libs.iter().map(|l| l.pipeline).collect();
         let mut lib_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw_libs);
@@ -56,11 +56,17 @@ impl PipelineManager {
                 .next()
                 .ok_or_else(|| BackendError::Other("empty gpl pipeline result".into()))?
         };
+        self.stats.linked_gfx.fetch_add(1, Ordering::Relaxed);
         self.mark_dirty();
         Ok((vk_pipeline, libs))
     }
 
-    pub(super) fn get_or_create_vi_lib(&self, desc: &GraphicsPipelineDesc) -> BackendResult<Arc<GplLib>> {
+    pub(super) fn get_or_create_vi_lib(
+        &self,
+        desc: &GraphicsPipelineDesc,
+        pin: bool,
+    ) -> BackendResult<Arc<GplLib>> {
+        let retains_lto = self.device.gpl_lto && pin;
         let key = VertexInputKey {
             elements: desc
                 .input_layout
@@ -77,8 +83,10 @@ impl PipelineManager {
                 .collect(),
             topology_type: desc.topology_type,
             strip_cut: desc.strip_cut,
+            retains_lto,
         };
-        self.vi_libs.get_or_try_init(key, || {
+        let (topology_type, strip_cut) = (key.topology_type, key.strip_cut);
+        let lib = self.vi_libs.get_or_try_init(key, || {
             let (bindings, attrs, divisors) = build_vertex_input(&desc.input_layout);
             let mut div_info = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
                 .vertex_binding_divisors(&divisors);
@@ -88,8 +96,8 @@ impl PipelineManager {
             if !divisors.is_empty() && self.device.has_vertex_attr_divisor {
                 vi_state = vi_state.push_next(&mut div_info);
             }
-            let strip_cut = desc.strip_cut != IndexStripCut::Disabled;
-            let (ia_topo, ia_restart) = resolve_ia_topology(desc.topology_type, strip_cut);
+            let (ia_topo, ia_restart) =
+                resolve_ia_topology(topology_type, strip_cut != IndexStripCut::Disabled);
             let ia_state = vk::PipelineInputAssemblyStateCreateInfo::default()
                 .topology(ia_topo)
                 .primitive_restart_enable(ia_restart);
@@ -103,7 +111,7 @@ impl PipelineManager {
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
+                .flags(self.lib_create_flags(pin))
                 .vertex_input_state(&vi_state)
                 .input_assembly_state(&ia_state)
                 .dynamic_state(&dyn_state)
@@ -117,11 +125,17 @@ impl PipelineManager {
                     .map_err(|(_, e)| vk_err("create vi gpl library", e))?[0]
             };
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn get_or_create_pre_rast_lib(
@@ -129,7 +143,9 @@ impl PipelineManager {
         desc: &GraphicsPipelineDesc,
         layout: vk::PipelineLayout,
         is_mesh: bool,
+        pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
+        let retains_lto = self.device.gpl_lto && pin;
         let stage0 = if is_mesh {
             desc.ms
                 .as_ref()
@@ -139,15 +155,17 @@ impl PipelineManager {
                 .as_ref()
                 .ok_or_else(|| BackendError::InvalidArgument("missing vertex shader".into()))?
         };
-        let key = PreRastKey {
-            stage0_hash: stage0.hash,
-            stage0_subgroup: stage0.required_subgroup_size,
+        let key = pre_rast_key(
+            stage0.hash,
+            stage0.required_subgroup_size,
             is_mesh,
-            gs_hash: desc.gs.as_ref().map(|g| g.hash),
-            rasterizer: rasterizer_key(&desc.rasterizer),
-            layout_raw: layout.as_raw(),
-        };
-        self.pre_rast_libs.get_or_try_init(key, || {
+            desc.gs.as_ref().map(|g| g.hash),
+            &desc.rasterizer,
+            self.device.eds3,
+            layout.as_raw(),
+            retains_lto,
+        );
+        let lib = self.pre_rast_libs.get_or_try_init(key, || {
             let (stage0_mod, wg_x) = create_shader_module_with_wg_x(&self.device, stage0)?;
             let gs_mod = match desc.gs.as_ref() {
                 Some(gs) => match create_shader_module(&self.device, gs) {
@@ -194,12 +212,12 @@ impl PipelineManager {
             let vp_state = vk::PipelineViewportStateCreateInfo::default();
             let mut depth_clip_state =
                 vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
-                    .depth_clip_enable(desc.rasterizer.depth_clip_enable != 0);
-            let mut rast_state = build_rasterizer(&desc.rasterizer, self.device.has_depth_clip);
-            if self.device.has_depth_clip {
+                    .depth_clip_enable(key.rasterizer.depth_clip_enable);
+            let mut rast_state = keyed_rasterizer(key.rasterizer, self.device.has_depth_clip);
+            if self.device.has_depth_clip && !self.device.eds3.depth_clip {
                 rast_state = rast_state.push_next(&mut depth_clip_state);
             }
-            let dyn_states = [
+            let mut dyn_states = vec![
                 vk::DynamicState::VIEWPORT_WITH_COUNT,
                 vk::DynamicState::SCISSOR_WITH_COUNT,
                 vk::DynamicState::CULL_MODE,
@@ -207,13 +225,14 @@ impl PipelineManager {
                 vk::DynamicState::DEPTH_BIAS_ENABLE,
                 vk::DynamicState::DEPTH_BIAS,
             ];
+            push_eds3_dynamic_states(&mut dyn_states, self.device.eds3);
             let dyn_state =
                 vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
+                .flags(self.lib_create_flags(pin))
                 .stages(&stages)
                 .viewport_state(&vp_state)
                 .rasterization_state(&rast_state)
@@ -238,43 +257,36 @@ impl PipelineManager {
             }
             let created = res.map_err(|(_, e)| vk_err("create pre-rast gpl library", e))?[0];
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn get_or_create_frag_lib(
         &self,
         desc: &GraphicsPipelineDesc,
         layout: vk::PipelineLayout,
+        pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
-        let sample_count = desc.sample_desc.count.max(1);
-        let norm_mask = normalize_sample_mask(desc.sample_mask, sample_count);
-        let key = FragShaderKey {
-            ps_hash: desc.ps.as_ref().map(|p| p.hash),
-            ps_subgroup: desc.ps.as_ref().and_then(|p| p.required_subgroup_size),
-            dsv_format: desc.dsv_format,
-            sample_count,
-            sample_mask: norm_mask,
-            alpha_to_coverage: desc.blend.alpha_to_coverage_enable != 0,
-            layout_raw: layout.as_raw(),
-        };
-        self.frag_libs.get_or_try_init(key, || {
+        let retains_lto = self.device.gpl_lto && pin;
+        let key = frag_shader_key(desc, layout.as_raw(), retains_lto);
+        let lib = self.frag_libs.get_or_try_init(key, || {
             let ps_mod = match desc.ps.as_ref() {
                 Some(ps) => Some(create_shader_module(&self.device, ps)?),
                 None => None,
             };
-            let mut req_sg = desc
-                .ps
-                .as_ref()
-                .and_then(|p| p.required_subgroup_size)
-                .filter(|&s| s > 0)
-                .map(|s| {
-                    vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                        .required_subgroup_size(s)
-                });
+            let mut req_sg = key.ps_subgroup.map(|s| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(s)
+            });
 
             let mut stages = Vec::with_capacity(1);
             if let Some(pm) = ps_mod {
@@ -289,11 +301,11 @@ impl PipelineManager {
             }
 
             let ds_state = vk::PipelineDepthStencilStateCreateInfo::default();
-            let sample_mask = [norm_mask];
-            let ms_state = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(sample_count_flags(desc.sample_desc.count))
-                .alpha_to_coverage_enable(desc.blend.alpha_to_coverage_enable != 0)
-                .sample_mask(&sample_mask);
+            let sample_mask = key.ms.map(|ms| [ms.sample_mask]);
+            let ms_state = key
+                .ms
+                .zip(sample_mask.as_ref())
+                .map(|(ms, mask)| keyed_multisample(ms, mask));
 
             let mut dyn_states = vec![
                 vk::DynamicState::STENCIL_REFERENCE,
@@ -312,22 +324,26 @@ impl PipelineManager {
             let dyn_state =
                 vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
-            let (depth_fmt, stencil_fmt) = resolve_dsv_formats(desc.dsv_format);
             let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
-                .depth_attachment_format(depth_fmt)
-                .stencil_attachment_format(stencil_fmt);
+                .view_mask(0)
+                .color_attachment_formats(&[])
+                .depth_attachment_format(vk::Format::UNDEFINED)
+                .stencil_attachment_format(vk::Format::UNDEFINED);
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
 
-            let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
+            let mut info = vk::GraphicsPipelineCreateInfo::default()
+                .flags(self.lib_create_flags(pin))
                 .stages(&stages)
                 .depth_stencil_state(&ds_state)
-                .multisample_state(&ms_state)
                 .dynamic_state(&dyn_state)
                 .layout(layout)
                 .push_next(&mut rendering_info)
-                .push_next(&mut gpl_info)];
+                .push_next(&mut gpl_info);
+            if let Some(ms_state) = ms_state.as_ref() {
+                info = info.multisample_state(ms_state);
+            }
+            let create_info = [info];
 
             let res = {
                 let _slot = acquire_gfx_compile_slot();
@@ -345,39 +361,37 @@ impl PipelineManager {
             }
             let created = res.map_err(|(_, e)| vk_err("create frag gpl library", e))?[0];
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn get_or_create_frag_out_lib(
         &self,
         desc: &GraphicsPipelineDesc,
+        pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
-        let sample_count = desc.sample_desc.count.max(1);
-        let norm_mask = normalize_sample_mask(desc.sample_mask, sample_count);
-        let key = FragOutputKey {
-            rt_formats: desc.rt_formats,
-            dsv_format: desc.dsv_format,
-            blend: desc.blend,
-            sample_count,
-            sample_mask: norm_mask,
-        };
-        self.frag_out_libs.get_or_try_init(key, || {
-            let num_rts = (desc.rt_formats.num_render_targets as usize).min(8);
-            let color_formats: Vec<vk::Format> = (0..num_rts)
-                .map(|i| dxgi_to_vk_format(desc.rt_formats.rt_formats[i], false))
+        let retains_lto = self.device.gpl_lto && pin;
+        let key = frag_out_key(desc, retains_lto);
+        let lib = self.frag_out_libs.get_or_try_init(key, || {
+            let num_rts = (key.num_rts as usize).min(8);
+            let color_formats: Vec<vk::Format> = key.color_formats[..num_rts]
+                .iter()
+                .map(|&f| dxgi_to_vk_format(f, false))
                 .collect();
-            let (depth_fmt, stencil_fmt) = resolve_dsv_formats(desc.dsv_format);
-            let blend_attachments = build_blend_attachments(&desc.blend, num_rts);
-            let blend_state = build_color_blend_state(&desc.blend, &blend_attachments);
-            let sample_mask = [norm_mask];
-            let ms_state = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(sample_count_flags(desc.sample_desc.count))
-                .alpha_to_coverage_enable(desc.blend.alpha_to_coverage_enable != 0)
-                .sample_mask(&sample_mask);
+            let (depth_fmt, stencil_fmt) = resolve_dsv_formats(key.dsv_format);
+            let blend_attachments = build_blend_attachments(&key.blend, num_rts);
+            let blend_state = build_color_blend_state(&key.blend, &blend_attachments);
+            let sample_mask = [key.ms.sample_mask];
+            let ms_state = keyed_multisample(key.ms, &sample_mask);
             let dyn_states = [vk::DynamicState::BLEND_CONSTANTS];
             let dyn_state =
                 vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
@@ -389,7 +403,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
+                .flags(self.lib_create_flags(pin))
                 .color_blend_state(&blend_state)
                 .multisample_state(&ms_state)
                 .dynamic_state(&dyn_state)
@@ -404,11 +418,17 @@ impl PipelineManager {
                     .map_err(|(_, e)| vk_err("create frag-out gpl library", e))?[0]
             };
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: created,
-            }))
-        })
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                created,
+                pin,
+                retains_lto,
+            )))
+        })?;
+        if pin {
+            lib.pin();
+        }
+        Ok(lib)
     }
 
     pub(super) fn create_monolithic_graphics_pipeline(
@@ -523,14 +543,12 @@ impl PipelineManager {
         let mut depth_clip_state = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
             .depth_clip_enable(desc.rasterizer.depth_clip_enable != 0);
         let mut rast_state = build_rasterizer(&desc.rasterizer, self.device.has_depth_clip);
-        if self.device.has_depth_clip {
+        if self.device.has_depth_clip && !self.device.eds3.depth_clip {
             rast_state = rast_state.push_next(&mut depth_clip_state);
         }
-        let sample_mask = [desc.sample_mask];
-        let ms_state = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(sample_count_flags(desc.sample_desc.count))
-            .alpha_to_coverage_enable(desc.blend.alpha_to_coverage_enable != 0)
-            .sample_mask(&sample_mask);
+        let ms = ms_key(desc);
+        let sample_mask = [ms.sample_mask];
+        let ms_state = keyed_multisample(ms, &sample_mask);
         let ds_state = build_depth_stencil(&desc.depth_stencil, self.device.caps.depth_bounds);
 
         let num_rts = (desc.rt_formats.num_render_targets as usize).min(8);
@@ -567,6 +585,7 @@ impl PipelineManager {
             dyn_states.push(vk::DynamicState::DEPTH_BOUNDS);
             dyn_states.push(vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE);
         }
+        push_eds3_dynamic_states(&mut dyn_states, self.device.eds3);
         let dyn_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
         let mut rendering_info = vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(&color_formats)
@@ -613,7 +632,36 @@ impl PipelineManager {
             .into_iter()
             .next()
             .ok_or_else(|| BackendError::Other("empty graphics pipeline result".into()))?;
+        self.stats.linked_gfx.fetch_add(1, Ordering::Relaxed);
         self.mark_dirty();
         Ok(vk_pipeline)
     }
+}
+
+fn push_eds3_dynamic_states(states: &mut Vec<vk::DynamicState>, eds3: crate::device::Eds3Caps) {
+    if eds3.depth_clip {
+        states.push(vk::DynamicState::DEPTH_CLIP_ENABLE_EXT);
+    }
+    if eds3.polygon_mode {
+        states.push(vk::DynamicState::POLYGON_MODE_EXT);
+    }
+}
+
+// Cull mode, front face and depth bias are dynamic in the pre-raster library, so only keyed fields are static.
+fn keyed_rasterizer<'a>(
+    r: RasterizerKey,
+    has_depth_clip: bool,
+) -> vk::PipelineRasterizationStateCreateInfo<'a> {
+    vk::PipelineRasterizationStateCreateInfo::default()
+        .depth_clamp_enable(has_depth_clip || !r.depth_clip_enable)
+        .rasterizer_discard_enable(false)
+        .polygon_mode(d3d12_polygon_mode(r.fill_mode))
+        .line_width(1.0)
+}
+
+fn keyed_multisample(ms: MsKey, sample_mask: &[u32]) -> vk::PipelineMultisampleStateCreateInfo<'_> {
+    vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(sample_count_flags(ms.sample_count))
+        .alpha_to_coverage_enable(ms.alpha_to_coverage)
+        .sample_mask(sample_mask)
 }

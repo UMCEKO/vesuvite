@@ -1,4 +1,52 @@
+use std::collections::HashMap;
+
 use super::*;
+
+pub(super) struct UnsubmittedGfxTracker {
+    active: HashMap<(u32, u32), u64>,
+}
+
+impl UnsubmittedGfxTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+        }
+    }
+
+    pub(super) fn begin(&mut self, handle: (u32, u32), record_gen: u64) {
+        self.active.insert(handle, record_gen);
+    }
+
+    pub(super) fn remove(&mut self, handle: (u32, u32)) {
+        self.active.remove(&handle);
+    }
+
+    pub(super) fn safe_gen(&self) -> u64 {
+        self.active.values().copied().min().unwrap_or(u64::MAX)
+    }
+}
+
+pub(super) fn eds3_updates(
+    prev: Option<&DynamicGraphicsState>,
+    next: &DynamicGraphicsState,
+    caps: crate::device::Eds3Caps,
+) -> (Option<bool>, Option<vk::PolygonMode>) {
+    let depth_clip = if caps.depth_clip
+        && prev.is_none_or(|p| p.depth_clip_enable != next.depth_clip_enable)
+    {
+        Some(next.depth_clip_enable)
+    } else {
+        None
+    };
+    let polygon_mode = if caps.polygon_mode
+        && prev.is_none_or(|p| p.polygon_mode != next.polygon_mode)
+    {
+        Some(next.polygon_mode)
+    } else {
+        None
+    };
+    (depth_clip, polygon_mode)
+}
 
 impl CmdManager {
     #[allow(clippy::too_many_arguments)]
@@ -46,7 +94,9 @@ impl CmdManager {
             pool_cache: Mutex::new(CmdPoolCache {
                 free: [Vec::new(), Vec::new(), Vec::new()],
                 deferred: VecDeque::new(),
+                deferred_pipelines: VecDeque::new(),
             }),
+            unsubmitted_gfx: Mutex::new(UnsubmittedGfxTracker::new()),
             init_state: Mutex::new(InitCmdState {
                 fence: init_fence,
                 next_seq: 1,
@@ -138,37 +188,50 @@ impl CmdManager {
     }
 
     pub(super) fn reap_deferred_retires(&self) {
-        let mut pending = {
+        let (mut pending, mut pending_pipes) = {
             let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.deferred.is_empty() {
+            if cache.deferred.is_empty() && cache.deferred_pipelines.is_empty() {
                 return;
             }
-            std::mem::take(&mut cache.deferred)
+            (
+                std::mem::take(&mut cache.deferred),
+                std::mem::take(&mut cache.deferred_pipelines),
+            )
         };
         let lost = self.device.diag.is_device_lost();
         let mut fence_vals: Vec<(FenceHandle, Option<u64>)> = Vec::new();
+        let mut fence_in_flight = |fence: FenceHandle, value: u64| {
+            if lost {
+                return false;
+            }
+            let cur = if let Some(&(_, v)) = fence_vals.iter().find(|(f, _)| *f == fence) {
+                v
+            } else {
+                let v = self.device.fence_value_raw(fence);
+                fence_vals.push((fence, v));
+                v
+            };
+            cur.is_some_and(|v| v < value)
+        };
+        let mut ready_pipes: Vec<vk::Pipeline> = Vec::new();
+        let mut keep_pipes = VecDeque::new();
+        while let Some((fence, value, pipes)) = pending_pipes.pop_front() {
+            if fence_in_flight(fence, value) {
+                keep_pipes.push_back((fence, value, pipes));
+            } else {
+                ready_pipes.extend(pipes);
+            }
+        }
         let mut ready = Vec::new();
         let mut keep = VecDeque::new();
         while let Some(item) = pending.pop_front() {
-            let in_flight = if lost {
-                false
-            } else {
-                let cur = if let Some(&(_, v)) = fence_vals.iter().find(|(f, _)| *f == item.fence) {
-                    v
-                } else {
-                    let v = self.device.fence_value_raw(item.fence);
-                    fence_vals.push((item.fence, v));
-                    v
-                };
-                cur.is_some_and(|v| v < item.value)
-            };
-            if in_flight {
+            if fence_in_flight(item.fence, item.value) {
                 keep.push_back(item);
             } else {
                 ready.push(item);
             }
         }
-        if !keep.is_empty() {
+        if !keep.is_empty() || !keep_pipes.is_empty() {
             let mut cache = self.pool_cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.deferred.is_empty() {
                 cache.deferred = keep;
@@ -176,6 +239,18 @@ impl CmdManager {
                 while let Some(item) = keep.pop_back() {
                     cache.deferred.push_front(item);
                 }
+            }
+            if cache.deferred_pipelines.is_empty() {
+                cache.deferred_pipelines = keep_pipes;
+            } else {
+                while let Some(item) = keep_pipes.pop_back() {
+                    cache.deferred_pipelines.push_front(item);
+                }
+            }
+        }
+        for p in ready_pipes {
+            unsafe {
+                self.device.raw.destroy_pipeline(p, None);
             }
         }
         if ready.is_empty() {
@@ -260,6 +335,48 @@ impl CmdManager {
         };
         if let Some(old) = overflow {
             self.destroy_pool_bundle(old);
+        }
+    }
+
+    pub(super) fn track_gfx_list_begin(&self, queue: QueueKind, h: CmdListHandle) {
+        if queue != QueueKind::Graphics {
+            return;
+        }
+        let mut tracker = self.unsubmitted_gfx.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.begin(cmd_parts(h), self.pipelines.lto_record_gen());
+    }
+
+    pub(super) fn untrack_gfx_list(&self, h: CmdListHandle) {
+        self.unsubmitted_gfx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(cmd_parts(h));
+    }
+
+    pub(super) fn defer_retired_lto_pipelines(
+        &self,
+        lists: &[CmdListHandle],
+        sig: Option<(FenceHandle, u64)>,
+    ) {
+        let retired = {
+            let mut tracker = self.unsubmitted_gfx.lock().unwrap_or_else(|e| e.into_inner());
+            for &h in lists {
+                tracker.remove(cmd_parts(h));
+            }
+            if sig.is_none() {
+                return;
+            }
+            self.pipelines.drain_retired_lto_up_to(tracker.safe_gen())
+        };
+        let Some((fence, value)) = sig else {
+            return;
+        };
+        if !retired.is_empty() {
+            self.pool_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deferred_pipelines
+                .push_back((fence, value, retired));
         }
     }
 
@@ -362,9 +479,13 @@ impl CmdManager {
             crate::prof::inc_cmd_bufs();
             slot.cmd_scope = self.prof.begin_cmdbuf_scope(slot.buf, slot.queue);
         }
-        Ok(self
+        let handle = self
             .lists
-            .insert(CmdListHandle::from_parts, Arc::new(Mutex::new(slot))))
+            .insert(CmdListHandle::from_parts, Arc::new(Mutex::new(slot)));
+        if initially_open {
+            self.track_gfx_list_begin(queue, handle);
+        }
+        Ok(handle)
     }
 
     pub(super) fn apply_dynamic_graphics_state(&self, slot: &mut CmdListSlot, state: DynamicGraphicsState) {
@@ -373,7 +494,16 @@ impl CmdManager {
         }
         let raw = &self.device.raw;
         let prev = slot.last_dyn_state;
+        let (depth_clip, polygon_mode) = eds3_updates(prev.as_ref(), &state, self.device.eds3);
         unsafe {
+            if let Some(ext) = self.device.ext_eds3.as_ref() {
+                if let Some(enable) = depth_clip {
+                    ext.cmd_set_depth_clip_enable(slot.buf, enable);
+                }
+                if let Some(mode) = polygon_mode {
+                    ext.cmd_set_polygon_mode(slot.buf, mode);
+                }
+            }
             if prev.is_none_or(|p| p.cull_mode != state.cull_mode) {
                 raw.cmd_set_cull_mode(slot.buf, state.cull_mode);
             }
@@ -482,6 +612,7 @@ impl CmdManager {
             .get_slot(cmd)
             .ok_or(BackendError::InvalidHandle("cmd_list"))?;
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.untrack_gfx_list(cmd);
         if let Some(idx) = slot.frame_set.take() {
             self.descriptors.release_pinned_set(idx, None);
         }
@@ -564,6 +695,7 @@ impl CmdManager {
         self.emit_slot_breadcrumb(&mut slot, label);
         crate::prof::inc_cmd_bufs();
         slot.cmd_scope = self.prof.begin_cmdbuf_scope(slot.buf, slot.queue);
+        self.track_gfx_list_begin(slot.queue, cmd);
         Ok(())
     }
 
@@ -594,6 +726,7 @@ impl CmdManager {
 
     pub fn destroy_cmd_list(&self, cmd: CmdListHandle) {
         if let Some(slot_arc) = self.lists.remove(cmd, cmd_parts) {
+            self.untrack_gfx_list(cmd);
             let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(idx) = slot.frame_set.take() {
                 self.descriptors.release_pinned_set(idx, None);

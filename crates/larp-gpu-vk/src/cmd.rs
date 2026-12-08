@@ -229,6 +229,7 @@ unsafe impl Send for DeferredCmdRetire {}
 struct CmdPoolCache {
     free: [Vec<RecycledCmdPool>; 3],
     deferred: VecDeque<DeferredCmdRetire>,
+    deferred_pipelines: VecDeque<(FenceHandle, u64, Vec<vk::Pipeline>)>,
 }
 
 unsafe impl Send for CmdPoolCache {}
@@ -298,6 +299,7 @@ pub struct CmdManager {
     prof: Arc<GpuProfiler>,
     lists: HandleTable<Arc<Mutex<CmdListSlot>>>,
     pool_cache: Mutex<CmdPoolCache>,
+    unsubmitted_gfx: Mutex<lifecycle::UnsubmittedGfxTracker>,
     init_state: Mutex<InitCmdState>,
     max_framebuffer_width: u32,
     max_framebuffer_height: u32,
@@ -328,7 +330,7 @@ impl Drop for CmdManager {
         let has_deferred = self
             .pool_cache
             .lock()
-            .map(|c| !c.deferred.is_empty())
+            .map(|c| !c.deferred.is_empty() || !c.deferred_pipelines.is_empty())
             .unwrap_or(false);
         let has_init_in_flight = self
             .init_state
@@ -365,18 +367,27 @@ impl Drop for CmdManager {
                 self.device.raw.destroy_command_pool(slot.pool, None);
             }
         }
-        let (deferred, free_bundles) = {
+        let (deferred, free_bundles, deferred_pipes) = {
             if let Ok(mut cache) = self.pool_cache.lock() {
                 let d: Vec<DeferredCmdRetire> = cache.deferred.drain(..).collect();
+                let p: Vec<(FenceHandle, u64, Vec<vk::Pipeline>)> =
+                    cache.deferred_pipelines.drain(..).collect();
                 let mut f = Vec::new();
                 for bucket in &mut cache.free {
                     f.extend(bucket.drain(..));
                 }
-                (d, f)
+                (d, f, p)
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new())
             }
         };
+        for (_, _, pipes) in deferred_pipes {
+            for p in pipes {
+                unsafe {
+                    self.device.raw.destroy_pipeline(p, None);
+                }
+            }
+        }
         for item in deferred {
             for buf_id in item.buffers {
                 self.resources.destroy_buffer(buf_id);

@@ -336,8 +336,14 @@ impl CmdManager {
                     r
                 }
             };
-            if r.is_ok() && used_internal {
-                state.fallback_seqs[q_idx] = state.fallback_seqs[q_idx].saturating_add(1);
+            if r.is_ok() {
+                if used_internal {
+                    state.fallback_seqs[q_idx] = state.fallback_seqs[q_idx].saturating_add(1);
+                }
+                if queue == QueueKind::Graphics {
+                    let sig = signals.last().copied().or(fallback_sig);
+                    self.defer_retired_lto_pipelines(lists, sig);
+                }
             }
             r
         };

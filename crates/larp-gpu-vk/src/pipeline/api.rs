@@ -3,17 +3,40 @@ use super::*;
 use larp_gpu_abi::PipelineCacheFlush;
 use std::sync::TryLockError;
 
+impl PipelineEntry {
+    pub(super) fn binding_info(&self) -> PipelineBindingInfo {
+        PipelineBindingInfo {
+            pipeline: vk::Pipeline::from_raw(self.pipeline.load(Ordering::Acquire)),
+            layout: self.layout,
+            bind_point: self.bind_point,
+            set1: self.set1,
+            set2: self.set2,
+            is_mesh: self.is_mesh,
+            strip_cut: self.strip_cut,
+            dyn_state: self.dyn_state,
+        }
+    }
+}
+
 impl PipelineManager {
     pub fn new(device: Arc<VkDevice>, descriptors: Arc<DescriptorManager>) -> BackendResult<Self> {
         let larp_env = std::env::var("LARP_VK_PIPELINE_CACHE").ok();
         let gl_disk = std::env::var("__GL_SHADER_DISK_CACHE").ok();
-        let nvidia_proprietary = device.instance.is_nvidia_proprietary;
+        let mesa_cache_disable = std::env::var("MESA_SHADER_CACHE_DISABLE").ok();
+        let driver_id = device.instance.driver_id;
         let in_memory = in_memory_cache_policy(
             larp_env.as_deref(),
-            nvidia_proprietary,
+            driver_id,
             gl_disk.as_deref(),
+            mesa_cache_disable.as_deref(),
         );
-        tracing::info!(in_memory, nvidia_proprietary, "Vulkan pipeline cache policy");
+        tracing::info!(
+            in_memory,
+            ?driver_id,
+            nvidia_proprietary = device.instance.is_nvidia_proprietary,
+            radv = (driver_id == vk::DriverId::MESA_RADV),
+            "Vulkan pipeline cache policy"
+        );
         let vk_cache = if in_memory {
             let cache_info = vk::PipelineCacheCreateInfo::default();
             let raw = unsafe {
@@ -31,6 +54,19 @@ impl PipelineManager {
         };
         let cache = Arc::new(RwLock::new(vk_cache));
         let private = PrivateCachePool::new(VkCacheOps(Arc::clone(&device)));
+        let pipelines = Arc::new(HandleTable::new());
+        let stats = Arc::new(PipelineStats::default());
+        let retired_lto = Arc::new(lto::RetiredLtoQueue::new());
+        let lto = if device.gpl_lto {
+            lto::LtoWorker::start(
+                Arc::clone(&device),
+                Arc::clone(&pipelines),
+                Arc::clone(&stats),
+                Arc::clone(&retired_lto),
+            )
+        } else {
+            lto::LtoWorker::disabled()
+        };
 
         Ok(Self {
             device,
@@ -44,7 +80,11 @@ impl PipelineManager {
             cache_dirty: AtomicBool::new(false),
             flush_lock: Mutex::new(()),
             flush_seq: AtomicU64::new(1),
-            pipelines: HandleTable::new(),
+            pipelines,
+            stats,
+            lto,
+            retired_lto,
+            smi: smi::SmiCache::new(),
             debug_names: RwLock::new(FxHashMap::default()),
             cmd_sigs: HandleTable::new(),
             compute_libs: SingleFlightCache::new(),
@@ -106,7 +146,10 @@ impl PipelineManager {
         let dyn_state = Some(DynamicGraphicsState::from_desc(
             desc,
             self.device.caps.depth_bounds,
+            self.device.eds3,
         ));
+        let lto_eligible = self.device.gpl_lto && all_libs_retain_lto(&gpl_libs);
+        let lto = if lto_eligible { LTO_PENDING } else { LTO_INELIGIBLE };
         let entry = PipelineEntry {
             pipeline: AtomicU64::new(vk_pipeline.as_raw()),
             layout,
@@ -118,12 +161,21 @@ impl PipelineManager {
             dyn_state,
             owned: None,
             retired: Mutex::new(Vec::new()),
-            _gpl_libs: gpl_libs,
+            gpl_libs: Mutex::new(if lto_eligible { gpl_libs } else { Vec::new() }),
+            lto: AtomicU8::new(lto),
         };
         Ok(self.pipelines.insert(make_pipeline_id, entry))
     }
 
     pub fn warm_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<()> {
+        self.warm_graphics_pipeline_pinned(desc, false)
+    }
+
+    pub fn warm_graphics_pipeline_pinned(
+        &self,
+        desc: &GraphicsPipelineDesc,
+        pin: bool,
+    ) -> BackendResult<()> {
         if probe_missed() {
             return Err(vk_err(
                 "warm graphics pipeline",
@@ -136,11 +188,11 @@ impl PipelineManager {
                 let pre_rast_layout = self
                     .descriptors
                     .create_pre_rast_pipeline_layout(&desc.stage0_schema.static_samplers)?;
-                self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh)?;
+                self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh, pin)?;
                 let frag_layout = self
                     .descriptors
                     .create_frag_pipeline_layout(&desc.ps_schema.static_samplers)?;
-                self.get_or_create_frag_lib(desc, frag_layout)?;
+                self.get_or_create_frag_lib(desc, frag_layout, pin)?;
                 return Ok(());
             }
             let id = self.create_graphics_pipeline(desc)?;
@@ -151,6 +203,40 @@ impl PipelineManager {
             note_probe_error(e);
         }
         res
+    }
+
+    pub fn trim_pipeline_libraries(&self) -> (usize, usize) {
+        if !parse_trim_libs_env(std::env::var("LARP_VK_TRIM_LIBS").ok().as_deref()) {
+            let remaining = self.vi_libs.len()
+                + self.pre_rast_libs.len()
+                + self.frag_libs.len()
+                + self.frag_out_libs.len();
+            tracing::info!(
+                evicted = 0,
+                remaining,
+                "trimmed unpinned Vulkan GPL libraries (disabled by LARP_VK_TRIM_LIBS=0)"
+            );
+            return (0, remaining);
+        }
+        let (vi_evicted, vi_remaining) = self.vi_libs.retain_shared_or_pinned();
+        let (pre_rast_evicted, pre_rast_remaining) = self.pre_rast_libs.retain_shared_or_pinned();
+        let (frag_evicted, frag_remaining) = self.frag_libs.retain_shared_or_pinned();
+        let (frag_out_evicted, frag_out_remaining) = self.frag_out_libs.retain_shared_or_pinned();
+        let evicted = vi_evicted + pre_rast_evicted + frag_evicted + frag_out_evicted;
+        let remaining = vi_remaining + pre_rast_remaining + frag_remaining + frag_out_remaining;
+        if evicted > 0 {
+            trim_glibc_heap();
+        }
+        tracing::info!(
+            evicted,
+            remaining,
+            vi_remaining,
+            pre_rast_remaining,
+            frag_remaining,
+            frag_out_remaining,
+            "trimmed unpinned Vulkan GPL libraries"
+        );
+        (evicted, remaining)
     }
 
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDesc) -> BackendResult<PipelineId> {
@@ -164,7 +250,15 @@ impl PipelineManager {
             layout_raw: layout.as_raw(),
         };
         let shared = self.compute_libs.get_or_try_init(key, || {
-            let (module, wg_x) = create_shader_module_with_wg_x(&self.device, &desc.cs)?;
+            let smi = self.smi_compute_lookup(&desc.cs);
+            let (module, wg_x) = match smi {
+                Some((_, wg_x)) => (vk::ShaderModule::null(), wg_x),
+                None => create_shader_module_with_wg_x(&self.device, &desc.cs)?,
+            };
+            let mut smi_info = smi.as_ref().map(|(id, _)| {
+                vk::PipelineShaderStageModuleIdentifierCreateInfoEXT::default()
+                    .identifier(&id.bytes[..id.len as usize])
+            });
             let mut req_sg = key.cs_subgroup.map(|s| {
                 vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                     .required_subgroup_size(s)
@@ -178,6 +272,9 @@ impl PipelineManager {
                     stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
                 }
                 stage = stage.push_next(sg);
+            }
+            if let Some(info) = smi_info.as_mut() {
+                stage = stage.push_next(info);
             }
 
             let create_info = [vk::ComputePipelineCreateInfo::default()
@@ -193,8 +290,21 @@ impl PipelineManager {
                         .create_compute_pipelines(cache, &create_info, None)
                 }
             };
-            unsafe {
-                self.device.raw.destroy_shader_module(module, None);
+            if module != vk::ShaderModule::null() {
+                unsafe {
+                    self.device.raw.destroy_shader_module(module, None);
+                }
+            }
+            if smi.is_some() {
+                match &res {
+                    Ok(_) => {
+                        self.stats.smi_probe_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => {
+                        self.stats.smi_probe_misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => {}
+                }
             }
             let vk_pipeline = res
                 .map_err(|(_, e)| vk_err("create compute pipeline", e))?
@@ -202,10 +312,12 @@ impl PipelineManager {
                 .next()
                 .ok_or_else(|| BackendError::Other("empty compute pipeline result".into()))?;
             self.mark_dirty();
-            Ok(Arc::new(GplLib {
-                device: Arc::clone(&self.device),
-                pipeline: vk_pipeline,
-            }))
+            Ok(Arc::new(GplLib::new(
+                Arc::clone(&self.device),
+                vk_pipeline,
+                true,
+                false,
+            )))
         })?;
 
         let entry = PipelineEntry {
@@ -219,7 +331,8 @@ impl PipelineManager {
             dyn_state: None,
             owned: Some(shared),
             retired: Mutex::new(Vec::new()),
-            _gpl_libs: Vec::new(),
+            gpl_libs: Mutex::new(Vec::new()),
+            lto: AtomicU8::new(LTO_INELIGIBLE),
         };
         Ok(self.pipelines.insert(make_pipeline_id, entry))
     }
@@ -249,19 +362,8 @@ impl PipelineManager {
     }
 
     pub fn get_pipeline(&self, id: PipelineId) -> Option<PipelineBindingInfo> {
-        self.pipelines.with(id, pipeline_id_parts, |entry| {
-            let raw = entry.pipeline.load(Ordering::Acquire);
-            PipelineBindingInfo {
-                pipeline: vk::Pipeline::from_raw(raw),
-                layout: entry.layout,
-                bind_point: entry.bind_point,
-                set1: entry.set1,
-                set2: entry.set2,
-                is_mesh: entry.is_mesh,
-                strip_cut: entry.strip_cut,
-                dyn_state: entry.dyn_state,
-            }
-        })
+        self.pipelines
+            .with(id, pipeline_id_parts, PipelineEntry::binding_info)
     }
 
     pub fn gpl_lib_counts(&self) -> (usize, usize) {
@@ -334,6 +436,7 @@ impl PipelineManager {
     }
 
     pub fn pipeline_cache_flush_final(&self) -> PipelineCacheFlush {
+        self.log_pipeline_stats("flush_final");
         self.flush_with(MergeMode::Final)
     }
 
@@ -455,3 +558,13 @@ impl PipelineManager {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_glibc_heap() {
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_glibc_heap() {}

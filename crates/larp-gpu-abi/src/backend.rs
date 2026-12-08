@@ -324,6 +324,16 @@ pub trait HostBackend: Send + Sync + 'static {
         self.destroy_pipeline(id);
         Ok(())
     }
+    fn warm_graphics_pipeline_pinned(
+        &self,
+        desc: &GraphicsPipelineDesc,
+        _pin: bool,
+    ) -> BackendResult<()> {
+        self.warm_graphics_pipeline(desc)
+    }
+    fn trim_pipeline_libraries(&self) -> (usize, usize) {
+        (0, 0)
+    }
     fn create_compute_pipeline(&self, desc: &ComputePipelineDesc) -> BackendResult<PipelineId>;
     fn destroy_pipeline(&self, pipeline: PipelineId);
     fn pipeline_cache_set_dir(&self, dir: &std::path::Path);

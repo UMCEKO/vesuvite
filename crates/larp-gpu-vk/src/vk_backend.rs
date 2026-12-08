@@ -285,6 +285,16 @@ impl HostBackend for VulkanBackend {
     fn warm_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<()> {
         self.pipelines.warm_graphics_pipeline(desc)
     }
+    fn warm_graphics_pipeline_pinned(
+        &self,
+        desc: &GraphicsPipelineDesc,
+        pin: bool,
+    ) -> BackendResult<()> {
+        self.pipelines.warm_graphics_pipeline_pinned(desc, pin)
+    }
+    fn trim_pipeline_libraries(&self) -> (usize, usize) {
+        self.pipelines.trim_pipeline_libraries()
+    }
     fn create_compute_pipeline(&self, desc: &ComputePipelineDesc) -> BackendResult<PipelineId> {
         self.pipelines.create_compute_pipeline(desc)
     }

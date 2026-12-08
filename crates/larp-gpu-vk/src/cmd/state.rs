@@ -829,7 +829,7 @@ impl CmdManager {
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };
-        let Some(info) = self.pipelines.get_pipeline(pipeline) else {
+        let Some(info) = self.pipelines.get_pipeline_for_bind(pipeline) else {
             return;
         };
         let mut slot = slot_arc.lock().unwrap_or_else(|e| e.into_inner());
