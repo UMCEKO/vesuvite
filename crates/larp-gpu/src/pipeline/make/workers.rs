@@ -35,8 +35,8 @@ pub(super) fn worker_count() -> (usize, usize) {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        Some("max" | "full") => Some(logical.clamp(2, 64)),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 64)),
         None => None,
     };
     let (workers, while_held) = match asked {
@@ -312,7 +312,13 @@ pub(super) fn say_drained() {
     use super::super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         #[cfg(target_os = "linux")]
-        super::super::blobs::flush_now_async();
+        {
+            super::super::blobs::flush_now_async();
+            let (evicted, remaining) = super::super::host::HostPipeline::trim_pipeline_libraries();
+            if evicted > 0 {
+                tracing::info!(evicted, remaining, "pipelines: trimmed unpinned GPL stage libraries");
+            }
+        }
         let (from_blob, compiled) = super::super::blobs::in_play_counts();
         let kept = super::super::kept();
         tracing::debug!(

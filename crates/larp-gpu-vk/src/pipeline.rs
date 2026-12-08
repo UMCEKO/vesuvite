@@ -300,7 +300,6 @@ struct VertexInputKey {
     elements: Vec<(u32, u32, u32, u32, u32)>,
     topology_type: PrimitiveTopologyType,
     strip_cut: IndexStripCut,
-    retains_lto: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -317,7 +316,6 @@ pub(super) struct PreRastKey {
     pub(super) gs_hash: Option<u64>,
     pub(super) rasterizer: RasterizerKey,
     pub(super) layout_raw: u64,
-    pub(super) retains_lto: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -333,7 +331,6 @@ pub(super) struct FragShaderKey {
     pub(super) ps_subgroup: Option<u32>,
     pub(super) ms: Option<MsKey>,
     pub(super) layout_raw: u64,
-    pub(super) retains_lto: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -343,7 +340,6 @@ pub(super) struct FragOutputKey {
     pub(super) dsv_format: DxgiFormat,
     pub(super) blend: BlendDesc,
     pub(super) ms: MsKey,
-    pub(super) retains_lto: bool,
 }
 
 #[derive(Default)]

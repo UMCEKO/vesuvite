@@ -258,7 +258,6 @@ pub(super) fn pre_rast_key(
     r: &RasterizerDesc,
     eds3: crate::device::Eds3Caps,
     layout_raw: u64,
-    retains_lto: bool,
 ) -> PreRastKey {
     PreRastKey {
         stage0_hash,
@@ -267,7 +266,6 @@ pub(super) fn pre_rast_key(
         gs_hash,
         rasterizer: rasterizer_key(r, eds3),
         layout_raw,
-        retains_lto,
     }
 }
 
@@ -381,7 +379,6 @@ pub(super) fn ms_key(desc: &GraphicsPipelineDesc) -> MsKey {
 pub(super) fn frag_shader_key(
     desc: &GraphicsPipelineDesc,
     layout_raw: u64,
-    retains_lto: bool,
 ) -> FragShaderKey {
     FragShaderKey {
         ps_hash: desc.ps.as_ref().map(|s| s.hash),
@@ -396,7 +393,6 @@ pub(super) fn frag_shader_key(
             .is_some_and(|ps| spirv_requires_sample_shading(&ps.bytes))
             .then(|| ms_key(desc)),
         layout_raw,
-        retains_lto,
     }
 }
 
@@ -429,7 +425,7 @@ pub(super) fn normalize_blend(blend: &BlendDesc, num_rts: u32) -> BlendDesc {
     out
 }
 
-pub(super) fn frag_out_key(desc: &GraphicsPipelineDesc, retains_lto: bool) -> FragOutputKey {
+pub(super) fn frag_out_key(desc: &GraphicsPipelineDesc) -> FragOutputKey {
     let num_rts = desc.rt_formats.num_render_targets.min(8);
     let mut color_formats = [DxgiFormat::UNKNOWN; 8];
     let n = num_rts as usize;
@@ -445,7 +441,6 @@ pub(super) fn frag_out_key(desc: &GraphicsPipelineDesc, retains_lto: bool) -> Fr
         dsv_format,
         blend: normalize_blend(&desc.blend, num_rts),
         ms: ms_key(desc),
-        retains_lto,
     }
 }
 

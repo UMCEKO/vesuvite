@@ -83,7 +83,6 @@ impl PipelineManager {
                 .collect(),
             topology_type: desc.topology_type,
             strip_cut: desc.strip_cut,
-            retains_lto,
         };
         let (topology_type, strip_cut) = (key.topology_type, key.strip_cut);
         let lib = self.vi_libs.get_or_try_init(key, || {
@@ -163,7 +162,6 @@ impl PipelineManager {
             &desc.rasterizer,
             self.device.eds3,
             layout.as_raw(),
-            retains_lto,
         );
         let lib = self.pre_rast_libs.get_or_try_init(key, || {
             let (stage0_mod, wg_x) = create_shader_module_with_wg_x(&self.device, stage0)?;
@@ -277,7 +275,7 @@ impl PipelineManager {
         pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
         let retains_lto = self.device.gpl_lto && pin;
-        let key = frag_shader_key(desc, layout.as_raw(), retains_lto);
+        let key = frag_shader_key(desc, layout.as_raw());
         let lib = self.frag_libs.get_or_try_init(key, || {
             let ps_mod = match desc.ps.as_ref() {
                 Some(ps) => Some(create_shader_module(&self.device, ps)?),
@@ -380,7 +378,7 @@ impl PipelineManager {
         pin: bool,
     ) -> BackendResult<Arc<GplLib>> {
         let retains_lto = self.device.gpl_lto && pin;
-        let key = frag_out_key(desc, retains_lto);
+        let key = frag_out_key(desc);
         let lib = self.frag_out_libs.get_or_try_init(key, || {
             let num_rts = (key.num_rts as usize).min(8);
             let color_formats: Vec<vk::Format> = key.color_formats[..num_rts]

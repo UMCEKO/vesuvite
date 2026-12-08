@@ -329,6 +329,15 @@ impl HostPipeline {
     }
 
     pub(crate) fn warm_graphics(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> WarmOutcome {
+        Self::warm_graphics_pinned(shaders, g, quad, false)
+    }
+
+    pub(crate) fn warm_graphics_pinned(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        pin: bool,
+    ) -> WarmOutcome {
         use std::sync::atomic::Ordering::Relaxed;
         let _zone = larp_tracy::zone!("host pipeline warm", "{shaders:?}");
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
@@ -352,7 +361,7 @@ impl HostPipeline {
         let Some(mut desc) = Self::warm_desc(shaders, g, quad) else { return WarmOutcome::Failed };
         let warm = |desc: &larp_gpu_abi::GraphicsPipelineDesc| {
             let start = std::time::Instant::now();
-            let ok = backend.warm_graphics_pipeline(desc).is_ok();
+            let ok = backend.warm_graphics_pipeline_pinned(desc, pin).is_ok();
             WARM_DRIVER_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
             ok
         };
@@ -382,6 +391,10 @@ impl HostPipeline {
     /// The fingerprint of an already recorded library pair: a memory lookup that never touches SPIR-V.
     pub(crate) fn resident_fingerprint(pre: &WarmPreRastKey, frag: &WarmFragKey) -> Option<[u8; 16]> {
         lib_fps(pre, frag).map(|(a, b)| combine_fp(a, b))
+    }
+
+    pub(crate) fn trim_pipeline_libraries() -> (usize, usize) {
+        host().map_or((0, 0), |h| h.backend().trim_pipeline_libraries())
     }
 
     fn warm_desc(shaders: &[Arc<Shader>], g: &GraphicsState, quad: bool) -> Option<larp_gpu_abi::GraphicsPipelineDesc> {

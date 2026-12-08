@@ -244,7 +244,8 @@ impl Pending {
                         fp
                     }))
                 };
-                let compile = || match HostPipeline::warm_graphics(&self.shaders, graphics, quad) {
+                let pin_libs = keep_drawn || keep_quad;
+                let compile = || match HostPipeline::warm_graphics_pinned(&self.shaders, graphics, quad, pin_libs) {
                     WarmOutcome::Warmed(wfp) => {
                         super::blobs::linux_count_warm_compiled();
                         let fp = wfp.or(fp).or_else(|| HostPipeline::warm_fingerprint(&self.shaders, graphics, quad));
@@ -265,7 +266,7 @@ impl Pending {
                     }
                     GraphicsPrewarmStep::Probe => {
                         let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
-                        match super::blobs::linux_probe(|| HostPipeline::warm_graphics(&self.shaders, graphics, quad).ok().then_some(())) {
+                        match super::blobs::linux_probe(|| HostPipeline::warm_graphics_pinned(&self.shaders, graphics, quad, pin_libs).ok().then_some(())) {
                             Probe::Hit(()) | Probe::Unsupported => super::blobs::linux_count_passed_over(),
                             Probe::Miss => {
                                 super::blobs::linux_invalidate_warmed(&self.key);

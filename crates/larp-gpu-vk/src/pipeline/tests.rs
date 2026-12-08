@@ -352,15 +352,17 @@ fn parse_trim_libs_env_is_default_on() {
 }
 
 #[test]
-fn retains_lto_splits_every_library_key() {
+fn warm_and_draw_share_library_keys_while_lto_gates_on_retain() {
     let r = RasterizerDesc::default();
-    assert_ne!(
-        pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9, false),
-        pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9, true)
+    assert_eq!(
+        pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9),
+        pre_rast_key(1, Some(0), false, None, &r, EDS3_NONE, 9)
     );
     let d = base_desc();
-    assert_ne!(frag_shader_key(&d, 7, false), frag_shader_key(&d, 7, true));
-    assert_ne!(frag_out_key(&d, false), frag_out_key(&d, true));
+    assert_eq!(frag_shader_key(&d, 7), frag_shader_key(&d, 7));
+    assert_eq!(frag_out_key(&d), frag_out_key(&d));
+    assert!(!all_flags_retain_lto([true, false, true, true]));
+    assert!(all_flags_retain_lto([true, true, true, true]));
 }
 
 #[test]
@@ -612,9 +614,9 @@ fn spirv_sample_shading_stops_at_first_function_and_rejects_malformed() {
 #[test]
 fn pre_rast_key_normalizes_zero_subgroup() {
     let r = RasterizerDesc::default();
-    let a = pre_rast_key(1, Some(0), false, None, &r, EDS3_NONE, 9, false);
-    let b = pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9, false);
-    let c = pre_rast_key(1, Some(32), false, None, &r, EDS3_NONE, 9, false);
+    let a = pre_rast_key(1, Some(0), false, None, &r, EDS3_NONE, 9);
+    let b = pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9);
+    let c = pre_rast_key(1, Some(32), false, None, &r, EDS3_NONE, 9);
     assert_eq!(a, b);
     assert_eq!(c.stage0_subgroup, Some(32));
     assert_ne!(b, c);
@@ -624,7 +626,7 @@ fn pre_rast_key_normalizes_zero_subgroup() {
 fn pre_rast_key_eds3_strips_dynamic_rasterizer_state() {
     let solid = RasterizerDesc { fill_mode: 3, depth_clip_enable: 1, ..Default::default() };
     let wire = RasterizerDesc { fill_mode: 2, depth_clip_enable: 0, ..Default::default() };
-    let key = |r: &RasterizerDesc, e| pre_rast_key(1, None, false, None, r, e, 9, false);
+    let key = |r: &RasterizerDesc, e| pre_rast_key(1, None, false, None, r, e, 9);
 
     assert_ne!(key(&solid, EDS3_NONE), key(&wire, EDS3_NONE));
     assert_eq!(key(&solid, EDS3_ALL), key(&wire, EDS3_ALL));
@@ -647,10 +649,10 @@ fn frag_shader_key_without_sample_shading_ignores_ms_and_dsv() {
     b.sample_desc.count = 4;
     b.sample_mask = 0x5;
     b.blend.alpha_to_coverage_enable = 1;
-    let ka = frag_shader_key(&a, 7, false);
-    assert_eq!(ka, frag_shader_key(&b, 7, false));
+    let ka = frag_shader_key(&a, 7);
+    assert_eq!(ka, frag_shader_key(&b, 7));
     assert_eq!(ka.ms, None);
-    assert_ne!(ka, frag_shader_key(&a, 8, false));
+    assert_ne!(ka, frag_shader_key(&a, 8));
 }
 
 #[test]
@@ -664,20 +666,20 @@ fn frag_shader_key_with_sample_shading_keys_ms_but_not_dsv() {
         let a = ps_desc(bytes.clone());
         let mut dsv = a.clone();
         dsv.dsv_format = DxgiFormat::D32_FLOAT;
-        assert_eq!(frag_shader_key(&a, 7, false), frag_shader_key(&dsv, 7, false));
-        assert!(frag_shader_key(&a, 7, false).ms.is_some());
+        assert_eq!(frag_shader_key(&a, 7), frag_shader_key(&dsv, 7));
+        assert!(frag_shader_key(&a, 7).ms.is_some());
 
         let mut count = a.clone();
         count.sample_desc.count = 4;
-        assert_ne!(frag_shader_key(&a, 7, false), frag_shader_key(&count, 7, false));
+        assert_ne!(frag_shader_key(&a, 7), frag_shader_key(&count, 7));
 
         let mut mask = count.clone();
         mask.sample_mask = 0x3;
-        assert_ne!(frag_shader_key(&count, 7, false), frag_shader_key(&mask, 7, false));
+        assert_ne!(frag_shader_key(&count, 7), frag_shader_key(&mask, 7));
 
         let mut a2c = a.clone();
         a2c.blend.alpha_to_coverage_enable = 1;
-        assert_ne!(frag_shader_key(&a, 7, false), frag_shader_key(&a2c, 7, false));
+        assert_ne!(frag_shader_key(&a, 7), frag_shader_key(&a2c, 7));
     }
 }
 
@@ -685,10 +687,10 @@ fn frag_shader_key_with_sample_shading_keys_ms_but_not_dsv() {
 fn frag_shader_key_normalizes_subgroup_and_no_ps() {
     let mut d = ps_desc(plain_ps_bytes());
     d.ps.as_mut().unwrap().required_subgroup_size = Some(0);
-    assert_eq!(frag_shader_key(&d, 1, false).ps_subgroup, None);
+    assert_eq!(frag_shader_key(&d, 1).ps_subgroup, None);
     d.ps.as_mut().unwrap().required_subgroup_size = Some(64);
-    assert_eq!(frag_shader_key(&d, 1, false).ps_subgroup, Some(64));
-    let none = frag_shader_key(&base_desc(), 1, false);
+    assert_eq!(frag_shader_key(&d, 1).ps_subgroup, Some(64));
+    let none = frag_shader_key(&base_desc(), 1);
     assert_eq!((none.ps_hash, none.ps_subgroup, none.ms), (None, None, None));
 }
 
@@ -729,8 +731,8 @@ fn frag_out_key_ignores_state_above_num_rts() {
     let mut a_indep = a.clone();
     a_indep.blend.independent_blend_enable = 1;
     a_indep.blend.render_target[1] = rt_blend();
-    assert_eq!(frag_out_key(&a_indep, false), frag_out_key(&b, false));
-    let k = frag_out_key(&b, false);
+    assert_eq!(frag_out_key(&a_indep), frag_out_key(&b));
+    let k = frag_out_key(&b);
     assert_eq!(k.num_rts, 2);
     assert_eq!(k.color_formats[2], DxgiFormat::UNKNOWN);
     assert_eq!(k.blend.render_target[2], RenderTargetBlendDesc::default());
@@ -742,16 +744,16 @@ fn frag_out_key_non_independent_blend_expands_rt0() {
     let mut garbage = a.clone();
     garbage.blend.render_target[1].src_blend = 9;
     garbage.blend.render_target[2].blend_enable = 0;
-    assert_eq!(frag_out_key(&a, false), frag_out_key(&garbage, false));
+    assert_eq!(frag_out_key(&a), frag_out_key(&garbage));
 
     let mut indep = a.clone();
     indep.blend.independent_blend_enable = 1;
     indep.blend.render_target[1] = rt_blend();
     indep.blend.render_target[2] = rt_blend();
-    assert_eq!(frag_out_key(&a, false), frag_out_key(&indep, false));
+    assert_eq!(frag_out_key(&a), frag_out_key(&indep));
 
     indep.blend.render_target[2].dest_blend = 2;
-    assert_ne!(frag_out_key(&a, false), frag_out_key(&indep, false));
+    assert_ne!(frag_out_key(&a), frag_out_key(&indep));
 }
 
 #[test]
@@ -765,18 +767,18 @@ fn frag_out_key_blend_factors_ignored_when_disabled_and_write_mask_masked() {
     b.blend.render_target[0].src_blend_alpha = 4;
     b.blend.render_target[0].dest_blend_alpha = 7;
     b.blend.render_target[0].blend_op_alpha = 3;
-    assert_eq!(frag_out_key(&a, false), frag_out_key(&b, false));
+    assert_eq!(frag_out_key(&a), frag_out_key(&b));
 
     let mut enabled = a.clone();
     enabled.blend.render_target[0].blend_enable = 7;
-    assert_eq!(frag_out_key(&enabled, false).blend.render_target[0].blend_enable, 1);
-    assert_ne!(frag_out_key(&a, false), frag_out_key(&enabled, false));
+    assert_eq!(frag_out_key(&enabled).blend.render_target[0].blend_enable, 1);
+    assert_ne!(frag_out_key(&a), frag_out_key(&enabled));
 
     let mut hi = out_desc(1);
     hi.blend.render_target[0].render_target_write_mask = 0xFF;
-    assert_eq!(frag_out_key(&hi, false), frag_out_key(&out_desc(1), false));
+    assert_eq!(frag_out_key(&hi), frag_out_key(&out_desc(1)));
     hi.blend.render_target[0].render_target_write_mask = 0xA;
-    assert_ne!(frag_out_key(&hi, false), frag_out_key(&out_desc(1), false));
+    assert_ne!(frag_out_key(&hi), frag_out_key(&out_desc(1)));
 }
 
 #[test]
@@ -786,15 +788,15 @@ fn frag_out_key_logic_op_only_counts_when_enabled_on_rt0() {
     disabled.blend.render_target[0].logic_op = 6;
     disabled.blend.render_target[1].logic_op_enable = 1;
     disabled.blend.render_target[1].logic_op = 3;
-    assert_eq!(frag_out_key(&a, false), frag_out_key(&disabled, false));
+    assert_eq!(frag_out_key(&a), frag_out_key(&disabled));
 
     let mut on = a.clone();
     on.blend.render_target[0].logic_op_enable = 1;
     on.blend.render_target[0].logic_op = 6;
-    assert_ne!(frag_out_key(&a, false), frag_out_key(&on, false));
+    assert_ne!(frag_out_key(&a), frag_out_key(&on));
     let mut on_other = on.clone();
     on_other.blend.render_target[0].logic_op = 7;
-    assert_ne!(frag_out_key(&on, false), frag_out_key(&on_other, false));
+    assert_ne!(frag_out_key(&on), frag_out_key(&on_other));
 }
 
 #[test]
@@ -802,23 +804,23 @@ fn frag_out_key_dsv_ms_and_a2c() {
     let a = out_desc(1);
     let mut invalid_dsv = a.clone();
     invalid_dsv.dsv_format = DxgiFormat::R8G8B8A8_UNORM;
-    assert_eq!(frag_out_key(&a, false), frag_out_key(&invalid_dsv, false));
+    assert_eq!(frag_out_key(&a), frag_out_key(&invalid_dsv));
     let mut dsv = a.clone();
     dsv.dsv_format = DxgiFormat::D32_FLOAT;
-    assert_eq!(frag_out_key(&dsv, false).dsv_format, DxgiFormat::D32_FLOAT);
-    assert_ne!(frag_out_key(&a, false), frag_out_key(&dsv, false));
+    assert_eq!(frag_out_key(&dsv).dsv_format, DxgiFormat::D32_FLOAT);
+    assert_ne!(frag_out_key(&a), frag_out_key(&dsv));
 
     let mut a2c = a.clone();
     a2c.blend.alpha_to_coverage_enable = 1;
-    assert!(frag_out_key(&a2c, false).ms.alpha_to_coverage);
-    assert_eq!(frag_out_key(&a2c, false).blend.alpha_to_coverage_enable, 0);
-    assert_ne!(frag_out_key(&a, false), frag_out_key(&a2c, false));
+    assert!(frag_out_key(&a2c).ms.alpha_to_coverage);
+    assert_eq!(frag_out_key(&a2c).blend.alpha_to_coverage_enable, 0);
+    assert_ne!(frag_out_key(&a), frag_out_key(&a2c));
 
     let mut ms = a.clone();
     ms.sample_desc.count = 4;
     ms.sample_mask = 0xFFFF_FFF3;
-    assert_eq!(frag_out_key(&ms, false).ms.sample_mask, 0x3);
-    assert_ne!(frag_out_key(&a, false), frag_out_key(&ms, false));
+    assert_eq!(frag_out_key(&ms).ms.sample_mask, 0x3);
+    assert_ne!(frag_out_key(&a), frag_out_key(&ms));
 }
 
 #[test]

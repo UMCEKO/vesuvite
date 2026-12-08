@@ -211,6 +211,7 @@ struct Meter {
     underruns: u32,
     max_gap: Duration,
     last_pass: Option<Instant>,
+    primed: bool,
 }
 
 impl Meter {
@@ -226,6 +227,7 @@ impl Meter {
             underruns: 0,
             max_gap: Duration::ZERO,
             last_pass: None,
+            primed: false,
         }
     }
 
@@ -237,9 +239,14 @@ impl Meter {
         self.clipped += u64::from(stats.clipped);
         self.non_finite += u64::from(stats.non_finite);
         if let Some(queued) = timing.queued_frames {
-            self.min_queued = Some(self.min_queued.map_or(queued, |m| m.min(queued)));
-            if queued < timing.pass_frames {
-                self.underruns += 1;
+            if queued >= timing.pass_frames {
+                self.primed = true;
+            }
+            if self.primed {
+                self.min_queued = Some(self.min_queued.map_or(queued, |m| m.min(queued)));
+                if queued < timing.pass_frames {
+                    self.underruns += 1;
+                }
             }
         }
         if let Some(prev) = self.last_pass.replace(timing.at) {
@@ -249,8 +256,10 @@ impl Meter {
             return None;
         }
         let last_pass = self.last_pass;
+        let primed = self.primed;
         let mut window = std::mem::take(self);
         self.last_pass = last_pass;
+        self.primed = primed;
         window.last_pass = None;
         Some(window)
     }
@@ -564,6 +573,7 @@ mod tests {
         for n in 0..METER_WINDOW_PASSES {
             let ms = u64::from(n) * 10 + if n >= 100 { 25 } else { 0 };
             let queued = match n {
+                0 => Some(0),
                 50 => Some(100),
                 120 => Some(0),
                 _ => Some(3000),

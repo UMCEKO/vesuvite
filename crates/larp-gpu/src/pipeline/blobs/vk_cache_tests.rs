@@ -589,8 +589,12 @@ fn warmed_name_still_compiles_when_unless_on_disk_is_disabled() {
 }
 
 #[cfg(target_os = "linux")]
+static MADE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "linux")]
 #[test]
 fn note_key_warmed_in_records_key_and_fingerprint_without_counting_made() {
+    let _guard = MADE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state = RwLock::new(WarmedNames::default());
     let key = format!("l5_note_in_key_{}", std::process::id());
     let before = MADE.load(Relaxed);
@@ -598,7 +602,7 @@ fn note_key_warmed_in_records_key_and_fingerprint_without_counting_made() {
     let names = state.read().unwrap();
     assert_eq!(names.trusted.get(&key), Some(&Some(FP_A)));
     drop(names);
-    assert!(MADE.load(Relaxed) >= before);
+    assert_eq!(MADE.load(Relaxed), before);
     unflushed().remove(&key);
 }
 
@@ -624,7 +628,8 @@ fn compile_through_lookup_pipeline_times_driver_and_leaves_name_unwarmed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn count_warm_compiled_increments_made() {
+    let _guard = MADE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let before = MADE.load(Relaxed);
     linux_count_warm_compiled();
-    assert!(MADE.load(Relaxed) > before);
+    assert_eq!(MADE.load(Relaxed), before + 1);
 }
