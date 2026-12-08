@@ -181,41 +181,17 @@ fn set0_binding_counts_follow_abi_binding_numbers() {
 }
 
 #[test]
-fn region_binds_map_frame_index_to_region() {
-    assert_eq!(&*region_binds(1), &[Set0Bind::Region(0)]);
-    assert_eq!(
-        &*region_binds(3),
-        &[
-            Set0Bind::Region(0),
-            Set0Bind::Region(1),
-            Set0Bind::Region(2)
-        ]
-    );
-}
-
-#[test]
-fn descbuf_memory_prefers_rebar_and_host_only_skips_device_local() {
-    use super::descbuf::descbuf_memory_type;
-    use vk::MemoryPropertyFlags as F;
-    let mut props = vk::PhysicalDeviceMemoryProperties {
-        memory_type_count: 5,
-        ..Default::default()
-    };
-    let types = [
-        F::DEVICE_LOCAL,
-        F::HOST_VISIBLE | F::HOST_COHERENT,
-        F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED,
-        F::empty(),
-        F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
-    ];
-    for (slot, flags) in props.memory_types.iter_mut().zip(types) {
-        slot.property_flags = flags;
+fn set0_mode_descbuf_is_one_region_with_full_host_latency() {
+    for fl in 1..=3u32 {
+        let db = Set0Mode::select(true);
+        assert_eq!(db, Set0Mode::DescBufPersistent);
+        assert_eq!(db.physical_request(fl), 1);
+        assert_eq!(db.host_frames(fl, 1), fl);
+        let classic = Set0Mode::select(false);
+        assert_eq!(classic, Set0Mode::Classic);
+        assert_eq!(classic.physical_request(fl), fl);
+        assert_eq!(classic.host_frames(fl, fl.min(2)), fl.min(2));
     }
-    assert_eq!(descbuf_memory_type(&props, 0b11111, false).unwrap(), 4);
-    assert_eq!(descbuf_memory_type(&props, 0b11111, true).unwrap(), 1);
-    assert_eq!(descbuf_memory_type(&props, 0b00110, false).unwrap(), 1);
-    assert_eq!(descbuf_memory_type(&props, 0b00100, true).unwrap(), 2);
-    assert!(descbuf_memory_type(&props, 0b10001, true).is_err());
 }
 
 #[test]
@@ -767,16 +743,33 @@ fn stripe_mask_lowest_is_first_locked_stripe() {
 }
 
 mod sink {
+    use super::super::chunks::{CHUNK_BYTES, DEFAULT_GAP_CHUNKS};
     use super::super::descbuf::{DescBufSet0, DescBytes, EncodedBatch, EncodedWrite};
     use super::super::geometry::Set0Geometry;
     use super::super::raw::WRITE_CHUNK;
     use super::super::ring::FrameRing;
     use super::*;
+    use std::ops::Range;
+    use std::sync::atomic::AtomicBool;
 
-    const REGIONS: u32 = 3;
+    const TEAR_DESC: usize = 32;
+    const TEAR_SLOTS: u32 = 256;
+    const TEAR_PATTERNS: [u8; 2] = [0xAA, 0x55];
 
     fn geom() -> Set0Geometry {
         Set0Geometry::new([0, 64, 128, 192, 256, 320, 384], [8; 7], [8; 7], 448, 0x40)
+    }
+
+    fn tear_geom() -> Set0Geometry {
+        let span = TEAR_DESC as u64 * u64::from(TEAR_SLOTS);
+        let offsets = std::array::from_fn(|b| b as u64 * span);
+        Set0Geometry::new(
+            offsets,
+            [TEAR_DESC as u64; SET0_BINDING_COUNT],
+            [TEAR_SLOTS; SET0_BINDING_COUNT],
+            SET0_BINDING_COUNT as u64 * span,
+            0x40,
+        )
     }
 
     fn enc(binding: u32, elem: u32, tag: u8) -> EncodedWrite {
@@ -796,51 +789,83 @@ mod sink {
         }
     }
 
+    // Mirrors Set0Uploader: snapshot under all stripes, then apply the staged runs to `gpu` unlocked.
+    fn drain(
+        db: &DescBufSet0,
+        stripes: &[StripeLock; SLOT_STRIPE_COUNT],
+        gpu: &mut [u8],
+    ) -> (Vec<Range<usize>>, Vec<u8>) {
+        let mut runs = Vec::new();
+        let mut staged = Vec::new();
+        with_all_slot_stripes(stripes, || {
+            let total = db.dirty().peek_runs(DEFAULT_GAP_CHUNKS, &mut runs);
+            db.dirty().clear_all();
+            staged.resize(total, 0);
+            assert_eq!(db.stage_runs(&runs, staged.as_mut_ptr()), total);
+        });
+        let mut off = 0;
+        for r in &runs {
+            gpu[r.clone()].copy_from_slice(&staged[off..off + r.len()]);
+            off += r.len();
+        }
+        (runs, staged)
+    }
+
+    fn assert_untorn(g: &Set0Geometry, base: usize, bytes: &[u8], what: &str) {
+        for b in 0..SET0_BINDING_COUNT as u32 {
+            for e in 0..TEAR_SLOTS {
+                let r = g.slot_range(b, e, 1).unwrap();
+                if r.start < base || r.end > base + bytes.len() {
+                    continue;
+                }
+                let d = &bytes[r.start - base..r.end - base];
+                assert!(
+                    matches!(d[0], 0x00 | 0xAA | 0x55) && d.iter().all(|&x| x == d[0]),
+                    "{what}: torn descriptor at binding {b} elem {e}: {d:02x?}"
+                );
+            }
+        }
+    }
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     struct Fixture {
-        mapped: Vec<u8>,
         db: DescBufSet0,
         ring: FrameRing,
         stripes: Box<[StripeLock; SLOT_STRIPE_COUNT]>,
+        gpu: Vec<u8>,
     }
 
     impl Fixture {
-        fn new() -> Box<Self> {
+        fn new() -> Self {
             let g = geom();
-            let mut mapped = vec![0u8; g.stride as usize * REGIONS as usize];
-            // SAFETY: `mapped` is a heap buffer owned by the boxed fixture and outlives `db`.
-            let db = unsafe { DescBufSet0::for_test(g, REGIONS, mapped.as_mut_ptr()) };
-            Box::new(Self {
-                mapped,
-                db,
-                ring: FrameRing::new(REGIONS as usize, [8; SET0_BINDING_COUNT]),
+            Self {
+                gpu: vec![0; g.stride as usize],
+                db: DescBufSet0::for_test(g),
+                ring: FrameRing::new(1, [0; SET0_BINDING_COUNT]),
                 stripes: make_slot_stripes(),
-            })
+            }
         }
 
         fn sink(&self) -> Set0Sink<'_> {
             Set0Sink {
-                ring: Some((&self.ring, self.ring.current())),
+                ring: None,
                 counters: &self.stripes[0],
             }
         }
 
-        fn region(&self, region: u32) -> &[u8] {
-            let base = self.db.geom().region_offset(region) as usize;
-            &self.mapped[base..base + self.db.geom().layout_size as usize]
+        fn drain(&mut self) -> usize {
+            drain(&self.db, &self.stripes, &mut self.gpu).1.len()
         }
 
         fn telemetry(&self) -> Set0Telemetry {
             Set0Telemetry::gather(&self.stripes[..], &self.ring, self.db.cache_stats())
-        }
-
-        fn sync_all(&mut self) {
-            let Self { db, ring, .. } = self;
-            for target in 0..REGIONS as usize {
-                let out = ring.commit_sync(target, |_, to, runs, scratch| {
-                    db.replay_runs(to as u32, runs, scratch)
-                });
-                assert_ne!(out, super::super::ring::SyncOutcome::Retry);
-            }
         }
     }
 
@@ -848,51 +873,109 @@ mod sink {
     fn descbuf_sink_elides_identical_writes_and_marks_only_changes() {
         let mut fx = Fixture::new();
         let b = BIND_STORAGE_BUFFER;
-        fx.sink().commit_encoded(&fx.db, 0, &[enc(b, 1, 7), enc(b, 2, 9)]);
-        assert!(fx.ring.needs_sync(1) && fx.ring.needs_sync(2));
-        fx.sync_all();
-        assert!(!fx.ring.needs_sync(1) && !fx.ring.needs_sync(2));
-        assert_eq!(fx.region(1), fx.region(0));
-        assert_eq!(fx.region(2), fx.region(0));
+        fx.sink()
+            .commit_encoded(&fx.db, &[enc(b, 1, 7), enc(b, 2, 9)]);
+        assert!(fx.db.dirty().any());
+        assert!(fx.drain() > 0);
+        assert_eq!(fx.gpu, fx.db.shadow_bytes());
 
-        fx.sink().commit_encoded(&fx.db, 0, &[enc(b, 1, 7), enc(b, 2, 9)]);
-        assert!(
-            !fx.ring.needs_sync(1) && !fx.ring.needs_sync(2),
-            "elided writes must not dirty other frames"
-        );
-        fx.sink().copy_encoded(&fx.db, 0, &[copy(b, 1, 1, 1), copy(b, 1, 3, 0)]);
-        assert!(!fx.ring.needs_sync(1));
+        fx.sink().commit_encoded(&fx.db, &[enc(b, 1, 7), enc(b, 2, 9)]);
+        fx.sink().copy_encoded(&fx.db, &[copy(b, 1, 1, 1), copy(b, 1, 3, 0)]);
+        assert!(!fx.db.dirty().any(), "elided writes must not dirty set0");
+        assert_eq!(fx.drain(), 0);
 
-        fx.sink().commit_encoded(&fx.db, 0, &[enc(b, 1, 7), enc(b, 2, 4)]);
-        fx.sink().copy_encoded(&fx.db, 0, &[copy(b, 1, 5, 2)]);
-        assert!(fx.ring.needs_sync(1) && fx.ring.needs_sync(2));
-        fx.sync_all();
-        assert_eq!(fx.region(1), fx.region(0));
+        fx.sink().commit_encoded(&fx.db, &[enc(b, 1, 7), enc(b, 2, 4)]);
+        fx.sink().copy_encoded(&fx.db, &[copy(b, 1, 5, 2)]);
+        assert!(fx.db.dirty().any());
+        assert!(fx.drain() > 0);
+        assert_eq!(fx.gpu, fx.db.shadow_bytes());
+        let slot = |e| fx.db.geom().slot_range(b, e, 1).unwrap();
+        assert_eq!(&fx.gpu[slot(5)], &[7; 8]);
+        assert_eq!(&fx.gpu[slot(6)], &[4; 8]);
 
         let t = fx.telemetry();
         assert_eq!(t.requested, 2 + 2 + 1 + 2 + 2);
         assert_eq!(t.written, 2 + 1 + 2);
         assert_eq!(t.requested, t.written + t.elided);
-        assert_eq!(t.replayed, 2 * (2 + 1 + 2));
-        assert!(t.replayed_bytes > 0 && t.replay_bursts > 0);
-        assert_eq!(t.frame_stats(), (t.requested, t.replayed, 0, 0));
-        assert_eq!(t.frame_stats().0, t.requested);
+        assert_eq!(t.frame_stats(), (t.requested, 0, 0, 0));
+    }
+
+    #[test]
+    fn concurrent_striped_writers_never_tear_staged_or_uploaded_descriptors() {
+        let g = tear_geom();
+        assert_eq!(CHUNK_BYTES % TEAR_DESC, 0, "descriptors must not straddle dirty chunks");
+        let db = DescBufSet0::for_test(g);
+        let stripes = make_slot_stripes();
+        let mut gpu = vec![0u8; g.stride as usize];
+        db.mark_all_dirty();
+        let stop = AtomicBool::new(false);
+        let mut staged_bytes = 0usize;
+        std::thread::scope(|s| {
+            let _stop = StopOnDrop(&stop);
+            for t in 0..8u32 {
+                let (db, stripes, stop) = (&db, &*stripes, &stop);
+                s.spawn(move || {
+                    let mut i = 0u32;
+                    while i < 256 || !stop.load(Ordering::Acquire) {
+                        let binding = (t + i) % SET0_BINDING_COUNT as u32;
+                        let elem = (t * 37 + i * 11) % TEAR_SLOTS;
+                        let mut m = StripeMask::default();
+                        m.insert_range(elem, 1);
+                        if i % 5 == 4 {
+                            let dst = (elem + 1 + t) % TEAR_SLOTS;
+                            m.insert_range(dst, 1);
+                            let c = copy(binding, elem, dst, 1);
+                            with_slot_stripes(stripes, m, || db.copy_checked(&c));
+                        } else {
+                            let tag = TEAR_PATTERNS[((i + t) % 2) as usize];
+                            let w = EncodedWrite {
+                                binding,
+                                elem,
+                                bytes: DescBytes::from_slice(&[tag; TEAR_DESC]),
+                            };
+                            with_slot_stripes(stripes, m, || db.commit(&w));
+                        }
+                        i += 1;
+                    }
+                });
+            }
+            for _ in 0..400 {
+                let (runs, staged) = drain(&db, &stripes, &mut gpu);
+                let mut off = 0;
+                for r in &runs {
+                    assert_untorn(&g, r.start, &staged[off..off + r.len()], "staged run");
+                    off += r.len();
+                }
+                assert_untorn(&g, 0, &gpu, "simulated GPU buffer");
+                staged_bytes += staged.len();
+            }
+        });
+        drain(&db, &stripes, &mut gpu);
+        assert!(!db.dirty().any());
+        assert_untorn(&g, 0, &gpu, "quiesced GPU buffer");
+        assert_eq!(gpu, db.shadow_bytes(), "quiesced drain must match the shadow");
+        assert!(staged_bytes > 0);
+        assert!(gpu.contains(&0xAA) && gpu.contains(&0x55));
     }
 
     #[test]
     fn classic_sink_counts_every_descriptor_as_written() {
-        let fx = Fixture::new();
+        let ring = FrameRing::new(3, [8; SET0_BINDING_COUNT]);
+        let stripes = make_slot_stripes();
+        let sink = Set0Sink {
+            ring: Some((&ring, ring.current())),
+            counters: &stripes[0],
+        };
         let image = Set0Src::Image {
             view: vk::ImageView::null(),
             image_id: None,
         };
         let writes = [set0_write(BIND_SAMPLED_IMAGE, 3, image); 3];
-        fx.sink()
-            .note_classic(&writes, &[copy(BIND_SAMPLER_HEAP, 0, 4, 3)]);
-        let t = fx.telemetry();
+        sink.note_classic(&writes, &[copy(BIND_SAMPLER_HEAP, 0, 4, 3)]);
+        let t = Set0Telemetry::gather(&stripes[..], &ring, (0, 0, 0, 0));
         assert_eq!((t.requested, t.written, t.elided), (6, 6, 0));
-        assert!(fx.ring.needs_sync(1) && fx.ring.needs_sync(2));
-        assert!(!fx.ring.needs_sync(0));
+        assert!(ring.needs_sync(1) && ring.needs_sync(2));
+        assert!(!ring.needs_sync(0));
     }
 
     #[test]

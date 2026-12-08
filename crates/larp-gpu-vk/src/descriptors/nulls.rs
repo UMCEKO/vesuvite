@@ -68,9 +68,9 @@ impl DescriptorManager {
     // Init-only: bypasses the ring and the stripe counters, so every frame slot starts clean.
     fn init_write(&self, bind: Set0Bind, writes: &[Set0Write]) {
         match (self.descbuf.as_ref(), bind) {
-            (Some(db), Set0Bind::Region(region)) => {
+            (Some(db), Set0Bind::Region(0)) => {
                 for w in writes {
-                    db.commit(&db.prepare(&self.device, w), u32::from(region));
+                    db.commit(&db.prepare(&self.device, w));
                 }
             }
             (None, Set0Bind::Set(set)) => apply_classic(&self.device, set, writes, &[]),
@@ -86,7 +86,8 @@ impl DescriptorManager {
         match self.descbuf.as_ref() {
             Some(db) => {
                 self.init_set0_defaults(Set0Bind::Region(0), fallback);
-                db.fill_regions_from_shadow();
+                // The GPU buffer starts uninitialized, so the first upload must carry the whole layout.
+                db.mark_all_dirty();
             }
             None => {
                 for &bind in self.set0_binds.iter() {

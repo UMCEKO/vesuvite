@@ -9,13 +9,14 @@ use larp_gpu_abi::{
     BIND_STORAGE_TEXEL, BIND_TLAS, BIND_UNIFORM_TEXEL, BackendError, BackendResult, BufferId,
     BufferSrvDesc, BufferUavDesc, CbvDesc, ComponentMapping, DescHeapHandle, DescHeapInfo,
     DescHeapKind, DxgiFormat, FenceHandle, ImageId, ImageSrvDesc, ImageUavDesc, MAX_SAMPLER_SLOTS,
-    MAX_VIEW_SLOTS_PORTABLE, MemoryKind, MemoryPool, PUSH_CONSTANTS_SIZE, ResourceDesc,
+    MAX_VIEW_SLOTS_PORTABLE, MemoryKind, MemoryPool, PUSH_CONSTANTS_SIZE, QueueKind, ResourceDesc,
     SampleDesc, SamplerDesc, StaticSamplerDesc,
 };
 
 use super::device::VkDevice;
 use super::resource::{ResourceStore, dxgi_to_vk_format, is_depth_dxgi, vk_format_aspect};
 
+pub(crate) mod chunks;
 mod copies;
 mod descbuf;
 mod dirty;
@@ -26,7 +27,11 @@ mod nulls;
 mod raw;
 mod ring;
 mod setup;
+pub(crate) mod staging;
+pub(crate) mod upload;
 mod writes;
+#[cfg(test)]
+mod chunks_tests;
 #[cfg(test)]
 mod descbuf_tests;
 #[cfg(test)]
@@ -36,13 +41,20 @@ mod layout_tests;
 #[cfg(test)]
 mod ring_tests;
 #[cfg(test)]
+mod staging_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod upload_tests;
+
+pub use upload::Set0UploadStats;
 
 use helpers::*;
 pub use helpers::resolve_cbv_range;
 use descbuf::{DescBufSet0, EncodedWrite};
 use raw::{Set0Copy, Set0Src, Set0Write, apply_classic};
 use ring::FrameRing;
+use upload::Set0Uploader;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StaticSamplerSet {
@@ -235,6 +247,8 @@ fn make_slot_stripes() -> Box<[StripeLock; SLOT_STRIPE_COUNT]> {
 struct StripeMask(u128);
 
 impl StripeMask {
+    const ALL: Self = Self(u128::MAX);
+
     #[inline]
     fn insert_range(&mut self, start: u32, count: u32) {
         if count == 0 {
@@ -297,6 +311,11 @@ fn with_slot_stripes<R>(
     out
 }
 
+// Excludes every shadow writer: all stripes are taken in ascending order, like any partial stripe set.
+fn with_all_slot_stripes<R>(stripes: &[StripeLock; SLOT_STRIPE_COUNT], f: impl FnOnce() -> R) -> R {
+    with_slot_stripes(stripes, StripeMask::ALL, f)
+}
+
 fn with_striped_tlas_lock<R>(
     tlas_needs_serial: bool,
     tlas_gate: &RwLock<()>,
@@ -326,7 +345,7 @@ fn copy_range_has_tlas(
     tlas_needs_serial && (src_slot < tlas_slots || dst_slot < tlas_slots)
 }
 
-// Ring-mode dirty marking plus the hot counters of the lowest locked stripe.
+// Classic frame-ring dirty marking plus the hot counters of the lowest locked stripe.
 struct Set0Sink<'a> {
     ring: Option<(&'a FrameRing, usize)>,
     counters: &'a StripeLock,
@@ -340,25 +359,18 @@ impl Set0Sink<'_> {
         }
     }
 
-    fn commit_encoded(&self, db: &DescBufSet0, region: u32, writes: &[EncodedWrite]) {
-        let mut written = 0u64;
-        for w in writes {
-            if db.commit(w, region) {
-                written += 1;
-                self.mark(w.binding, w.elem, 1);
-            }
-        }
+    fn commit_encoded(&self, db: &DescBufSet0, writes: &[EncodedWrite]) {
+        let written = writes.iter().filter(|w| db.commit(w)).count() as u64;
         self.counters.record(writes.len() as u64, written);
     }
 
-    fn copy_encoded(&self, db: &DescBufSet0, region: u32, copies: &[Set0Copy]) {
+    fn copy_encoded(&self, db: &DescBufSet0, copies: &[Set0Copy]) {
         let mut requested = 0u64;
         let mut written = 0u64;
         for c in copies {
             requested += u64::from(c.count);
-            if db.copy_checked(c, region) {
+            if db.copy_checked(c) {
                 written += u64::from(c.count);
-                self.mark(c.binding, c.dst_elem, c.count);
             }
         }
         self.counters.record(requested, written);
@@ -395,8 +407,8 @@ impl Set0UpdateCtx<'_> {
     fn write(&self, writes: Set0Writes<'_>) {
         match (self.descbuf, self.bind, writes) {
             (_, _, Set0Writes::Classic([]) | Set0Writes::Encoded([])) => {}
-            (Some(db), Set0Bind::Region(region), Set0Writes::Encoded(ews)) => {
-                self.sink.commit_encoded(db, u32::from(region), ews);
+            (Some(db), Set0Bind::Region(0), Set0Writes::Encoded(ews)) => {
+                self.sink.commit_encoded(db, ews);
             }
             (None, Set0Bind::Set(set), Set0Writes::Classic(ws)) => {
                 apply_classic(self.device, set, ws, &[]);
@@ -414,8 +426,8 @@ impl Set0UpdateCtx<'_> {
             return;
         }
         match (self.descbuf, self.bind) {
-            (Some(db), Set0Bind::Region(region)) => {
-                self.sink.copy_encoded(db, u32::from(region), copies);
+            (Some(db), Set0Bind::Region(0)) => {
+                self.sink.copy_encoded(db, copies);
             }
             (None, Set0Bind::Set(set)) => {
                 apply_classic(self.device, set, &[], copies);
@@ -497,6 +509,7 @@ pub struct DescriptorManager {
     set0_pool: vk::DescriptorPool,
     set0_binds: Box<[Set0Bind]>,
     descbuf: Option<DescBufSet0>,
+    set0_uploader: Option<Set0Uploader>,
     host_frames: u32,
     sync_waits: AtomicU64,
     sync_replay_calls: AtomicU64,
@@ -520,6 +533,42 @@ pub struct DescriptorManager {
 }
 
 impl DescriptorManager {
+    pub(crate) fn with_all_stripes<R>(&self, f: impl FnOnce() -> R) -> R {
+        with_all_slot_stripes(&self.slot_stripes, f)
+    }
+
+    // Records the dirty set0 chunks into an upload that the caller must submit ahead of `queue`'s work.
+    pub(crate) fn begin_set0_upload(
+        &self,
+        queue: QueueKind,
+    ) -> BackendResult<Option<upload::Set0Upload<'_>>> {
+        let (Some(db), Some(uploader)) = (self.descbuf.as_ref(), self.set0_uploader.as_ref())
+        else {
+            return Ok(None);
+        };
+        let on_graphics =
+            std::ptr::eq(self.device.queue(queue), self.device.queue(QueueKind::Graphics));
+        debug_assert!(on_graphics, "set0 upload requested on {queue:?}, not the graphics VkQueue");
+        if !on_graphics {
+            return Err(BackendError::InvalidArgument(format!(
+                "set0 upload must run on the graphics VkQueue, got {queue:?}"
+            )));
+        }
+        uploader.begin(
+            &self.device,
+            db.buffer(),
+            db.dirty(),
+            |stage| self.with_all_stripes(stage),
+            |runs, dst| db.stage_runs(runs, dst),
+        )
+    }
+
+    pub(crate) fn set0_upload_stats(&self) -> Set0UploadStats {
+        self.set0_uploader
+            .as_ref()
+            .map_or_else(Set0UploadStats::default, Set0Uploader::stats)
+    }
+
     pub fn uses_descriptor_buffer(&self) -> bool {
         self.device.uses_descriptor_buffer()
     }
@@ -531,7 +580,7 @@ impl DescriptorManager {
     pub fn region_offset(&self, idx: u8) -> u64 {
         self.descbuf
             .as_ref()
-            .map_or(0, |db| db.geom().region_offset(u32::from(idx)))
+            .map_or(0, |db| db.region_offset(usize::from(idx)))
     }
 
     fn tlas_lookup(&self, va: u64) -> Option<(vk::AccelerationStructureKHR, u64)> {
@@ -559,6 +608,9 @@ impl Drop for DescriptorManager {
             self.device
                 .raw
                 .destroy_descriptor_set_layout(self.empty_set_layout, None);
+            if let Some(uploader) = self.set0_uploader.as_mut() {
+                uploader.destroy(&self.device);
+            }
             if let Some(db) = self.descbuf.as_mut() {
                 db.destroy(&self.device);
             }

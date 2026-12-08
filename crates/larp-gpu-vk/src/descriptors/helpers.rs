@@ -419,31 +419,30 @@ pub(super) fn requested_frame_set_count(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Set0Mode {
     Classic,
-    DescBufRing,
     DescBufPersistent,
 }
 
 impl Set0Mode {
-    pub(super) fn select(descriptor_buffer: bool, ring_env: Option<&str>) -> Self {
-        match (descriptor_buffer, crate::device::parse_desc_buffer_env(ring_env)) {
-            (false, _) => Self::Classic,
-            (true, true) => Self::DescBufRing,
-            (true, false) => Self::DescBufPersistent,
+    pub(super) fn select(descriptor_buffer: bool) -> Self {
+        if descriptor_buffer {
+            Self::DescBufPersistent
+        } else {
+            Self::Classic
         }
     }
 
     pub(super) fn physical_request(self, logical_frames: u32) -> u32 {
         match self {
             Self::DescBufPersistent => 1,
-            Self::Classic | Self::DescBufRing => logical_frames,
+            Self::Classic => logical_frames,
         }
     }
 
-    // Classic sets and ring regions bound host latency to FL <= physical - 1; one persistent region does not.
+    // Classic sets bound host latency to FL <= physical - 1; the GPU-ordered descriptor buffer does not.
     pub(super) fn host_frames(self, logical_frames: u32, physical: u32) -> u32 {
         match self {
             Self::DescBufPersistent => logical_frames,
-            Self::Classic | Self::DescBufRing => physical,
+            Self::Classic => physical,
         }
     }
 }
@@ -478,12 +477,6 @@ pub(super) fn set0_binding_counts(
     counts[BIND_SAMPLER_HEAP as usize] = sampler_slots;
     counts[BIND_TLAS as usize] = tlas_count;
     counts
-}
-
-pub(super) fn region_binds(regions: u32) -> Box<[Set0Bind]> {
-    (0..regions)
-        .map(|r| Set0Bind::Region(u8::try_from(r).expect("set0 region index fits u8")))
-        .collect()
 }
 
 pub(super) fn run_copy(

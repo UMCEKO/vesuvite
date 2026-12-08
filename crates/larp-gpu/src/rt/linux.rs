@@ -574,6 +574,49 @@ static BLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
 static TLAS_BUILDS: AtomicU64 = AtomicU64::new(0);
 static LIVE_TLAS_BINDS: AtomicU64 = AtomicU64::new(0);
 static COPIES: AtomicU64 = AtomicU64::new(0);
+static AS_FALLBACK_BUFFERS: AtomicU64 = AtomicU64::new(0);
+static TLAS_FALLBACK_BUFFERS: AtomicU64 = AtomicU64::new(0);
+static AS_BUILD_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_as_fallback(top: bool) -> u64 {
+    if top {
+        TLAS_FALLBACK_BUFFERS.fetch_add(1, Ordering::Relaxed);
+    }
+    AS_FALLBACK_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+pub(super) fn note_as_build_skip() -> u64 {
+    AS_BUILD_SKIPS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+// Restores displaced entries only while dest still points at the failed structure.
+pub(super) fn restore_replaced_entries<T>(map: &mut BTreeMap<u64, Arc<T>>, replaced: Vec<(u64, Arc<T>, Arc<T>)>) -> usize {
+    let mut restored = 0;
+    for (dest, old, failed) in replaced.into_iter().rev() {
+        if map.get(&dest).is_some_and(|cur| Arc::ptr_eq(cur, &failed)) {
+            map.insert(dest, old);
+            restored += 1;
+        }
+    }
+    restored
+}
+
+// Removes newly created batch entries only when dest still points at the exact failed Arc.
+pub(super) fn rollback_created_entries<T>(
+    map: &mut BTreeMap<u64, Arc<T>>,
+    created: impl DoubleEndedIterator<Item = (u64, Arc<T>, bool)>,
+) -> bool {
+    let mut removed_blas = false;
+    for (dest, failed, top) in created.rev() {
+        if map.get(&dest).is_some_and(|cur| Arc::ptr_eq(cur, &failed)) {
+            map.remove(&dest);
+            if !top {
+                removed_blas = true;
+            }
+        }
+    }
+    removed_blas
+}
 
 fn bump_blas_gen() {
     BLAS_GEN.fetch_add(1, Ordering::Release);

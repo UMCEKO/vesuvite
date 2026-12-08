@@ -1,6 +1,60 @@
 use super::*;
 
 type SetPsos = [(Option<u64>, Option<u64>); 4];
+type SignalPair = (FenceHandle, u64);
+
+const INLINE_LISTS: usize = 16;
+
+fn prepend_cmd<'a>(
+    head: Option<vk::CommandBuffer>,
+    bufs: &'a [vk::CommandBuffer],
+    stack: &'a mut [vk::CommandBuffer; INLINE_LISTS],
+    heap: &'a mut Vec<vk::CommandBuffer>,
+) -> &'a [vk::CommandBuffer] {
+    let Some(head) = head else {
+        return bufs;
+    };
+    if bufs.len() < INLINE_LISTS {
+        stack[0] = head;
+        stack[1..=bufs.len()].copy_from_slice(bufs);
+        &stack[..=bufs.len()]
+    } else {
+        heap.reserve(bufs.len() + 1);
+        heap.push(head);
+        heap.extend_from_slice(bufs);
+        heap.as_slice()
+    }
+}
+
+fn append_extra_signals<'a>(
+    base: &'a [SignalPair],
+    extras: [Option<SignalPair>; 2],
+    stack: &'a mut [SignalPair; INLINE_LISTS],
+    heap: &'a mut Vec<SignalPair>,
+) -> &'a [SignalPair] {
+    let [first, second] = extras;
+    let extra_count = usize::from(first.is_some()) + usize::from(second.is_some());
+    if extra_count == 0 {
+        return base;
+    }
+    let total = base.len() + extra_count;
+    if total <= INLINE_LISTS {
+        stack[..base.len()].copy_from_slice(base);
+        for (slot, extra) in stack[base.len()..total]
+            .iter_mut()
+            .zip(first.into_iter().chain(second))
+        {
+            *slot = extra;
+        }
+        &stack[..total]
+    } else {
+        heap.reserve(total);
+        heap.extend_from_slice(base);
+        heap.extend(first);
+        heap.extend(second);
+        heap.as_slice()
+    }
+}
 
 fn slot_psos(slot: &CmdListSlot) -> (Option<u64>, Option<u64>) {
     let id = |p: PipelineId| u64::from(p.index());
@@ -44,7 +98,6 @@ impl CmdManager {
         extra_signal: Option<(FenceHandle, u64)>,
     ) -> BackendResult<()> {
         self.reap_deferred_retires();
-        const INLINE_LISTS: usize = 16;
         let mut raw_stack = [vk::CommandBuffer::null(); INLINE_LISTS];
         let mut raw_heap = Vec::new();
         let mut pinned_mask = 0u32;
@@ -159,22 +212,27 @@ impl CmdManager {
             } else {
                 extra_signal
             };
+            let set0_upload = if submit_pinned_mask != 0 {
+                self.descriptors.begin_set0_upload(queue)?
+            } else {
+                None
+            };
+            let mut up_cmd_stack = [vk::CommandBuffer::null(); INLINE_LISTS];
+            let mut up_cmd_heap = Vec::new();
+            let raw_bufs = prepend_cmd(
+                set0_upload.as_ref().map(|up| up.cmd()),
+                raw_bufs,
+                &mut up_cmd_stack,
+                &mut up_cmd_heap,
+            );
             let mut eff_sig_stack = [(FenceHandle::from_parts(0, 0), 0u64); INLINE_LISTS];
             let mut eff_sig_heap = Vec::new();
-            let eff_signals: &[(FenceHandle, u64)] = if let Some(extra) = auto_sig {
-                if signals.len() < INLINE_LISTS {
-                    eff_sig_stack[..signals.len()].copy_from_slice(signals);
-                    eff_sig_stack[signals.len()] = extra;
-                    &eff_sig_stack[..=signals.len()]
-                } else {
-                    eff_sig_heap.reserve(signals.len() + 1);
-                    eff_sig_heap.extend_from_slice(signals);
-                    eff_sig_heap.push(extra);
-                    eff_sig_heap.as_slice()
-                }
-            } else {
-                signals
-            };
+            let eff_signals = append_extra_signals(
+                signals,
+                [auto_sig, set0_upload.as_ref().map(|up| up.signal())],
+                &mut eff_sig_stack,
+                &mut eff_sig_heap,
+            );
             let (pending_imgs, pending_bufs) = self.resources.drain_pending_inits();
             let r = if pending_imgs.is_empty() && pending_bufs.is_empty() {
                 if state.last_init_seq > state.queue_synced[q_idx] {
@@ -341,6 +399,9 @@ impl CmdManager {
                     r
                 }
             };
+            if let Some(up) = set0_upload {
+                up.finish(r.is_ok());
+            }
             if r.is_ok() {
                 if used_internal {
                     state.fallback_seqs[q_idx] = state.fallback_seqs[q_idx].saturating_add(1);
@@ -472,5 +533,95 @@ impl CmdManager {
                 .map_err(|e| vk_err("end_command_buffer(init)", e))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cb(n: u64) -> vk::CommandBuffer {
+        vk::CommandBuffer::from_raw(n)
+    }
+
+    fn sig(n: u32) -> SignalPair {
+        (FenceHandle::from_parts(n, 1), u64::from(n))
+    }
+
+    fn run_append(base: usize, extras: [Option<SignalPair>; 2]) -> Vec<SignalPair> {
+        let base_sigs: Vec<SignalPair> = (0..base as u32).map(|i| sig(100 + i)).collect();
+        let mut stack = [sig(0); INLINE_LISTS];
+        let mut heap = Vec::new();
+        let out = append_extra_signals(&base_sigs, extras, &mut stack, &mut heap).to_vec();
+        let spilled = !heap.is_empty();
+        let expected_extra = extras.iter().flatten().count();
+        assert_eq!(spilled, expected_extra > 0 && base + expected_extra > INLINE_LISTS);
+        out
+    }
+
+    #[test]
+    fn signals_append_across_stack_heap_boundary() {
+        for base in [0usize, 14, 15, 16, 17] {
+            let expected_base: Vec<SignalPair> = (0..base as u32).map(|i| sig(100 + i)).collect();
+            let cases = [
+                [None, None],
+                [Some(sig(1)), None],
+                [None, Some(sig(2))],
+                [Some(sig(1)), Some(sig(2))],
+            ];
+            for extras in cases {
+                let mut expected = expected_base.clone();
+                expected.extend(extras.iter().flatten().copied());
+                assert_eq!(
+                    run_append(base, extras),
+                    expected,
+                    "base={base} extras={extras:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signals_without_extras_borrow_base_untouched() {
+        let base: Vec<SignalPair> = (0..20).map(sig).collect();
+        let mut stack = [sig(0); INLINE_LISTS];
+        let mut heap = Vec::new();
+        let out = append_extra_signals(&base, [None, None], &mut stack, &mut heap);
+        assert!(std::ptr::eq(out.as_ptr(), base.as_ptr()));
+        assert!(heap.is_empty());
+    }
+
+    fn run_prepend(head: Option<vk::CommandBuffer>, tail_len: usize) -> Vec<vk::CommandBuffer> {
+        let tail: Vec<vk::CommandBuffer> = (0..tail_len as u64).map(|i| cb(100 + i)).collect();
+        let mut stack = [vk::CommandBuffer::null(); INLINE_LISTS];
+        let mut heap = Vec::new();
+        prepend_cmd(head, &tail, &mut stack, &mut heap).to_vec()
+    }
+
+    #[test]
+    fn upload_cmd_prepends_in_front_of_lists() {
+        for tail_len in [1usize, 14, 15, 16, 17] {
+            let tail: Vec<vk::CommandBuffer> = (0..tail_len as u64).map(|i| cb(100 + i)).collect();
+            assert_eq!(run_prepend(None, tail_len), tail);
+            let mut with_upload = vec![cb(2)];
+            with_upload.extend_from_slice(&tail);
+            assert_eq!(run_prepend(Some(cb(2)), tail_len), with_upload);
+        }
+    }
+
+    #[test]
+    fn init_then_upload_then_lists_order() {
+        for tail_len in [1usize, 14, 15, 16, 17] {
+            let tail: Vec<vk::CommandBuffer> = (0..tail_len as u64).map(|i| cb(100 + i)).collect();
+            let (mut up_stack, mut up_heap) =
+                ([vk::CommandBuffer::null(); INLINE_LISTS], Vec::new());
+            let with_upload = prepend_cmd(Some(cb(2)), &tail, &mut up_stack, &mut up_heap);
+            let (mut init_stack, mut init_heap) =
+                ([vk::CommandBuffer::null(); INLINE_LISTS], Vec::new());
+            let all = prepend_cmd(Some(cb(1)), with_upload, &mut init_stack, &mut init_heap);
+            let mut expected = vec![cb(1), cb(2)];
+            expected.extend_from_slice(&tail);
+            assert_eq!(all, expected.as_slice());
+        }
     }
 }
