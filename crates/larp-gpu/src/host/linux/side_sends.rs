@@ -1,6 +1,20 @@
 #[allow(unused_imports)]
 use super::*;
 
+fn card_direct_reads(
+    dirty: &[(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    picks: &[(usize, BufferId)],
+) -> impl Iterator<Item = war_diag::WarRange> {
+    picks.iter().flat_map(move |&(idx, staging)| {
+        dirty[idx].1.iter().filter(|&&(a, b)| b > a).map(move |&(a, b)| war_diag::WarRange {
+            space: WarSpace::Buffer(staging),
+            lo: a as u64,
+            hi: b as u64,
+            kind: WarKind::MappedWrite,
+        })
+    })
+}
+
 impl Host {
     pub(super) fn record_side_sends(
         &self,
@@ -188,6 +202,9 @@ impl Host {
                 match staged {
                     Err(picks) => {
                         batch.card_sync_stats = self.record_card_direct(cmd, &dirty, &picks);
+                        if war_diag::war_on() {
+                            batch.war_reads.extend(card_direct_reads(&dirty, &picks));
+                        }
                         batch.card_seq = Some(seq);
                         batch.held.push(Box::new(dirty));
                     }
@@ -227,6 +244,14 @@ impl Host {
                             crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         }
                         batcher.flush(&mut emit);
+                        if reserve_opt.is_some() && war_diag::war_on() {
+                            batch.war_reads.push(war_diag::WarRange {
+                                space: WarSpace::Buffer(up_id),
+                                lo: base_off,
+                                hi: base_off + off,
+                                kind: WarKind::CardRing,
+                            });
+                        }
                         batch.card_seq = Some(seq);
                         batch.card_ring_reserve = reserve_opt;
                         batch.card_sync_stats = (sync_cnt, off);
@@ -279,6 +304,7 @@ impl Host {
             batch.card_seq = None;
             batch.object_hosts.clear();
             batch.slab_copy_dsts.clear();
+            batch.war_reads.clear();
             return batch;
         }
         for h in batch.object_hosts.drain(..) {

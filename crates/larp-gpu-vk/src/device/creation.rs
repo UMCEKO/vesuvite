@@ -970,6 +970,9 @@ impl VkDevice {
         );
         let diag = BreadcrumbTracker::new(vk_inst, pdevice, &raw);
         let busy_tracker = GpuBusyTracker::new();
+        let va_tombs = crate::diag::VaTombstones::new(
+            ext_device_fault.is_some() || crate::diag::breadcrumbs_enabled(),
+        );
 
         let dedicated_copy_queue = copy_family != gfx_family;
         tracing::info!(
@@ -1057,6 +1060,8 @@ impl VkDevice {
             fences: HandleTable::new(),
             diag,
             busy_tracker,
-        }))
+            va_tombs,
+            live_va: std::sync::OnceLock::new(),
+            live_descriptors: std::sync::OnceLock::new(),        }))
     }
 }

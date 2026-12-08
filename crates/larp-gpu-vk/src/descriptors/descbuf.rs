@@ -621,6 +621,16 @@ impl DescBufSet0 {
 
     // SAFETY: the GPU no longer reads the buffer.
     pub(super) unsafe fn destroy(&mut self, device: &VkDevice) {
+        if self.address != 0 {
+            device.va_tombs.record(crate::diag::Tombstone {
+                kind: crate::diag::VaKind::DescriptorBuffer,
+                handle: ash::vk::Handle::as_raw(self.buffer),
+                va_start: self.address,
+                va_end: self.address.saturating_add(self.geom.stride),
+                label: "desc_buf_set0",
+                destroyed_at_submit_seq: device.diag.last_submit_seq(),
+            });
+        }
         let raw = &device.raw;
         unsafe {
             raw.destroy_buffer(self.buffer, None);
@@ -644,6 +654,10 @@ impl DescBufSet0 {
 
     pub(super) fn buffer(&self) -> vk::Buffer {
         self.buffer
+    }
+
+    pub(super) fn va_span(&self) -> Option<(u64, u64, u64)> {
+        (self.address != 0).then(|| (ash::vk::Handle::as_raw(self.buffer), self.address, self.geom.stride))
     }
 
     #[cfg(test)]

@@ -521,13 +521,39 @@ impl MemoryManager {
         } else {
             queue
         };
-        let vk_queue = self.device.queue(bind_queue).queue.lock().unwrap();
-        unsafe {
+        let already_lost = self.device.diag.is_device_lost();
+        let res = {
+            let vk_queue = self
+                .device
+                .queue(bind_queue)
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.device
+                    .raw
+                    .queue_bind_sparse(*vk_queue, &[bind_info], vk::Fence::null())
+            }
+        };
+        if !(already_lost && res == Err(vk::Result::ERROR_DEVICE_LOST)) {
+            let rec = self.device.submit_record(
+                bind_queue,
+                &[],
+                wait_fence.as_slice(),
+                signal_fence.as_slice(),
+                0,
+                0,
+                res,
+            );
             self.device
-                .raw
-                .queue_bind_sparse(*vk_queue, &[bind_info], vk::Fence::null())
-                .map_err(|e| vk_err(e, "vkQueueBindSparse"))
+                .busy_tracker
+                .record_ring_and_submit(Some(rec), None);
         }
+        if res == Err(vk::Result::ERROR_DEVICE_LOST) {
+            self.device
+                .dump_gpu_hang_diagnostics_for(larp_gpu_abi::HangReason::DeviceLost);
+        }
+        res.map_err(|e| vk_err(e, "vkQueueBindSparse"))
     }
 
     pub(super) fn alloc_raw_memory(

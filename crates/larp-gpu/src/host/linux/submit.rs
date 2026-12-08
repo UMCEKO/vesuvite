@@ -1,9 +1,31 @@
 #[allow(unused_imports)]
 use super::*;
 
+use larp_gpu_abi::{BackendError, HangGate, HangReason};
+
 static AFTER_CLAMPED: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn hang_reason_for(e: &BackendError) -> HangReason {
+    match e {
+        BackendError::DeviceLost(_) => HangReason::DeviceLost,
+        _ => HangReason::Error,
+    }
+}
+
 impl Host {
+    fn dump_backend_unless_lost(&self, reason: HangReason) {
+        if reason != HangReason::DeviceLost {
+            self.backend.dump_gpu_hang_diagnostics_for(reason);
+        }
+    }
+
+    fn summarize_submit_err<T>(&self, res: BackendResult<T>) -> BackendResult<T> {
+        if let Err(e) = &res {
+            self.dump_in_flight_summary(hang_reason_for(e));
+        }
+        res
+    }
+
     pub(super) fn wait_fence_lists(&self, value: u64, lists: &[&HostList]) -> bool {
         let mut ok = true;
         if self.completed_fence_value() < value {
@@ -14,17 +36,27 @@ impl Host {
                     Ok(false) => {
                         if !warned {
                             warned = true;
-                            tracing::error!(fence = value, completed = self.completed_fence_value(), lists = lists.len(), "host: wait_fence stalled >10s");
-                            self.backend.dump_gpu_hang_diagnostics();
-                            for (i, l) in lists.iter().enumerate() {
-                                let pipes = l.pipeline_names();
-                                tracing::error!(list_index = i, count = pipes.len(), ?pipes, "host: stalled list pipelines");
+                            let reason = HangReason::Stall { fence: self.fence, value };
+                            let gate = self.hang_latch.gate(reason);
+                            if gate == HangGate::Dump {
+                                tracing::error!(fence = value, completed = self.completed_fence_value(), lists = lists.len(), "host: wait_fence stalled >10s");
+                                for (i, l) in lists.iter().enumerate() {
+                                    let pipes = l.pipeline_names();
+                                    tracing::error!(list_index = i, count = pipes.len(), ?pipes, "host: stalled list pipelines");
+                                }
                             }
+                            self.backend.dump_gpu_hang_diagnostics_for(reason);
+                            self.emit_in_flight_summary(reason, gate);
                         }
                     }
                     Err(e) => {
-                        tracing::error!(fence = value, error = %e, "host: fence_wait_cpu error");
-                        self.backend.dump_gpu_hang_diagnostics();
+                        let reason = hang_reason_for(&e);
+                        let gate = self.hang_latch.gate(reason);
+                        if gate == HangGate::Dump {
+                            tracing::error!(fence = value, error = %e, "host: fence_wait_cpu error");
+                        }
+                        self.dump_backend_unless_lost(reason);
+                        self.emit_in_flight_summary(reason, gate);
                         ok = false;
                         break;
                     }
@@ -93,7 +125,7 @@ impl Host {
         let st = Instant::now();
         let submit_res = self.backend.queue_submit(queue, lists, &wait_buf[..wait_len], &[(self.fence, plan.next)]);
         PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        submit_res?;
+        self.summarize_submit_err(submit_res)?;
         self.fence_value.store(plan.next, Ordering::Release);
         if let Some(value) = plan.new_gfx_submitted {
             self.gfx_submitted_value.store(value, Ordering::Release);
@@ -128,9 +160,26 @@ impl Host {
         if value == 0 || self.backend.fence_completed_value(self.copy_fence) >= value {
             return;
         }
-        if let Err(e) = self.backend.fence_wait_cpu(self.copy_fence, value, 5_000_000_000) {
-            tracing::error!(copy_fence = value, error = %e, "host: copy fence_wait_cpu error");
+        let reason = match self.backend.fence_wait_cpu(self.copy_fence, value, 5_000_000_000) {
+            Ok(true) => return,
+            Ok(false) => HangReason::Stall { fence: self.copy_fence, value },
+            Err(e) => {
+                let reason = hang_reason_for(&e);
+                let gate = self.hang_latch.gate(reason);
+                if gate == HangGate::Dump {
+                    tracing::error!(copy_fence = value, error = %e, "host: copy fence_wait_cpu error");
+                }
+                self.dump_backend_unless_lost(reason);
+                self.emit_in_flight_summary(reason, gate);
+                return;
+            }
+        };
+        let gate = self.hang_latch.gate(reason);
+        if gate == HangGate::Dump {
+            tracing::error!(copy_fence = value, completed = self.backend.fence_completed_value(self.copy_fence), "host: copy fence wait stalled >5s");
         }
+        self.backend.dump_gpu_hang_diagnostics_for(reason);
+        self.emit_in_flight_summary(reason, gate);
     }
 
     #[inline]
@@ -180,7 +229,7 @@ impl Host {
             &[(self.copy_fence, next_copy)],
         );
         PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        submit_res?;
+        self.summarize_submit_err(submit_res)?;
         SUBMIT_TALLY.note(SubmitSource::Copy);
         if plan.gfx_wait_copy {
             self.copy_fence_value.store(next_copy, Ordering::Release);
@@ -212,12 +261,9 @@ impl Host {
             }
             wait_buf[wait_len] = (self.copy_fence, pending_copy);
             wait_len += 1;
-            self.backend.queue_submit(
-                QueueKind::Graphics,
-                &[],
-                &wait_buf[..wait_len],
-                &[(self.fence, bridge_v)],
-            )?;
+            let bridge_res =
+                self.backend.queue_submit(QueueKind::Graphics, &[], &wait_buf[..wait_len], &[(self.fence, bridge_v)]);
+            self.summarize_submit_err(bridge_res)?;
             SUBMIT_TALLY.note(SubmitSource::Bridge);
             self.fence_value.store(bridge_v, Ordering::Release);
             self.gfx_submitted_value.store(bridge_v, Ordering::Release);
@@ -227,7 +273,7 @@ impl Host {
         }
         let next = cur + 1;
         let wait = (cur > 0).then_some((self.fence, cur));
-        self.backend.queue_bind_sparse(queue, ops, wait, Some((self.fence, next)))?;
+        self.summarize_submit_err(self.backend.queue_bind_sparse(queue, ops, wait, Some((self.fence, next))))?;
         SUBMIT_TALLY.note(SubmitSource::Sparse);
         self.fence_value.store(next, Ordering::Release);
         self.sparse_fence_value.store(next, Ordering::Release);

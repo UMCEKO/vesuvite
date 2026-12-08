@@ -68,6 +68,61 @@ impl ResourceStore {
         }
     }
 
+    pub fn va_neighbors(&self, va: u64) -> crate::diag::LiveNeighbors {
+        use ash::vk::Handle as _;
+        let live_hit = |base: u64, (buffer, size): (vk::Buffer, u64)| crate::diag::LiveHit {
+            kind: crate::diag::VaKind::Buffer,
+            handle: buffer.as_raw(),
+            base,
+            size,
+            label: "buffer",
+        };
+        let Ok(bda) = self.bda_index.try_read() else {
+            return crate::diag::LiveNeighbors {
+                hit: None,
+                below: None,
+                above: None,
+                busy: true,
+            };
+        };
+        let (mut hit, mut below) = (None, None);
+        if let Some((&base, &entry)) = bda.range(..=va).next_back() {
+            let found = live_hit(base, entry);
+            if va - base < entry.1 {
+                hit = Some(found);
+            } else {
+                below = Some(found);
+            }
+        }
+        let above = bda
+            .range((std::ops::Bound::Excluded(va), std::ops::Bound::Unbounded))
+            .next()
+            .map(|(&base, &entry)| live_hit(base, entry));
+        crate::diag::LiveNeighbors {
+            hit,
+            below,
+            above,
+            busy: false,
+        }
+    }
+
+    fn record_buffer_tombstone(&self, record: &BufferRecord, kind: crate::diag::VaKind) {
+        use ash::vk::Handle as _;
+        let entry = &record.entry;
+        let size = entry.desc.width;
+        if entry.gpu_va == 0 || size == 0 {
+            return;
+        }
+        self.device.va_tombs.record(crate::diag::Tombstone {
+            kind,
+            handle: entry.buffer.as_raw(),
+            va_start: entry.gpu_va,
+            va_end: entry.gpu_va.saturating_add(size),
+            label: pool_label(entry.pool),
+            destroyed_at_submit_seq: self.device.diag.last_submit_seq(),
+        });
+    }
+
     pub fn dummy_zero_buffer(&self) -> (vk::Buffer, u64) {
         self.dummy_zero
             .map_or((vk::Buffer::null(), 0), |(buf, _, size)| (buf, size))
@@ -278,7 +333,7 @@ impl ResourceStore {
     }
 
     pub(crate) fn destroy_imported_buffer(&self, id: BufferId) {
-        self.destroy_buffer(id);
+        self.destroy_buffer_as(id, Some(crate::diag::VaKind::Imported));
     }
 
     pub fn create_reserved_buffer(
@@ -344,6 +399,10 @@ impl ResourceStore {
     }
 
     pub fn destroy_buffer(&self, id: BufferId) {
+        self.destroy_buffer_as(id, None);
+    }
+
+    fn destroy_buffer_as(&self, id: BufferId, kind_override: Option<crate::diag::VaKind>) {
         let Some(record) = self.buffers.remove(id, buffer_parts) else {
             return;
         };
@@ -356,6 +415,17 @@ impl ResourceStore {
                 bda.remove(&record.entry.gpu_va);
             }
         }
+        let tomb_kind = kind_override.unwrap_or_else(|| {
+            if record
+                .entry
+                .alloc
+                .is_some_and(|t| t.kind == MemoryKind::UploadCard)
+            {
+                crate::diag::VaKind::UploadCard
+            } else {
+                crate::diag::VaKind::Buffer
+            }
+        });
         self.destroy_buffer_views(&record);
         if !record.entry.sparse
             && let Some(token) = record.entry.alloc
@@ -379,9 +449,14 @@ impl ResourceStore {
                 .try_push(candidate)
                 .is_none()
             {
+                self.record_buffer_tombstone(
+                    &record,
+                    kind_override.unwrap_or(crate::diag::VaKind::BufferRtPooled),
+                );
                 return;
             }
         }
+        self.record_buffer_tombstone(&record, tomb_kind);
         unsafe {
             self.device.raw.destroy_buffer(record.entry.buffer, None);
         }
@@ -630,5 +705,23 @@ impl ResourceStore {
 
     pub fn image_desc(&self, id: ImageId) -> ResourceDesc {
         self.get_image(id).map_or_default(|e| e.desc)
+    }
+}
+
+fn pool_label(pool: MemoryPool) -> &'static str {
+    match pool {
+        MemoryPool::Streamed => "buf:streamed",
+        MemoryPool::Textures => "buf:textures",
+        MemoryPool::Copies => "buf:copies",
+        MemoryPool::FedHeap => "buf:fed_heap",
+        MemoryPool::Geometry => "buf:geometry",
+        MemoryPool::RayTracing => "buf:ray_tracing",
+        MemoryPool::Bind => "buf:bind",
+        MemoryPool::FrameGen => "buf:frame_gen",
+        MemoryPool::Sharpen => "buf:sharpen",
+        MemoryPool::Upload => "buf:upload",
+        MemoryPool::ReadBack => "buf:readback",
+        MemoryPool::Diagnostics => "buf:diagnostics",
+        MemoryPool::AliasPool => "buf:alias_pool",
     }
 }

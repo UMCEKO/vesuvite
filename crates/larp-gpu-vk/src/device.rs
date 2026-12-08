@@ -14,6 +14,10 @@ use super::instance::VkInstance;
 
 mod accessors;
 mod creation;
+mod hang_bound;
+mod hang_dump;
+mod hang_fault;
+mod hang_submits;
 mod helpers;
 pub(crate) mod pipeline_binary;
 #[cfg(test)]
@@ -243,7 +247,9 @@ pub struct VkDevice {
     pub fences: HandleTable<vk::Semaphore>,
     pub diag: BreadcrumbTracker,
     pub busy_tracker: GpuBusyTracker,
-}
+    pub va_tombs: crate::diag::VaTombstones,
+    pub(crate) live_va: std::sync::OnceLock<std::sync::Weak<crate::resource::ResourceStore>>,
+    pub(crate) live_descriptors: std::sync::OnceLock<std::sync::Weak<crate::descriptors::DescriptorManager>>,}
 
 impl VkDevice {
     pub fn uses_descriptor_buffer(&self) -> bool {

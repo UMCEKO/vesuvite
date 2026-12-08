@@ -165,6 +165,7 @@ pub(super) struct SideSendBatch {
     pub(super) small_send_stats: (u64, u64),
     pub(super) object_hosts: Vec<Arc<crate::resource::HostTexture>>,
     pub(super) slab_copy_dsts: Vec<BufferId>,
+    pub(super) war_reads: Vec<war_diag::WarRange>,
 }
 
 pub(super) struct CardFetchSpan {
@@ -324,7 +325,16 @@ pub(super) fn start_reaper() {
                         q.entries.front().map(|e| e.fence_val).unwrap_or(0)
                     };
                     if target > 0 {
-                        let _ = h.backend.fence_wait_cpu(h.fence, target, 100_000_000);
+                        let res = h.backend.fence_wait_cpu(h.fence, target, 100_000_000);
+                        let lost = matches!(res, Err(larp_gpu_abi::BackendError::DeviceLost(_)));
+                        if lost || h.hang_latch.lost_latched() {
+                            h.dump_in_flight_summary(larp_gpu_abi::HangReason::DeviceLost);
+                            tracing::error!(target, "host: gpu reaper stopping after device lost");
+                            return;
+                        }
+                        if res.is_err() {
+                            h.dump_in_flight_summary(larp_gpu_abi::HangReason::Error);
+                        }
                         h.reap_in_flight();
                     }
                 }

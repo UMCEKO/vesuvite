@@ -387,6 +387,7 @@ impl CmdManager {
         self.flush_gfx_push(&mut slot);
         crate::prof::inc_draws();
         slot.note_rp_draw();
+        self.emit_op_breadcrumb(&mut slot, crate::diag::OpKind::Draw, 0, 0, 0);
         unsafe {
             self.device.raw.cmd_draw(
                 slot.buf,
@@ -416,6 +417,7 @@ impl CmdManager {
         self.flush_gfx_push(&mut slot);
         crate::prof::inc_draws();
         slot.note_rp_draw();
+        self.emit_op_breadcrumb(&mut slot, crate::diag::OpKind::DrawIndexed, 0, 0, 0);
         unsafe {
             self.device.raw.cmd_draw_indexed(
                 slot.buf,
@@ -440,6 +442,7 @@ impl CmdManager {
         let q_start = self
             .prof
             .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+        self.emit_op_breadcrumb(&mut slot, crate::diag::OpKind::Dispatch, 0, 0, 0);
         unsafe {
             self.device.raw.cmd_dispatch(slot.buf, x, y, z);
         }
@@ -466,6 +469,7 @@ impl CmdManager {
         self.flush_gfx_push(&mut slot);
         crate::prof::inc_mesh_draws();
         slot.note_rp_draw();
+        self.emit_op_breadcrumb(&mut slot, crate::diag::OpKind::DispatchMesh, 0, 0, 0);
         unsafe {
             ext.cmd_draw_mesh_tasks(slot.buf, x, y, z);
         }

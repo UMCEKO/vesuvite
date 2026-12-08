@@ -334,6 +334,9 @@ impl Host {
                 |fence_val, submission| {
                     self.reaped_fence.fetch_max(fence_val, Ordering::Release);
                     FINISHED.fetch_max(submission, Ordering::Release);
+                    if let Some(war) = super::war_diag::war() {
+                        war.retire_upto(submission);
+                    }
                 },
             );
         } else if !stray_signals.is_empty() {

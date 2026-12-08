@@ -139,6 +139,57 @@ impl CmdManager {
         id
     }
 
+    pub(super) fn emit_op_breadcrumb(
+        &self,
+        slot: &mut CmdListSlot,
+        op: crate::diag::OpKind,
+        arg_va: u64,
+        arg_off: u64,
+        max_count: u32,
+    ) {
+        let id = self.emit_op_marker(slot, op);
+        self.record_op_bound(slot, id, op, arg_va, arg_off, max_count);
+    }
+
+    pub(super) fn emit_op_marker(&self, slot: &mut CmdListSlot, op: crate::diag::OpKind) -> u32 {
+        if !crate::diag::breadcrumbs_enabled() {
+            return 0;
+        }
+        self.emit_slot_breadcrumb(slot, crate::diag::BoundSnap::op_label(op))
+    }
+
+    pub(super) fn record_op_bound(
+        &self,
+        slot: &CmdListSlot,
+        id: u32,
+        op: crate::diag::OpKind,
+        arg_va: u64,
+        arg_off: u64,
+        max_count: u32,
+    ) {
+        if id == 0 {
+            return;
+        }
+        let snap = crate::diag::BoundSnap {
+            op,
+            gfx_pso: slot.bound_gfx_handle.map_or(0, |p| p.index()),
+            compute_pso: slot.bound_compute_handle.map_or(0, |p| p.index()),
+            rt0: slot.render_targets.first().map_or(0, |(img, _)| img.raw()),
+            rt_count: slot.render_targets.len().min(u8::MAX as usize) as u8,
+            depth: slot.depth_target.as_ref().map_or(0, |(img, _)| img.raw()),
+            extent: (
+                slot.active_render_extent.width,
+                slot.active_render_extent.height,
+            ),
+            // u8::MAX marks a list that has not pinned a descriptor frame set yet.
+            frame_set: slot.frame_set.unwrap_or(u8::MAX),
+            arg_va,
+            arg_off,
+            max_count,
+        };
+        self.device.diag.record_bound(id, snap);
+    }
+
     pub(super) fn forbid_dedicated_copy_image_op(&self, queue: QueueKind, op: &str) -> bool {
         let forbidden = queue == QueueKind::Copy && self.device.has_dedicated_copy_queue();
         debug_assert!(

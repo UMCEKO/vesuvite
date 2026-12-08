@@ -110,6 +110,8 @@ impl Shadow {
             record_read_race(self.read_in.load(Ordering::Acquire), crate::host::finished(), to - from);
         }
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        #[cfg(target_os = "linux")]
+        self.war_cpu_write(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
     }
@@ -129,6 +131,7 @@ impl Shadow {
                 // SAFETY: the pieces lie within `[from, to)`, inside the mapping.
                 let at = unsafe { self.data.add(dst_offset) };
                 crate::host::copy_mapped(at, title_addr as *const u8, len, false);
+                self.war_cpu_write(dst_offset, dst_offset + len);
             }
         }
         for piece in pieces {
@@ -159,6 +162,7 @@ impl Shadow {
             unsafe {
                 std::ptr::copy_nonoverlapping(op.slab.host_ptr.add(op.src_offset as usize), self.data.add(op.dst_offset as usize), op.size as usize)
             };
+            self.war_cpu_write(op.dst_offset as usize, (op.dst_offset + op.size) as usize);
         }
     }
 
@@ -231,6 +235,13 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// The CPU wrote offsets `[from, to)` of the mapping `data` (the card copy's CPU side, else the copy).
+    #[cfg(target_os = "linux")]
+    pub(super) fn war_cpu_write(&self, from: usize, to: usize) {
+        let buf = self.card.as_ref().map_or(self.buffer, |c| c.staging);
+        crate::host::note_war_write(crate::host::WarKind::MappedWrite, buf, from as u64, to as u64);
     }
 
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
@@ -357,6 +368,8 @@ impl Shadow {
             old.copy_from_slice(gpu);
         }
         // The card's side and its "before" take the result.
+        #[cfg(target_os = "linux")]
+        self.war_cpu_write(at, at + n);
         self.card_changed(at, at + n);
         written
     }
@@ -419,6 +432,8 @@ impl Shadow {
             // the card wrote, as before; `title` is scratch then.
             merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
             held[a..b].copy_from_slice(&gpu[a..b]);
+            #[cfg(target_os = "linux")]
+            self.war_cpu_write(at + a, at + b);
         }
         if !mapped && !runs.is_empty() {
             let id = self.id;
