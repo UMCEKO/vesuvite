@@ -134,10 +134,10 @@ impl HostBackend for VulkanBackend {
         self.resources.buffer_desc(buffer)
     }
     fn import_host_memory(&self, ptr: *mut u8, len: u64) -> BackendResult<ImportedRange> {
-        self.memory.import_host(ptr, len)
+        self.memory.import_host(&self.resources, ptr, len)
     }
     fn release_import(&self, buffer: BufferId) {
-        self.memory.release_import(buffer);
+        self.memory.release_import(&self.resources, buffer);
     }
     fn queue_bind_sparse(
         &self,
