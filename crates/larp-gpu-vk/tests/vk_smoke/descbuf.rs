@@ -431,29 +431,75 @@ fn assert_set0_contents(got: &[u32], phase: &str) {
     );
 }
 
-#[test]
-fn vk_set0_contents_readback() {
-    let backend = create_backend();
-    let fx = setup(&backend);
+const SET0_CHILD_ENV: &str = "LARP_VK_SET0_CHILD";
+const SET0_CHILD_MARKER: &str = "SET0_CHILD_RESULT=";
 
-    let got = dispatch_and_read(&backend, &fx, SRC_BASE, SRC_SAMPLER);
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ChildOutcome {
+    Ran,
+    Skipped,
+}
+
+// Env-dependent set0 cases run in a child process so no test mutates this process's environment.
+pub(super) fn run_set0_child(child: &str, envs: &[(&str, &str)], removes: &[&str]) -> ChildOutcome {
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.args(["--exact", child, "--ignored", "--nocapture", "--test-threads=1"])
+        .env(SET0_CHILD_ENV, child);
+    for key in removes {
+        cmd.env_remove(key);
+    }
+    let out = cmd.envs(envs.iter().copied()).output().expect("spawn set0 child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "set0 child {child} {envs:?} failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.lines().any(|l| l.trim() == "running 1 test"),
+        "set0 child filter {child} did not select exactly one test:\n{stdout}"
+    );
+    match stdout.lines().find_map(|l| l.trim().strip_prefix(SET0_CHILD_MARKER)) {
+        Some("ran") => ChildOutcome::Ran,
+        Some("skip") => ChildOutcome::Skipped,
+        other => panic!("set0 child {child} reported {other:?}:\n{stdout}"),
+    }
+}
+
+pub(super) fn set0_child_active(child: &str) -> bool {
+    std::env::var(SET0_CHILD_ENV).as_deref() == Ok(child)
+}
+
+pub(super) fn set0_child_done(outcome: ChildOutcome) {
+    let tag = match outcome {
+        ChildOutcome::Ran => "ran",
+        ChildOutcome::Skipped => "skip",
+    };
+    println!("{SET0_CHILD_MARKER}{tag}");
+}
+
+fn run_set0_readback(backend: &VulkanBackend) {
+    let fx = setup(backend);
+
+    let got = dispatch_and_read(backend, &fx, SRC_BASE, SRC_SAMPLER);
     assert_set0_contents(&got, "written descriptors");
 
     backend.copy_descriptors_simple(fx.view_heap, DST_BASE, fx.view_heap, SRC_BASE, 3);
     backend.copy_descriptors_simple(fx.sampler_heap, DST_SAMPLER, fx.sampler_heap, SRC_SAMPLER, 1);
-    // No-op in direct mode; in ring mode (LARP_FRAME_LATENCY>=1) advances set0 so dirty replay and non-zero region offsets are verified on GPU.
+    // No-op with one persistent region; with a multi-region ring it verifies dirty replay and non-zero region offsets on GPU.
     let (_, replayed_before, _, skips_before) = backend.descriptor_frame_stats();
     backend.advance_descriptor_frame();
-    if backend.descriptor_frame_count() > 1 {
+    if backend.set0_region_count() > 1 {
         let (_, replayed_after, _, skips_after) = backend.descriptor_frame_stats();
         assert_eq!(skips_after, skips_before, "ring advance must not skip after a waited dispatch");
         assert!(replayed_after > replayed_before, "ring advance must replay the dirty slots");
     }
-    let got = dispatch_and_read(&backend, &fx, DST_BASE, DST_SAMPLER);
+    let got = dispatch_and_read(backend, &fx, DST_BASE, DST_SAMPLER);
     assert_set0_contents(&got, "copied descriptors");
 
     backend.advance_descriptor_frame();
-    let got = dispatch_and_read(&backend, &fx, SRC_BASE, SRC_SAMPLER);
+    let got = dispatch_and_read(backend, &fx, SRC_BASE, SRC_SAMPLER);
     assert_set0_contents(&got, "sources after copy");
 
     backend.destroy_pipeline(fx.pso);
@@ -463,4 +509,89 @@ fn vk_set0_contents_readback() {
         backend.destroy_buffer(b);
     }
     backend.destroy_image(fx.img);
+}
+
+#[test]
+fn vk_set0_contents_readback() {
+    let backend = create_backend();
+    run_set0_readback(&backend);
+}
+
+const PERSISTENT_CHILD: &str = "descbuf::vk_descbuf_persistent_set0_child";
+const RING_CHILD: &str = "descbuf::vk_descbuf_ring_set0_child";
+
+#[test]
+fn vk_descbuf_persistent_set0_reports_logical_host_frames() {
+    for latency in ["1", "2"] {
+        let envs = [("LARP_VK_DESC_BUFFER", "1"), ("LARP_FRAME_LATENCY", latency)];
+        if run_set0_child(PERSISTENT_CHILD, &envs, &["LARP_VK_DESC_BUFFER_RING"]) == ChildOutcome::Skipped {
+            return;
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn vk_descbuf_persistent_set0_child() {
+    if !set0_child_active(PERSISTENT_CHILD) {
+        return;
+    }
+    let backend = create_backend();
+    if !backend.capabilities().supports_descriptor_buffer {
+        set0_child_done(ChildOutcome::Skipped);
+        return;
+    }
+    let latency: u32 = std::env::var("LARP_FRAME_LATENCY")
+        .expect("LARP_FRAME_LATENCY")
+        .parse()
+        .expect("numeric LARP_FRAME_LATENCY");
+    assert_eq!(backend.descriptor_frame_count(), latency + 1, "FL={latency} host frames");
+    assert_eq!(backend.set0_region_count(), 1, "FL={latency} must use one persistent region");
+    run_set0_readback(&backend);
+    super::frames_pools::assert_persistent_set0_never_syncs(&backend);
+    let (requested, replayed, flip_waits, skips) = backend.descriptor_frame_stats();
+    assert!(requested > 0, "FL={latency}: expected descriptor writes");
+    assert_eq!(replayed, 0, "FL={latency}: persistent set0 must never replay");
+    assert_eq!(flip_waits, 0, "FL={latency}: persistent set0 must not flip-wait");
+    assert_eq!(skips, 0, "FL={latency}: persistent set0 must not skip flips");
+    let (sync_waits, sync_replays, hazards) = backend.set0_pinned_sync_stats();
+    assert_eq!(sync_waits, 0, "FL={latency}: persistent set0 must not sync-wait");
+    assert_eq!(sync_replays, 0, "FL={latency}: persistent set0 must not replay on submit");
+    assert_eq!(hazards, 0, "FL={latency}: persistent set0 must not report ring hazards");
+    set0_child_done(ChildOutcome::Ran);
+}
+
+#[test]
+fn vk_descbuf_ring_opt_in_keeps_multi_region_replay() {
+    let envs = [
+        ("LARP_VK_DESC_BUFFER", "1"),
+        ("LARP_FRAME_LATENCY", "1"),
+        ("LARP_VK_DESC_BUFFER_RING", "1"),
+    ];
+    run_set0_child(RING_CHILD, &envs, &[]);
+}
+
+#[test]
+#[ignore]
+fn vk_descbuf_ring_set0_child() {
+    if !set0_child_active(RING_CHILD) {
+        return;
+    }
+    let backend = create_backend();
+    if !backend.capabilities().supports_descriptor_buffer {
+        set0_child_done(ChildOutcome::Skipped);
+        return;
+    }
+    let regions = backend.set0_region_count();
+    assert_eq!(backend.descriptor_frame_count(), regions, "ring host frames must equal its regions");
+    if regions >= 2 {
+        assert_eq!(regions, 2, "FL=1 with LARP_VK_DESC_BUFFER_RING=1 must keep a 2-region ring");
+    }
+    let (_, replayed_before, _, _) = backend.descriptor_frame_stats();
+    run_set0_readback(&backend);
+    if regions >= 2 {
+        let (_, replayed_after, _, _) = backend.descriptor_frame_stats();
+        assert!(replayed_after > replayed_before, "ring regions must replay dirty slots");
+    }
+    set0_child_done(ChildOutcome::Ran);
 }

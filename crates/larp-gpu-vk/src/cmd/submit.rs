@@ -86,11 +86,16 @@ impl CmdManager {
             }
         }
         let submit_pinned_mask = pinned_mask;
+        let mut sync_mask = if self.descriptors.is_striped_direct() {
+            0
+        } else {
+            submit_pinned_mask
+        };
         let mut sync_waits = 0u32;
         let mut sync_replayed = 0u64;
-        while pinned_mask != 0 {
-            let idx = pinned_mask.trailing_zeros() as u8;
-            pinned_mask &= pinned_mask - 1;
+        while sync_mask != 0 {
+            let idx = sync_mask.trailing_zeros() as u8;
+            sync_mask &= sync_mask - 1;
             let (w, r) = self.descriptors.sync_pinned_set_before_submit(
                 &self.device,
                 idx,

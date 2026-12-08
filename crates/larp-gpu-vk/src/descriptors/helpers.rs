@@ -416,6 +416,38 @@ pub(super) fn requested_frame_set_count(
         .min(3)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Set0Mode {
+    Classic,
+    DescBufRing,
+    DescBufPersistent,
+}
+
+impl Set0Mode {
+    pub(super) fn select(descriptor_buffer: bool, ring_env: Option<&str>) -> Self {
+        match (descriptor_buffer, crate::device::parse_desc_buffer_env(ring_env)) {
+            (false, _) => Self::Classic,
+            (true, true) => Self::DescBufRing,
+            (true, false) => Self::DescBufPersistent,
+        }
+    }
+
+    pub(super) fn physical_request(self, logical_frames: u32) -> u32 {
+        match self {
+            Self::DescBufPersistent => 1,
+            Self::Classic | Self::DescBufRing => logical_frames,
+        }
+    }
+
+    // Classic sets and ring regions bound host latency to FL <= physical - 1; one persistent region does not.
+    pub(super) fn host_frames(self, logical_frames: u32, physical: u32) -> u32 {
+        match self {
+            Self::DescBufPersistent => logical_frames,
+            Self::Classic | Self::DescBufRing => physical,
+        }
+    }
+}
+
 pub(super) fn total_bindings_per_set(view_slots: u32, sampler_slots: u32, accel_count: u32) -> u64 {
     4 * u64::from(view_slots)
         + u64::from(sampler_slots)

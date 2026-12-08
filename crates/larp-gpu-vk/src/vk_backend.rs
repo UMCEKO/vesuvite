@@ -50,6 +50,16 @@ pub struct VulkanBackend {
     upscale: UpscaleManager,
 }
 
+impl VulkanBackend {
+    pub fn set0_region_count(&self) -> u32 {
+        self.descriptors.frame_set_count()
+    }
+
+    pub fn set0_pinned_sync_stats(&self) -> (u64, u64, u64) {
+        self.descriptors.pinned_sync_stats()
+    }
+}
+
 impl HostBackend for VulkanBackend {
     fn capabilities(&self) -> DeviceCapabilities {
         self.device.caps
@@ -274,7 +284,7 @@ impl HostBackend for VulkanBackend {
         self.advance_descriptor_frame_impl()
     }
     fn descriptor_frame_count(&self) -> u32 {
-        self.descriptors.frame_set_count()
+        self.descriptors.host_frame_count()
     }
     fn descriptor_frame_stats(&self) -> (u64, u64, u64, u64) {
         self.descriptors.stats()

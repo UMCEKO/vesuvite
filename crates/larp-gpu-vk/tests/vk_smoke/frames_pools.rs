@@ -1,26 +1,33 @@
 use super::*;
+use super::descbuf::{ChildOutcome, run_set0_child, set0_child_active, set0_child_done};
+
+const ROLLOVER_CHILD: &str = "frames_pools::vk_descriptor_frame_rollover_child";
 
 #[test]
 fn vk_descriptor_frame_rollover_and_open_lists_guard() {
-    struct LatencyEnvGuard(Option<String>);
-    impl Drop for LatencyEnvGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.0 {
-                    Some(prev) => std::env::set_var("LARP_FRAME_LATENCY", prev),
-                    None => std::env::remove_var("LARP_FRAME_LATENCY"),
-                }
-            }
-        }
-    }
-    let _env_guard = LatencyEnvGuard(std::env::var("LARP_FRAME_LATENCY").ok());
-    unsafe {
-        std::env::set_var("LARP_FRAME_LATENCY", "1");
+    run_set0_child(ROLLOVER_CHILD, &[("LARP_FRAME_LATENCY", "1")], &[]);
+}
+
+#[test]
+#[ignore]
+fn vk_descriptor_frame_rollover_child() {
+    if !set0_child_active(ROLLOVER_CHILD) {
+        return;
     }
     let backend = create_backend();
-    let frame_count = backend.descriptor_frame_count();
-    assert!(frame_count >= 1, "expected at least 1 descriptor frame set");
+    rollover_and_open_lists_guard(&backend);
+    set0_child_done(ChildOutcome::Ran);
+}
+
+fn rollover_and_open_lists_guard(backend: &VulkanBackend) {
+    let host_frames = backend.descriptor_frame_count();
+    let frame_count = backend.set0_region_count();
+    assert!(frame_count >= 1, "expected at least 1 set0 region");
+    assert!(host_frames >= frame_count, "host frames {host_frames} < set0 regions {frame_count}");
     if frame_count < 2 {
+        if host_frames >= 2 {
+            assert_persistent_set0_never_syncs(backend);
+        }
         return;
     }
 
@@ -179,6 +186,79 @@ fn vk_descriptor_frame_rollover_and_open_lists_guard() {
     );
 
     backend.destroy_cmd_list(cmd_pin);
+    backend.destroy_fence(fence);
+    backend.destroy_pipeline(cs_pso);
+    backend.destroy_buffer(buf);
+    backend.destroy_descriptor_heap(view_heap);
+}
+
+pub(super) fn assert_persistent_set0_never_syncs(backend: &VulkanBackend) {
+    let (view_heap, _) = backend
+        .create_descriptor_heap(DescHeapKind::View, 32)
+        .expect("create_descriptor_heap failed");
+    let buf = backend
+        .create_buffer(MemoryKind::Card, MemoryPool::Bind, 1024, true, false)
+        .expect("create_buffer failed");
+    let srv_desc = BufferSrvDesc {
+        format: DxgiFormat::UNKNOWN,
+        first_element: 0,
+        num_elements: 64,
+        structure_byte_stride: 16,
+        flags: 0,
+        byte_offset: 0,
+    };
+    let cs_pso = backend
+        .create_compute_pipeline(&ComputePipelineDesc {
+            cs: ShaderBytecode {
+                target: ShaderTarget::Spirv,
+                stage: ShaderStage::Compute,
+                bytes: Arc::from(minimal_comp_spv()),
+                hash: 0x7732_3264_0002,
+                required_subgroup_size: None,
+            },
+            schema: StageBindingSchema::default(),
+            cache_key: 0x7732_3264_0002,
+        })
+        .expect("create_compute_pipeline failed");
+    let cmd = backend
+        .create_cmd_list(QueueKind::Graphics, true)
+        .expect("create cmd failed");
+    let fence = backend.create_fence(0).expect("create_fence failed");
+    let (_, replayed_before, flip_waits_before, skips_before) = backend.descriptor_frame_stats();
+    let (sync_waits_before, _, _) = backend.set0_pinned_sync_stats();
+
+    let rounds = u64::from(backend.descriptor_frame_count()) * 2;
+    for fence_val in 1..=rounds {
+        backend.write_srv_buffer(view_heap, (fence_val % 8) as u32, buf, &srv_desc);
+        if fence_val > 1 {
+            backend.open_cmd_list(cmd).expect("reopen cmd failed");
+        }
+        backend.cmd_set_descriptor_heaps(cmd, Some(view_heap), None);
+        backend.cmd_set_pipeline(cmd, cs_pso);
+        backend.advance_descriptor_frame();
+        backend.write_srv_buffer(view_heap, 8 + (fence_val % 8) as u32, buf, &srv_desc);
+        backend.close_cmd_list(cmd).expect("close cmd failed");
+        backend
+            .queue_submit(QueueKind::Graphics, &[cmd], &[], &[(fence, fence_val)])
+            .expect("queue_submit failed");
+        assert!(
+            backend
+                .fence_wait_cpu(fence, fence_val, FENCE_TIMEOUT_NS)
+                .expect("fence_wait_cpu failed"),
+            "persistent set0 fence {fence_val} timed out"
+        );
+        backend.advance_descriptor_frame();
+    }
+
+    let (requested, replayed, flip_waits, skips) = backend.descriptor_frame_stats();
+    let (sync_waits, _, _) = backend.set0_pinned_sync_stats();
+    assert!(requested > 0, "expected non-zero descriptor writes");
+    assert_eq!((replayed, replayed_before), (0, 0), "persistent set0 must never replay");
+    assert_eq!((flip_waits, flip_waits_before), (0, 0), "persistent set0 must not flip-wait");
+    assert_eq!(skips, skips_before, "persistent set0 must not skip flips, even with an open list");
+    assert_eq!(sync_waits, sync_waits_before, "persistent set0 must not sync-wait on submit");
+
+    backend.destroy_cmd_list(cmd);
     backend.destroy_fence(fence);
     backend.destroy_pipeline(cs_pso);
     backend.destroy_buffer(buf);
