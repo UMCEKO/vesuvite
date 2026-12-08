@@ -18,24 +18,31 @@ use super::resource::{ResourceStore, dxgi_to_vk_format, is_depth_dxgi, vk_format
 
 mod copies;
 mod descbuf;
+mod dirty;
 mod geometry;
 mod helpers;
 mod layouts;
 mod nulls;
 mod raw;
+mod ring;
 mod setup;
 mod writes;
 #[cfg(test)]
 mod descbuf_tests;
 #[cfg(test)]
+mod dirty_tests;
+#[cfg(test)]
 mod layout_tests;
+#[cfg(test)]
+mod ring_tests;
 #[cfg(test)]
 mod tests;
 
 use helpers::*;
 pub use helpers::resolve_cbv_range;
-use descbuf::DescBufSet0;
+use descbuf::{DescBufSet0, EncodedWrite};
 use raw::{Set0Copy, Set0Src, Set0Write, apply_classic};
+use ring::FrameRing;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StaticSamplerSet {
@@ -173,12 +180,51 @@ const SLOT_STRIPE_COUNT: usize = 128;
 const SLOT_STRIPE_MASK: usize = SLOT_STRIPE_COUNT - 1;
 
 #[repr(align(64))]
-struct StripeLock(Mutex<()>);
+struct StripeLock {
+    lock: Mutex<()>,
+    requested: AtomicU64,
+    written: AtomicU64,
+    elided: AtomicU64,
+}
+
+impl StripeLock {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+            requested: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            elided: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn record(&self, requested: u64, written: u64) {
+        if requested == 0 {
+            return;
+        }
+        debug_assert!(written <= requested);
+        self.requested.fetch_add(requested, Ordering::Relaxed);
+        if written != 0 {
+            self.written.fetch_add(written, Ordering::Relaxed);
+        }
+        if written != requested {
+            self.elided.fetch_add(requested - written, Ordering::Relaxed);
+        }
+    }
+}
+
+fn stripe_totals(stripes: &[StripeLock]) -> (u64, u64, u64) {
+    stripes.iter().fold((0, 0, 0), |(r, w, e), s| {
+        (
+            r + s.requested.load(Ordering::Relaxed),
+            w + s.written.load(Ordering::Relaxed),
+            e + s.elided.load(Ordering::Relaxed),
+        )
+    })
+}
 
 fn make_slot_stripes() -> Box<[StripeLock; SLOT_STRIPE_COUNT]> {
-    let stripes: Vec<StripeLock> = (0..SLOT_STRIPE_COUNT)
-        .map(|_| StripeLock(Mutex::new(())))
-        .collect();
+    let stripes: Vec<StripeLock> = (0..SLOT_STRIPE_COUNT).map(|_| StripeLock::new()).collect();
     stripes
         .into_boxed_slice()
         .try_into()
@@ -202,9 +248,14 @@ impl StripeMask {
         self.0 |= bits.rotate_left((start as usize & SLOT_STRIPE_MASK) as u32);
     }
 
-    #[inline]
+    #[cfg(test)]
     fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    #[inline]
+    fn lowest(self) -> Option<usize> {
+        (self.0 != 0).then(|| self.0.trailing_zeros() as usize)
     }
 
     #[inline]
@@ -231,14 +282,14 @@ fn with_slot_stripes<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     if let Some(idx) = mask.single_stripe() {
-        let _guard = stripes[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = stripes[idx].lock.lock().unwrap_or_else(|e| e.into_inner());
         return f();
     }
     let mut guards: [Option<MutexGuard<'_, ()>>; SLOT_STRIPE_COUNT] =
         [const { None }; SLOT_STRIPE_COUNT];
     let mut len = 0usize;
     mask.for_each_ascending(|idx| {
-        guards[len] = Some(stripes[idx].0.lock().unwrap_or_else(|e| e.into_inner()));
+        guards[len] = Some(stripes[idx].lock.lock().unwrap_or_else(|e| e.into_inner()));
         len += 1;
     });
     let out = f();
@@ -275,71 +326,105 @@ fn copy_range_has_tlas(
     tlas_needs_serial && (src_slot < tlas_slots || dst_slot < tlas_slots)
 }
 
-// Writes, then copies (vkUpdateDescriptorSets order), into one classic set or one descriptor-buffer region.
-fn write_set0(
-    device: &VkDevice,
-    descbuf: Option<&DescBufSet0>,
-    bind: Set0Bind,
-    writes: &[Set0Write],
-    copies: &[Set0Copy],
-) {
-    match (descbuf, bind) {
-        (Some(db), Set0Bind::Region(region)) => {
-            let region = u32::from(region);
-            for w in writes {
-                db.encode(device, w, region);
-            }
-            for c in copies {
-                db.copy(c, region);
+// Ring-mode dirty marking plus the hot counters of the lowest locked stripe.
+struct Set0Sink<'a> {
+    ring: Option<(&'a FrameRing, usize)>,
+    counters: &'a StripeLock,
+}
+
+impl Set0Sink<'_> {
+    #[inline]
+    fn mark(&self, binding: u32, start: u32, count: u32) {
+        if let Some((ring, cur)) = self.ring {
+            ring.mark_others(cur, binding, start, count);
+        }
+    }
+
+    fn commit_encoded(&self, db: &DescBufSet0, region: u32, writes: &[EncodedWrite]) {
+        let mut written = 0u64;
+        for w in writes {
+            if db.commit(w, region) {
+                written += 1;
+                self.mark(w.binding, w.elem, 1);
             }
         }
-        (None, Set0Bind::Set(set)) => apply_classic(device, set, writes, copies),
-        (db, bind) => unreachable!(
-            "set0 target {bind:?} does not match descriptor-buffer mode {}",
-            db.is_some()
-        ),
+        self.counters.record(writes.len() as u64, written);
+    }
+
+    fn copy_encoded(&self, db: &DescBufSet0, region: u32, copies: &[Set0Copy]) {
+        let mut requested = 0u64;
+        let mut written = 0u64;
+        for c in copies {
+            requested += u64::from(c.count);
+            if db.copy_checked(c, region) {
+                written += u64::from(c.count);
+                self.mark(c.binding, c.dst_elem, c.count);
+            }
+        }
+        self.counters.record(requested, written);
+    }
+
+    fn note_classic(&self, writes: &[Set0Write], copies: &[Set0Copy]) {
+        let mut touched = 0u64;
+        for w in writes {
+            touched += 1;
+            self.mark(w.binding, w.elem, 1);
+        }
+        for c in copies {
+            touched += u64::from(c.count);
+            self.mark(c.binding, c.dst_elem, c.count);
+        }
+        self.counters.record(touched, touched);
     }
 }
 
-enum Set0Target<'a> {
-    Direct(&'a AtomicU64),
-    Buffered(&'a mut FrameSets),
+#[derive(Clone, Copy)]
+enum Set0Writes<'a> {
+    Classic(&'a [Set0Write]),
+    Encoded(&'a [EncodedWrite]),
 }
 
 struct Set0UpdateCtx<'a> {
     device: &'a VkDevice,
     descbuf: Option<&'a DescBufSet0>,
-    binds: &'a [Set0Bind],
-    target: Set0Target<'a>,
+    bind: Set0Bind,
+    sink: Set0Sink<'a>,
 }
 
 impl Set0UpdateCtx<'_> {
-    fn apply(&mut self, writes: &[Set0Write], copies: &[Set0Copy]) {
-        if writes.is_empty() && copies.is_empty() {
+    fn write(&self, writes: Set0Writes<'_>) {
+        match (self.descbuf, self.bind, writes) {
+            (_, _, Set0Writes::Classic([]) | Set0Writes::Encoded([])) => {}
+            (Some(db), Set0Bind::Region(region), Set0Writes::Encoded(ews)) => {
+                self.sink.commit_encoded(db, u32::from(region), ews);
+            }
+            (None, Set0Bind::Set(set), Set0Writes::Classic(ws)) => {
+                apply_classic(self.device, set, ws, &[]);
+                self.sink.note_classic(ws, &[]);
+            }
+            (db, bind, _) => unreachable!(
+                "set0 write into {bind:?} does not match descriptor-buffer mode {}",
+                db.is_some()
+            ),
+        }
+    }
+
+    fn copy(&self, copies: &[Set0Copy]) {
+        if copies.is_empty() {
             return;
         }
-        match &mut self.target {
-            Set0Target::Direct(direct_writes) => {
-                let touched = writes.len() as u64
-                    + copies.iter().map(|c| u64::from(c.count)).sum::<u64>();
-                write_set0(self.device, self.descbuf, self.binds[0], writes, copies);
-                direct_writes.fetch_add(touched, Ordering::Relaxed);
+        match (self.descbuf, self.bind) {
+            (Some(db), Set0Bind::Region(region)) => {
+                self.sink.copy_encoded(db, u32::from(region), copies);
             }
-            Set0Target::Buffered(state) => {
-                let cur_idx = state.current;
-                let cur = self.binds[cur_idx];
-                write_set0(self.device, self.descbuf, cur, writes, copies);
-                let mut touched = 0u64;
-                for w in writes {
-                    touched += 1;
-                    state.mark_dirty_others(cur_idx, w.binding, w.elem, 1);
-                }
-                for c in copies {
-                    touched += u64::from(c.count);
-                    state.mark_dirty_others(cur_idx, c.binding, c.dst_elem, c.count);
-                }
-                state.writes += touched;
+            (None, Set0Bind::Set(set)) => {
+                apply_classic(self.device, set, &[], copies);
+                self.sink.note_classic(&[], copies);
             }
+            (db, bind) => unreachable!(
+                "set0 copy into {bind:?} does not match descriptor-buffer mode {}",
+                db.is_some()
+            ),
         }
     }
 }
@@ -349,47 +434,49 @@ enum NullWriteTarget {
     HeapSlot(DescHeapHandle, SlotMask),
 }
 
-struct FrameSet {
-    open_lists: u32,
-    pending: Vec<(FenceHandle, u64)>,
-    dirty_mask: Box<[u8]>,
-    dirty: Vec<u32>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct Set0Telemetry {
+    pub requested: u64,
+    pub written: u64,
+    pub elided: u64,
+    pub replayed: u64,
+    pub replayed_bytes: u64,
+    pub replay_bursts: u64,
+    pub flip_waits: u64,
+    pub flip_skips: u64,
+    pub sampler_hits: u64,
+    pub sampler_misses: u64,
+    pub image_view_hits: u64,
+    pub image_view_misses: u64,
 }
 
-struct FrameSets {
-    current: usize,
-    entries: Vec<FrameSet>,
-    scratch_runs: Vec<(u32, u32, u32)>,
-    scratch_copies: Vec<vk::CopyDescriptorSet<'static>>,
-    writes: u64,
-    replayed: u64,
-    flip_waits: u64,
-    flip_skips: u64,
-}
+impl Set0Telemetry {
+    fn gather(stripes: &[StripeLock], ring: &FrameRing, cache: (u64, u64, u64, u64)) -> Self {
+        let (requested, written, elided) = stripe_totals(stripes);
+        let (sampler_hits, sampler_misses, image_view_hits, image_view_misses) = cache;
+        Self {
+            requested,
+            written,
+            elided,
+            replayed: ring.replayed(),
+            replayed_bytes: ring.replayed_bytes(),
+            replay_bursts: ring.replay_bursts(),
+            flip_waits: ring.flip_waits(),
+            flip_skips: ring.flip_skips(),
+            sampler_hits,
+            sampler_misses,
+            image_view_hits,
+            image_view_misses,
+        }
+    }
 
-impl FrameSets {
-    fn mark_dirty_others(&mut self, cur_idx: usize, binding: u32, first_elem: u32, count: u32) {
-        if binding as usize >= SET0_BINDING_COUNT || count == 0 {
-            return;
-        }
-        let bit = 1u8 << binding;
-        let start = first_elem as usize;
-        let end = start.saturating_add(count as usize);
-        for (k, fs) in self.entries.iter_mut().enumerate() {
-            if k == cur_idx {
-                continue;
-            }
-            let clamped_end = end.min(fs.dirty_mask.len());
-            for elem in start..clamped_end {
-                let prev = fs.dirty_mask[elem];
-                if (prev & bit) == 0 {
-                    if prev == 0 {
-                        fs.dirty.push(elem as u32);
-                    }
-                    fs.dirty_mask[elem] = prev | bit;
-                }
-            }
-        }
+    fn frame_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.requested,
+            self.replayed,
+            self.flip_waits,
+            self.flip_skips,
+        )
     }
 }
 
@@ -410,11 +497,10 @@ pub struct DescriptorManager {
     set0_pool: vk::DescriptorPool,
     set0_binds: Box<[Set0Bind]>,
     descbuf: Option<DescBufSet0>,
-    sets: Mutex<FrameSets>,
+    ring: RwLock<FrameRing>,
     slot_stripes: Box<[StripeLock; SLOT_STRIPE_COUNT]>,
     tlas_needs_serial: bool,
     tlas_gate: RwLock<()>,
-    direct_writes: AtomicU64,
     empty_set_layout: vk::DescriptorSetLayout,
     view_slots: u32,
     tlas_slots: u32,

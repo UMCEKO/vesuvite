@@ -1,7 +1,7 @@
 use ash::vk;
 use larp_gpu_abi::{
     BIND_SAMPLED_IMAGE, BIND_STORAGE_IMAGE, BIND_STORAGE_TEXEL, BIND_UNIFORM_TEXEL, BackendResult,
-    BufferId,
+    BufferId, ImageId,
 };
 
 use super::{DescriptorManager, VkDevice};
@@ -11,6 +11,7 @@ use crate::resource::{resolve_texel_buffer_view_range, vk_format_texel_block_siz
 pub(super) enum Set0Src {
     Image {
         view: vk::ImageView,
+        image_id: Option<ImageId>,
     },
     Sampler(vk::Sampler),
     Buffer {
@@ -78,7 +79,7 @@ impl ClassicChunk {
         debug_assert!(writes.len() <= WRITE_CHUNK);
         for (i, w) in writes.iter().enumerate() {
             match w.src {
-                Set0Src::Image { view } => {
+                Set0Src::Image { view, .. } => {
                     self.images[i] = vk::DescriptorImageInfo::default()
                         .image_view(view)
                         .image_layout(vk::ImageLayout::GENERAL);

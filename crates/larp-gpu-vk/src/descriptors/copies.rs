@@ -77,7 +77,7 @@ impl DescriptorManager {
                         len += 1;
                     }
                     if len > 0 {
-                        ctx.apply(&[], &copies[..len]);
+                        ctx.copy(&copies[..len]);
                     }
                 }
                 dst_entry.slots.store(dst_slot as usize, mask);
@@ -125,7 +125,7 @@ impl DescriptorManager {
                 }
             }
             if !copies.is_empty() {
-                ctx.apply(&[], &copies);
+                ctx.copy(&copies);
             }
             for (i, &mask) in src_masks.iter().enumerate() {
                 dst_entry.slots.store(dst_slot as usize + i, mask);

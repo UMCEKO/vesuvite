@@ -1,8 +1,12 @@
 use super::geometry::{RegionLimits, Set0Geometry, plan_region_count, set0_desc_sizes};
 use super::layouts::{build_empty_set_layout, build_set0_layout};
+use super::descbuf::EncodedBatch;
+use super::raw::WRITE_CHUNK;
+use super::ring::{DirtyRun, FlipCommit, FlipPrep, SyncOutcome, SyncPrep};
 use super::*;
 use crate::device::DescBufferCaps;
-use std::sync::OnceLock;
+use std::ops::Range;
+use std::sync::{OnceLock, PoisonError};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -14,6 +18,8 @@ static IN_FLIGHT_SUBMITS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static SUMMARY_START: OnceLock<Instant> = OnceLock::new();
 static SUMMARY_LAST_MS: AtomicU64 = AtomicU64::new(0);
 const SUMMARY_PERIOD_MS: u64 = 5_000;
+const SET0_FENCE_TIMEOUT_NS: u64 = 10_000_000_000;
+const REPLAY_COPY_CHUNK: usize = 32;
 
 pub struct PinnedSubmitGuard(u32);
 
@@ -57,6 +63,30 @@ fn report_sync_hazard(ctx: &HazardCtx) {
             ctx.open,
         );
     }
+}
+
+fn in_flight_submits(target: usize) -> u32 {
+    IN_FLIGHT_SUBMITS
+        .get(target)
+        .map_or(0, |c| c.load(Ordering::Acquire))
+}
+
+fn report_ring_hazard(
+    ring: &FrameRing,
+    target: usize,
+    invalid: u32,
+    psos: (Option<u64>, Option<u64>),
+) {
+    report_sync_hazard(&HazardCtx {
+        gfx_pso: psos.0,
+        compute_pso: psos.1,
+        target,
+        cur: ring.current(),
+        inflight: in_flight_submits(target),
+        pending: ring.pending_len(target),
+        invalid,
+        open: ring.open_lists(target),
+    });
 }
 
 fn log_pinned_sync(target: usize, waits: u32, replayed: u64, psos: (Option<u64>, Option<u64>)) {
@@ -307,19 +337,11 @@ impl DescriptorManager {
         };
 
         let frame_set_count = backing.binds.len() as u32;
-        let mask_len = if frame_set_count > 1 {
-            view_slots.max(sampler_slots) as usize
+        let dirty_counts = if frame_set_count > 1 {
+            counts
         } else {
-            0
+            [0; SET0_BINDING_COUNT]
         };
-        let entries: Vec<FrameSet> = (0..frame_set_count)
-            .map(|_| FrameSet {
-                open_lists: 0,
-                pending: Vec::new(),
-                dirty_mask: vec![0u8; mask_len].into_boxed_slice(),
-                dirty: Vec::new(),
-            })
-            .collect();
 
         let mgr = Self {
             device,
@@ -329,20 +351,10 @@ impl DescriptorManager {
             set0_pool: backing.pool,
             set0_binds: backing.binds,
             descbuf: backing.descbuf,
-            sets: Mutex::new(FrameSets {
-                current: 0,
-                entries,
-                scratch_runs: Vec::new(),
-                scratch_copies: Vec::new(),
-                writes: 0,
-                replayed: 0,
-                flip_waits: 0,
-                flip_skips: 0,
-            }),
+            ring: RwLock::new(FrameRing::new(frame_set_count as usize, dirty_counts)),
             slot_stripes: make_slot_stripes(),
             tlas_needs_serial,
             tlas_gate: RwLock::new(()),
-            direct_writes: AtomicU64::new(0),
             empty_set_layout,
             view_slots,
             tlas_slots: tlas_count,
@@ -393,39 +405,55 @@ impl DescriptorManager {
         self.heaps.read().unwrap().get(&heap).cloned()
     }
 
+    fn read_ring(&self) -> std::sync::RwLockReadGuard<'_, FrameRing> {
+        self.ring.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write_ring(&self) -> std::sync::RwLockWriteGuard<'_, FrameRing> {
+        self.ring.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Lock order: heaps -> ring -> tlas_gate -> slot_stripes (ascending) -> ring entry pending.
     pub(super) fn with_set0_lock<R>(
         &self,
         stripes: StripeMask,
         has_tlas: bool,
-        f: impl FnOnce(&mut Set0UpdateCtx<'_>) -> R,
+        f: impl FnOnce(&Set0UpdateCtx<'_>) -> R,
     ) -> R {
+        let counters = &self.slot_stripes[stripes.lowest().unwrap_or(0)];
         let descbuf = self.descbuf.as_ref();
-        if self.set0_binds.len() == 1 {
-            let mut ctx = Set0UpdateCtx {
-                device: &self.device,
-                descbuf,
-                binds: &self.set0_binds,
-                target: Set0Target::Direct(&self.direct_writes),
-            };
-            // Serialize non-UAB TLAS updates across set0 while keeping UAB updates striped per slot.
+        let locked = |ctx: &Set0UpdateCtx<'_>| {
             with_striped_tlas_lock(
                 self.tlas_needs_serial,
                 &self.tlas_gate,
                 &self.slot_stripes,
                 stripes,
                 has_tlas,
-                || f(&mut ctx),
+                || f(ctx),
             )
-        } else {
-            let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ctx = Set0UpdateCtx {
+        };
+        if self.is_striped_direct() {
+            return locked(&Set0UpdateCtx {
                 device: &self.device,
                 descbuf,
-                binds: &self.set0_binds,
-                target: Set0Target::Buffered(&mut state),
-            };
-            f(&mut ctx)
+                bind: self.set0_binds[0],
+                sink: Set0Sink {
+                    ring: None,
+                    counters,
+                },
+            });
         }
+        let ring = self.read_ring();
+        let cur = ring.current();
+        locked(&Set0UpdateCtx {
+            device: &self.device,
+            descbuf,
+            bind: self.set0_binds[cur],
+            sink: Set0Sink {
+                ring: Some((&*ring, cur)),
+                counters,
+            },
+        })
     }
 
     pub(super) fn update_set0_slot(
@@ -435,7 +463,7 @@ impl DescriptorManager {
         mask: SlotMask,
         writes: &[Set0Write],
     ) {
-        // Resolve heap Arc before taking set0 locks so self.heaps is never nested inside stripes/sets.
+        // Resolve heap Arc before taking set0 locks so self.heaps is never nested inside ring/stripes.
         let entry = self.get_heap_entry(heap);
         let mut stripes = StripeMask::default();
         stripes.insert_range(slot, 1);
@@ -446,8 +474,23 @@ impl DescriptorManager {
                 has_tlas = true;
             }
         }
+        let mut batch = EncodedBatch::new();
+        let spilled: Vec<EncodedWrite>;
+        let prepared = match self.descbuf.as_ref() {
+            None => Set0Writes::Classic(writes),
+            Some(db) if writes.len() <= WRITE_CHUNK => {
+                for w in writes {
+                    batch.push(db.prepare(&self.device, w));
+                }
+                Set0Writes::Encoded(batch.as_slice())
+            }
+            Some(db) => {
+                spilled = writes.iter().map(|w| db.prepare(&self.device, w)).collect();
+                Set0Writes::Encoded(&spilled)
+            }
+        };
         self.with_set0_lock(stripes, has_tlas, |ctx| {
-            ctx.apply(writes, &[]);
+            ctx.write(prepared);
             if let Some(ref entry) = entry {
                 entry.slots.store(slot as usize, mask);
             }
@@ -463,13 +506,10 @@ impl DescriptorManager {
     }
 
     pub fn pin_current_set(&self) -> (u8, Set0Bind) {
-        if self.set0_binds.len() == 1 {
+        if self.is_striped_direct() {
             return (0, self.set0_binds[0]);
         }
-        let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = state.current;
-        let entry = &mut state.entries[idx];
-        entry.open_lists = entry.open_lists.saturating_add(1);
+        let idx = self.read_ring().pin();
         (idx as u8, self.set0_binds[idx])
     }
 
@@ -480,159 +520,119 @@ impl DescriptorManager {
             .unwrap_or(self.set0_binds[0])
     }
 
-    // Replays `dst`'s dirty runs from the latest set0 contents: set `src` (classic) or the host shadow (descbuf).
+    // Runs under ring write: copies `to`'s dirty runs from set `from` (classic) or the host shadow (descbuf).
     fn replay_dirty(
         &self,
-        device: &VkDevice,
-        state: &mut FrameSets,
-        src: usize,
-        dst: usize,
-    ) -> u64 {
-        let FrameSets {
-            entries,
-            scratch_runs,
-            scratch_copies,
-            ..
-        } = state;
-        let entry = &mut entries[dst];
-        let total = collect_dirty_runs(&mut entry.dirty, &mut entry.dirty_mask, scratch_runs);
-        if scratch_runs.is_empty() {
-            return 0;
-        }
+        from: usize,
+        to: usize,
+        runs: &[DirtyRun],
+        scratch: &mut Vec<Range<usize>>,
+    ) -> (u64, u64) {
         match (
             self.descbuf.as_ref(),
-            self.set0_binds[src],
-            self.set0_binds[dst],
+            self.set0_binds[from],
+            self.set0_binds[to],
         ) {
             (Some(db), _, Set0Bind::Region(region)) => {
-                for &(binding, start, len) in scratch_runs.iter() {
-                    db.replay_run(u32::from(region), binding, start, len);
-                }
+                db.replay_runs(u32::from(region), runs, scratch)
             }
             (None, Set0Bind::Set(src_set), Set0Bind::Set(dst_set)) => {
-                scratch_copies.clear();
-                scratch_copies.extend(
-                    scratch_runs
-                        .iter()
-                        .map(|&run| run_copy(src_set, dst_set, run)),
-                );
-                unsafe {
-                    device.raw.update_descriptor_sets(&[], scratch_copies);
+                let mut copies = [vk::CopyDescriptorSet::default(); REPLAY_COPY_CHUNK];
+                let mut bursts = 0u64;
+                for chunk in runs.chunks(REPLAY_COPY_CHUNK) {
+                    for (slot, &run) in copies.iter_mut().zip(chunk) {
+                        *slot = run_copy(src_set, dst_set, run);
+                    }
+                    unsafe {
+                        self.device
+                            .raw
+                            .update_descriptor_sets(&[], &copies[..chunk.len()]);
+                    }
+                    bursts += 1;
                 }
+                (0, bursts)
             }
             (_, src, dst) => {
                 unreachable!("set0 replay {src:?} -> {dst:?} does not match the descriptor mode")
             }
         }
-        total
     }
 
     pub fn release_pinned_set(&self, idx: u8, submitted: Option<(FenceHandle, u64)>) {
-        if self.set0_binds.len() <= 1 {
+        if self.is_striped_direct() {
             return;
         }
-        let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = state.entries.get_mut(idx as usize) else {
-            return;
-        };
-        entry.open_lists = entry.open_lists.saturating_sub(1);
-        if let Some((fence, val)) = submitted {
-            if let Some(existing) = entry.pending.iter_mut().find(|(f, _)| *f == fence) {
-                existing.1 = existing.1.max(val);
-            } else {
-                entry.pending.push((fence, val));
-            }
-        }
+        self.read_ring().release(idx as usize, submitted);
     }
 
     pub fn advance_frame(&self, device: &VkDevice) {
-        if self.set0_binds.len() <= 1 || device.diag.is_device_lost() {
+        self.log_sync_summary_throttled();
+        if self.is_striped_direct() || device.diag.is_device_lost() {
             return;
         }
         let mut counted_wait = false;
         loop {
-            let wait_target = {
-                let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-                let n = state.entries.len();
-                let prev = state.current;
-                let next = (prev + 1) % n;
-                if state.entries[next].open_lists > 0 {
-                    state.flip_skips += 1;
-                    let open = state.entries[next].open_lists;
-                    let skips = state.flip_skips;
-                    drop(state);
+            let ring = self.read_ring();
+            let prep = ring.prepare_flip(!counted_wait, |f| device.fence_value_raw(f));
+            match prep {
+                FlipPrep::Skip { next, open } => {
+                    let skips = ring.flip_skips();
+                    drop(ring);
                     self.warn_limited(format_args!(
                         "skipping set0 flip to slot {next}: open_lists={open} (skips={skips})"
                     ));
                     return;
                 }
-                let mut unready = None;
-                let mut invalid_drops = 0u32;
-                state.entries[next].pending.retain(|&(fence, val)| {
-                    let Some(cur) = device.fence_value_raw(fence) else {
-                        invalid_drops += 1;
-                        return false;
-                    };
-                    if cur >= val {
-                        false
-                    } else {
-                        if unready.is_none() {
-                            unready = Some((fence, val));
+                FlipPrep::Wait {
+                    next,
+                    fence,
+                    val,
+                    dropped,
+                    ..
+                } => {
+                    if dropped != 0 {
+                        report_ring_hazard(&ring, next, dropped, (None, None));
+                    }
+                    drop(ring);
+                    counted_wait = true;
+                    match device.fence_wait_cpu(fence, val, SET0_FENCE_TIMEOUT_NS) {
+                        Ok(true) | Err(BackendError::InvalidHandle(_)) => continue,
+                        Ok(false) => {
+                            self.read_ring().note_flip_skip();
+                            self.warn_limited(format_args!(
+                                "timed out waiting for set0 fence {fence:?} value {val}; skipping flip"
+                            ));
+                            return;
                         }
-                        true
+                        Err(_) => return,
                     }
-                });
-                if invalid_drops != 0 {
-                    report_sync_hazard(&HazardCtx {
-                        gfx_pso: None,
-                        compute_pso: None,
-                        target: next,
-                        cur: prev,
-                        inflight: IN_FLIGHT_SUBMITS
-                            .get(next)
-                            .map_or(0, |c| c.load(Ordering::Acquire)),
-                        pending: state.entries[next].pending.len(),
-                        invalid: invalid_drops,
-                        open: state.entries[next].open_lists,
+                }
+                FlipPrep::Ready {
+                    prev,
+                    next,
+                    dropped,
+                } => {
+                    if dropped != 0 {
+                        report_ring_hazard(&ring, next, dropped, (None, None));
+                    }
+                    drop(ring);
+                    let commit = self.write_ring().commit_flip(prev, |from, to, runs, scratch| {
+                        self.replay_dirty(from, to, runs, scratch)
                     });
-                }
-                if let Some(target) = unready {
-                    if !counted_wait {
-                        state.flip_waits += 1;
-                        counted_wait = true;
+                    match commit {
+                        FlipCommit::Retry => continue,
+                        FlipCommit::Stale | FlipCommit::Flipped { .. } => return,
                     }
-                    Some(target)
-                } else {
-                    let replayed_descs = self.replay_dirty(device, &mut state, prev, next);
-                    state.replayed += replayed_descs;
-                    state.current = next;
-                    None
                 }
-            };
-            let Some((fence, val)) = wait_target else {
-                return;
-            };
-            match device.fence_wait_cpu(fence, val, 10_000_000_000) {
-                Ok(true) | Err(BackendError::InvalidHandle(_)) => continue,
-                Ok(false) => {
-                    let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-                    state.flip_skips += 1;
-                    drop(state);
-                    self.warn_limited(format_args!(
-                        "timed out waiting for set0 fence {fence:?} value {val}; skipping flip"
-                    ));
-                    return;
-                }
-                Err(_) => return,
             }
         }
     }
 
     pub fn current_set0_index(&self) -> u8 {
-        if self.set0_binds.len() <= 1 {
+        if self.is_striped_direct() {
             return 0;
         }
-        self.sets.lock().unwrap_or_else(|e| e.into_inner()).current as u8
+        self.read_ring().current() as u8
     }
 
     pub fn pinned_sync_stats(&self) -> (u64, u64, u64) {
@@ -655,6 +655,7 @@ impl DescriptorManager {
         PinnedSubmitGuard(mask)
     }
 
+    // Must run with no ring guard held: telemetry() takes ring read.
     fn log_sync_summary_throttled(&self) {
         let now_ms = SUMMARY_START.get_or_init(Instant::now).elapsed().as_millis() as u64;
         let last = SUMMARY_LAST_MS.load(Ordering::Relaxed);
@@ -666,10 +667,22 @@ impl DescriptorManager {
             return;
         }
         let (waits, replay_calls, hazards) = self.pinned_sync_stats();
-        let (_, replayed_descs, flip_waits, flip_skips) = self.stats();
+        let t = self.telemetry();
         tracing::info!(
             target: "larp_gpu_vk::lat",
-            "set0 sync summary: sync_waits={waits} sync_replay_calls={replay_calls} replayed_descs={replayed_descs} flip_waits={flip_waits} flip_skips={flip_skips} hazards={hazards}"
+            "set0 sync summary: sync_waits={waits} sync_replay_calls={replay_calls} requested={} written={} elided={} replayed_descs={} replayed_bytes={} replay_bursts={} flip_waits={} flip_skips={} sampler_hits={} sampler_misses={} image_view_hits={} image_view_misses={} hazards={hazards}",
+            t.requested,
+            t.written,
+            t.elided,
+            t.replayed,
+            t.replayed_bytes,
+            t.replay_bursts,
+            t.flip_waits,
+            t.flip_skips,
+            t.sampler_hits,
+            t.sampler_misses,
+            t.image_view_hits,
+            t.image_view_misses,
         );
     }
 
@@ -679,7 +692,7 @@ impl DescriptorManager {
         idx: u8,
         psos: (Option<u64>, Option<u64>),
     ) -> BackendResult<(u32, u64)> {
-        if self.set0_binds.len() <= 1 || device.diag.is_device_lost() {
+        if self.is_striped_direct() || device.diag.is_device_lost() {
             return Ok((0, 0));
         }
         self.log_sync_summary_throttled();
@@ -687,83 +700,60 @@ impl DescriptorManager {
         let mut waits = 0u32;
         let mut replayed_total = 0u64;
         loop {
-            let wait_target = {
-                let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-                let cur = state.current;
-                if target == cur || target >= state.entries.len() || state.entries[target].dirty.is_empty() {
-                    drop(state);
-                    log_pinned_sync(target, waits, replayed_total, psos);
-                    return Ok((waits, replayed_total));
-                }
-                let mut unready = None;
-                let mut invalid_drops = 0u32;
-                state.entries[target].pending.retain(|&(fence, val)| {
-                    let Some(done) = device.fence_value_raw(fence) else {
-                        invalid_drops += 1;
-                        return false;
-                    };
-                    if done >= val {
-                        false
-                    } else {
-                        if unready.is_none() {
-                            unready = Some((fence, val));
+            let ring = self.read_ring();
+            match ring.prepare_sync(target, |f| device.fence_value_raw(f)) {
+                SyncPrep::NoOp => break,
+                SyncPrep::Wait { fence, val, .. } => {
+                    drop(ring);
+                    waits += 1;
+                    SYNC_WAITS.fetch_add(1, Ordering::Relaxed);
+                    match device.fence_wait_cpu(fence, val, SET0_FENCE_TIMEOUT_NS) {
+                        Ok(true) | Err(BackendError::InvalidHandle(_)) => continue,
+                        Ok(false) => {
+                            return Err(BackendError::Other(format!(
+                                "timed out syncing pinned set0 slot {target} for fence {fence:?} value {val}"
+                            )));
                         }
-                        true
+                        Err(err) => return Err(err),
                     }
-                });
-                if let Some(w) = unready {
-                    Some(w)
-                } else {
-                    let pending_left = state.entries[target].pending.len();
-                    let open_lists = state.entries[target].open_lists;
-                    let inflight = IN_FLIGHT_SUBMITS
-                        .get(target)
-                        .map_or(0, |c| c.load(Ordering::Acquire));
-                    if inflight != 0 || pending_left != 0 || invalid_drops != 0 {
-                        report_sync_hazard(&HazardCtx {
-                            gfx_pso: psos.0,
-                            compute_pso: psos.1,
-                            target,
-                            cur,
-                            inflight,
-                            pending: pending_left,
-                            invalid: invalid_drops,
-                            open: open_lists,
-                        });
-                    }
-                    let replayed_descs = self.replay_dirty(device, &mut state, cur, target);
-                    if replayed_descs > 0 {
-                        state.replayed += replayed_descs;
-                        replayed_total += replayed_descs;
-                        SYNC_REPLAY_CALLS.fetch_add(1, Ordering::Relaxed);
-                    }
-                    None
                 }
-            };
-            let Some((fence, val)) = wait_target else {
-                log_pinned_sync(target, waits, replayed_total, psos);
-                return Ok((waits, replayed_total));
-            };
-            waits += 1;
-            SYNC_WAITS.fetch_add(1, Ordering::Relaxed);
-            match device.fence_wait_cpu(fence, val, 10_000_000_000) {
-                Ok(true) | Err(BackendError::InvalidHandle(_)) => continue,
-                Ok(false) => {
-                    return Err(BackendError::Other(format!(
-                        "timed out syncing pinned set0 slot {target} for fence {fence:?} value {val}"
-                    )));
+                SyncPrep::Ready { dropped } => {
+                    if in_flight_submits(target) != 0
+                        || ring.pending_len(target) != 0
+                        || dropped != 0
+                    {
+                        report_ring_hazard(&ring, target, dropped, psos);
+                    }
+                    drop(ring);
+                    let outcome = self.write_ring().commit_sync(target, |from, to, runs, scratch| {
+                        self.replay_dirty(from, to, runs, scratch)
+                    });
+                    match outcome {
+                        SyncOutcome::Retry => continue,
+                        SyncOutcome::Clean => break,
+                        SyncOutcome::Replayed(commit) => {
+                            replayed_total += commit.replayed;
+                            SYNC_REPLAY_CALLS.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
                 }
-                Err(err) => return Err(err),
             }
         }
+        log_pinned_sync(target, waits, replayed_total, psos);
+        Ok((waits, replayed_total))
+    }
+
+    pub(super) fn telemetry(&self) -> Set0Telemetry {
+        let cache = self
+            .descbuf
+            .as_ref()
+            .map_or((0, 0, 0, 0), DescBufSet0::cache_stats);
+        Set0Telemetry::gather(&self.slot_stripes[..], &self.read_ring(), cache)
     }
 
     pub fn stats(&self) -> (u64, u64, u64, u64) {
-        if self.set0_binds.len() == 1 {
-            return (self.direct_writes.load(Ordering::Relaxed), 0, 0, 0);
-        }
-        let state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        (state.writes, state.replayed, state.flip_waits, state.flip_skips)
+        self.telemetry().frame_stats()
     }
 
     pub(super) fn warn_limited(&self, msg: impl std::fmt::Display) {
