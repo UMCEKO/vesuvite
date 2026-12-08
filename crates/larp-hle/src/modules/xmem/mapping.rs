@@ -362,7 +362,8 @@ pub(super) fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usiz
 /// told so (`larp_gpu::title_memory_view_again`: as for what stays of a
 /// view `unmap` cuts).
 pub(super) fn lift(physical: &mut Physical, at: usize) {
-    let Some((size, _)) = physical.views.remove(&at) else {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let Some((size, slice)) = physical.views.remove(&at) else {
         return;
     };
     larp_gpu::title_memory_view_again(at, size);
@@ -377,6 +378,17 @@ pub(super) fn lift(physical: &mut Physical, at: usize) {
         ) != 0
     });
     #[cfg(target_os = "linux")]
+    let unmapped = placeholder(at, size, slice.section.4);
+    if unmapped {
+        physical.placeholders.one(at, size);
+    }
+    larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
+}
+
+/// Puts a placeholder in place of the view `[at, at + size)`, and forgets it as an alias pool view if it was one.
+#[cfg(target_os = "linux")]
+fn placeholder(at: usize, size: usize, pool: bool) -> bool {
+    let mut pool_views = pool.then(pool_views_mut);
     let unmapped = larp_gpu::mapping_call(true, || unsafe {
         libc::mmap(
             at as *mut c_void,
@@ -387,10 +399,10 @@ pub(super) fn lift(physical: &mut Physical, at: usize) {
             0,
         ) != libc::MAP_FAILED
     });
-    if unmapped {
-        physical.placeholders.one(at, size);
+    if let Some(views) = pool_views.as_mut() {
+        views.remove(&at);
     }
-    larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
+    unmapped
 }
 
 pub(super) fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
@@ -507,11 +519,15 @@ pub(super) fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice
     }
     #[cfg(target_os = "linux")]
     {
+        // The alias pool's views start with no access, as its uncommitted views on Windows; a touch commits a page (`alias_pool_pages`).
+        let pool = slice.section.4;
+        let mut pool_views = pool.then(pool_views_mut);
+        let prot = if pool { libc::PROT_NONE } else { libc::PROT_READ | libc::PROT_WRITE };
         let mapped = larp_gpu::mapping_call(false, || unsafe {
             libc::mmap(
                 base as *mut c_void,
                 len,
-                libc::PROT_READ | libc::PROT_WRITE,
+                prot,
                 libc::MAP_SHARED | libc::MAP_FIXED,
                 slice.section.0,
                 (slice.index * PAGE) as libc::off_t,
@@ -526,6 +542,10 @@ pub(super) fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice
             );
             return false;
         }
+        if let Some(views) = pool_views.as_mut() {
+            views.insert(base, len);
+        }
+        drop(pool_views);
         physical.placeholders.forget(base, len);
     }
     let (from, to) = (fresh.0.clamp(base, base + len), fresh.1.clamp(base, base + len));
@@ -676,18 +696,17 @@ pub(super) fn unmap(physical: &mut Physical, base: usize, len: usize) {
             ) != 0
         });
         #[cfg(target_os = "linux")]
-        let unmapped = larp_gpu::mapping_call(true, || unsafe {
-            libc::mmap(
-                at as *mut c_void,
-                size,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                -1,
-                0,
-            ) != libc::MAP_FAILED
-        });
+        let unmapped = placeholder(at, size, slice.section.4);
         if unmapped {
             physical.placeholders.one(at, size);
+        }
+        // Freed pages this view showed go back to the host unless another view still shows them (`punch`).
+        #[cfg(target_os = "linux")]
+        if unmapped {
+            let freed = slice.section.freed_in(slice.index + (gone - at) / PAGE..slice.index + (gone_end - at) / PAGE);
+            if !freed.is_empty() {
+                punch(physical, &slice.section, freed.into_iter());
+            }
         }
         larp_gpu::title_memory_view_call(false, size / PAGE, physical.views.len());
         let again = base.saturating_sub(at) + (at + size).saturating_sub(end);

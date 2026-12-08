@@ -177,14 +177,25 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
+#[cfg(test)]
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    auto_stream_budget_for(asked, process_budget, physical, 0)
+}
+
+/// [`auto_stream_budget`] with the launch's `--card-budget` (`card_asked`, 0: none), which makes a large card a small one for this.
+fn auto_stream_budget_for(asked: u64, process_budget: u64, physical: u64, card_asked: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    let class = match (card_asked, physical) {
+        (0, p) => p,
+        (a, 0) => a,
+        (a, p) => a.min(p),
+    };
+    if class == 0 || class >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    (process_budget.min(class) / 3) & !0xFFFF
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -229,10 +240,17 @@ fn budget_from(from: u8) -> &'static str {
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let card_asked = crate::cardmem::asked();
+    let source = if asked != 0 {
+        "--stream-budget"
+    } else if card_asked != 0 && (physical == 0 || card_asked < physical) {
+        "auto for --card-budget"
+    } else {
+        "auto for this card's memory"
+    };
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let asked = auto_stream_budget_for(asked, process, physical, card_asked);
     if asked == 0 {
         return;
     }
@@ -881,3 +899,27 @@ pub use report::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod card_budget_tests {
+    use super::auto_stream_budget_for as auto;
+
+    const G: u64 = 1 << 30;
+    const M: u64 = 1 << 20;
+
+    #[test]
+    fn card_budget_makes_a_large_card_small() {
+        assert_eq!(auto(0, 8 * G, 16 * G, 8 * G), (8 * G / 3) & !0xFFFF);
+        assert_eq!(auto(0, 6 * G, 24 * G, 9 * G), 2 * G);
+        assert_eq!(auto(0, 16 * G, 24 * G, 12 * G), 0);
+        assert_eq!(auto(0, 10 * G, 24 * G, 10 * G), 0);
+        assert_eq!(auto(0, 8 * G, 0, 8 * G), (8 * G / 3) & !0xFFFF);
+        assert_eq!(auto(0, 0, 0, 8 * G), 0);
+    }
+
+    #[test]
+    fn stream_budget_and_pressure_alone_rule() {
+        assert_eq!(auto(2000 * M, 8 * G, 24 * G, 8 * G), 2000 * M);
+        assert_eq!(auto(0, 8 * G, 16 * G, 0), 0);
+    }
+}

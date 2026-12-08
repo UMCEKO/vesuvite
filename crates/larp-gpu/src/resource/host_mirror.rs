@@ -321,6 +321,30 @@ pub(super) fn host_texture(
     }
 }
 
+/// The account's count a streamed placement of kind `how` is in, and whether it was placed on 4 KiB.
+#[cfg(target_os = "linux")]
+fn streamed_counts(how: u32, saved: u64) -> (Option<usize>, bool) {
+    let kind = match how {
+        1 => Some(crate::cardmem::PAST_TARGET),
+        3 => Some(crate::cardmem::OWN_HEAP),
+        _ => None,
+    };
+    (kind, how == 2 || saved > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn count_streamed(how: u32, saved: u64) {
+    let (kind, small) = streamed_counts(how, saved);
+    if let Some(kind) = kind {
+        crate::cardmem::add(kind, 1);
+    }
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
+    if small {
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn host_texture(
     desc: &ResourceDesc,
@@ -368,7 +392,10 @@ pub(super) fn host_texture(
     });
     let abi_d = to_abi_desc(&d);
     let Some(title) = title else {
-        let (image, _) = backend.alloc_streamed_image(&abi_d, state, true).ok()?;
+        const STREAMED_BLOCK: u64 = 64 << 20;
+        let grow = crate::cardmem::may_grow(STREAMED_BLOCK);
+        let (image, info) = backend.alloc_streamed_image(&abi_d, state, grow).ok()?;
+        count_streamed(info.how, info.saved);
         backend.set_image_debug_name(image, &format!("placed texture {}x{} f{}", d.width, d.height, d.format));
         return Some((image, Box::default()));
     };
@@ -413,4 +440,19 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     }
     let r = resource(this);
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod streamed_count_tests {
+    use super::streamed_counts;
+    use crate::cardmem::{OWN_HEAP, PAST_TARGET};
+
+    #[test]
+    fn streamed_kinds_and_small_pages() {
+        assert_eq!(streamed_counts(0, 0), (None, false));
+        assert_eq!(streamed_counts(1, 0), (Some(PAST_TARGET), false));
+        assert_eq!(streamed_counts(1, 4096), (Some(PAST_TARGET), true));
+        assert_eq!(streamed_counts(2, 61440), (None, true));
+        assert_eq!(streamed_counts(3, 0), (Some(OWN_HEAP), false));
+    }
 }

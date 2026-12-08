@@ -669,7 +669,208 @@ fn log_memory_map() {
 }
 
 #[cfg(target_os = "linux")]
-fn log_memory_map() {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum MapKind {
+    XmemPhys = 0,
+    TitleVa,
+    GpuDriver,
+    AnonHeap,
+    Other,
+}
+
+#[cfg(target_os = "linux")]
+const MAP_KINDS: [&str; 5] = ["xmem_phys_memfd", "title_va", "gpu_driver", "anon_heap", "other"];
+
+#[cfg(target_os = "linux")]
+fn map_kind(start: u64, path: &str) -> MapKind {
+    if path.starts_with("/memfd:xmem-phys") || path.starts_with("/memfd:larp_xmem") {
+        MapKind::XmemPhys
+    } else if path.starts_with("/dev/nvidia") || path.starts_with("/dev/dri/") {
+        MapKind::GpuDriver
+    } else if start < (1u64 << 40) {
+        MapKind::TitleVa
+    } else if path.is_empty() || path == "[heap]" {
+        MapKind::AnonHeap
+    } else {
+        MapKind::Other
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn smaps_header(line: &str) -> Option<(u64, &str)> {
+    let mut fields = line.split_whitespace();
+    let (lo, hi) = fields.next()?.split_once('-')?;
+    let start = u64::from_str_radix(lo, 16).ok()?;
+    u64::from_str_radix(hi, 16).ok()?;
+    let mut rest = line.trim_start();
+    for _ in 0..5 {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest = rest[end..].trim_start();
+    }
+    Some((start, rest.trim()))
+}
+
+#[cfg(target_os = "linux")]
+fn kb_field(line: &str, key: &str) -> Option<u64> {
+    let value = line.strip_prefix(key)?.trim_start().strip_suffix("kB")?.trim();
+    value.parse::<u64>().ok().map(|kb| kb.saturating_mul(1024))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_smaps(text: &str) -> ([[u64; 3]; 5], [u64; 5]) {
+    let mut bytes = [[0u64; 3]; 5];
+    let mut counts = [0u64; 5];
+    let mut kind = None;
+    for line in text.lines() {
+        if let Some((start, path)) = smaps_header(line) {
+            let k = map_kind(start, path) as usize;
+            counts[k] += 1;
+            kind = Some(k);
+        } else if let Some(k) = kind {
+            for (slot, key) in ["Size:", "Rss:", "Anonymous:"].into_iter().enumerate() {
+                if let Some(v) = kb_field(line, key) {
+                    bytes[k][slot] = bytes[k][slot].saturating_add(v);
+                }
+            }
+        }
+    }
+    (bytes, counts)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_keys<const N: usize>(text: &str, keys: [&str; N]) -> [u64; N] {
+    let mut out = [0u64; N];
+    for line in text.lines() {
+        for (slot, key) in keys.iter().enumerate() {
+            if let Some(v) = kb_field(line, key) {
+                out[slot] = v;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn parse_status_rss(text: &str) -> [u64; 3] {
+    parse_keys(text, ["RssAnon:", "RssFile:", "RssShmem:"])
+}
+
+#[cfg(target_os = "linux")]
+fn parse_rollup(text: &str) -> [u64; 4] {
+    parse_keys(text, ["Rss:", "Pss:", "Anonymous:", "Swap:"])
+}
+
+/// Logs the process's mappings by kind, from the kernel's own account.
+#[cfg(target_os = "linux")]
+fn log_memory_map() {
+    let started = std::time::Instant::now();
+    let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+        return;
+    };
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let (bytes, counts) = parse_smaps(&smaps);
+    let [rss, pss, anon, swap] = parse_rollup(&rollup);
+    let [rss_anon, rss_file, rss_shmem] = parse_status_rss(&status);
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let kinds: Vec<String> = (0..MAP_KINDS.len())
+        .map(|k| {
+            format!(
+                "{} {}: {:.0} MB ({:.0} MB resident)",
+                MAP_KINDS[k],
+                counts[k],
+                mb(bytes[k][0]),
+                mb(bytes[k][1])
+            )
+        })
+        .collect();
+    tracing::debug!(
+        "memory map, {} mappings in {:.0} ms: {}; rollup rss {:.0} MB pss {:.0} MB anon {:.0} MB swap {:.0} MB; status RssAnon {:.0} MB RssFile {:.0} MB RssShmem {:.0} MB",
+        counts.iter().sum::<u64>(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        kinds.join("; "),
+        mb(rss),
+        mb(pss),
+        mb(anon),
+        mb(swap),
+        mb(rss_anon),
+        mb(rss_file),
+        mb(rss_shmem)
+    );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod map_tests {
+    use super::*;
+
+    #[test]
+    fn map_kind_orders_memfd_and_devices_before_title_addresses() {
+        assert_eq!(map_kind(0x1000_0000, "/memfd:xmem-phys (deleted)"), MapKind::XmemPhys);
+        assert_eq!(map_kind(0x1000_0000, "/memfd:larp_xmem (deleted)"), MapKind::XmemPhys);
+        assert_eq!(map_kind(0x1000_0000, "/dev/nvidia0"), MapKind::GpuDriver);
+        assert_eq!(map_kind(0x7f00_0000_0000, "/dev/dri/renderD128"), MapKind::GpuDriver);
+        assert_eq!(map_kind(0x1000_0000, ""), MapKind::TitleVa);
+        assert_eq!(map_kind((1 << 40) - 1, "/lib/x.so"), MapKind::TitleVa);
+        assert_eq!(map_kind(1 << 40, ""), MapKind::AnonHeap);
+        assert_eq!(map_kind(1 << 40, "[heap]"), MapKind::AnonHeap);
+        assert_eq!(map_kind(1 << 40, "/usr/lib/libc.so.6"), MapKind::Other);
+    }
+
+    #[test]
+    fn parse_smaps_sums_by_kind() {
+        let text = "\
+7f0000000000-7f0000100000 rw-s 00000000 00:01 123 /memfd:xmem-phys (deleted)
+Size:               1024 kB
+Rss:                 512 kB
+Anonymous:             0 kB
+7f0000200000-7f0000300000 rw-s 00000000 00:01 124 /memfd:xmem-phys (deleted)
+Size:               1024 kB
+Rss:                 256 kB
+Anonymous:             4 kB
+10000000-10100000 rw-p 00000000 00:00 0
+Size:               1024 kB
+Rss:                 100 kB
+Anonymous:            100 kB
+7f1000000000-7f1000001000 rw-p 00000000 00:00 0 [heap]
+Size:                  4 kB
+Rss:                   4 kB
+Anonymous:             4 kB
+7f2000000000-7f2000001000 r--p 00000000 08:01 9 /usr/lib/libc.so.6
+Size:                  4 kB
+Rss:                   4 kB
+Anonymous:             0 kB
+7f3000000000-7f3000001000 rw-s 00000000 00:05 9 /dev/nvidiactl
+Size:                  8 kB
+Rss:                   8 kB
+Anonymous:             0 kB
+";
+        let (bytes, counts) = parse_smaps(text);
+        assert_eq!(counts, [2, 1, 1, 1, 1]);
+        assert_eq!(bytes[MapKind::XmemPhys as usize], [2 << 20, 768 << 10, 4 << 10]);
+        assert_eq!(bytes[MapKind::TitleVa as usize], [1 << 20, 100 << 10, 100 << 10]);
+        assert_eq!(bytes[MapKind::GpuDriver as usize], [8 << 10, 8 << 10, 0]);
+        assert_eq!(bytes[MapKind::AnonHeap as usize], [4 << 10, 4 << 10, 4 << 10]);
+        assert_eq!(bytes[MapKind::Other as usize], [4 << 10, 4 << 10, 0]);
+    }
+
+    #[test]
+    fn parse_status_and_rollup() {
+        let status = "Name:\tlarp\nRssAnon:\t    1832 kB\nRssFile:\t     100 kB\nRssShmem:\t       8 kB\n";
+        assert_eq!(parse_status_rss(status), [1832 << 10, 100 << 10, 8 << 10]);
+        assert_eq!(parse_status_rss("RssAnon:\t    1 kB\n"), [1 << 10, 0, 0]);
+        assert_eq!(parse_status_rss(""), [0, 0, 0]);
+        let rollup = "55d0-7ffd ---p 00000000 00:00 0 [rollup]\nRss:                 300 kB\nPss:                 200 kB\nAnonymous:           100 kB\nSwap:                  5 kB\n";
+        assert_eq!(parse_rollup(rollup), [300 << 10, 200 << 10, 100 << 10, 5 << 10]);
+        assert_eq!(parse_rollup("Rss: 7 kB\n"), [7 << 10, 0, 0, 0]);
+    }
+
+    #[test]
+    fn parse_smaps_ignores_garbage() {
+        assert_eq!(parse_smaps(""), ([[0; 3]; 5], [0; 5]));
+        assert_eq!(parse_smaps("Rss: 100 kB\nSize: 4 kB\nnonsense\n"), ([[0; 3]; 5], [0; 5]));
+    }
+}
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
