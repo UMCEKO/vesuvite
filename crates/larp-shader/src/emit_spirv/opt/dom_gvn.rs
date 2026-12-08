@@ -196,7 +196,7 @@ impl DomWalkCtx<'_> {
         }
     }
 
-    pub(super) fn walk(&mut self, u: usize) {
+    pub(super) fn walk(&mut self, u: usize, is_precise: &[bool]) {
         let blk_id = self.dom.rpo[u];
         let gvn_mark = self.gvn_undo.len();
         let facts_mark = self.facts_undo.len();
@@ -300,10 +300,12 @@ impl DomWalkCtx<'_> {
                     }
                     let non_uniform = (id as usize) < self.is_non_uniform.len()
                         && self.is_non_uniform[id as usize];
+                    let precise = is_precise.get(id as usize).copied().unwrap_or(false);
                     let key = GvnKey {
                         opc,
                         ty,
                         non_uniform,
+                        precise,
                         args,
                     };
                     if let Some(&existing) = self.gvn.get(&key) {
@@ -350,10 +352,12 @@ impl DomWalkCtx<'_> {
                 {
                     let non_uniform = (id as usize) < self.is_non_uniform.len()
                         && self.is_non_uniform[id as usize];
+                    let precise = is_precise.get(id as usize).copied().unwrap_or(false);
                     let key = GvnKey {
                         opc,
                         ty,
                         non_uniform,
+                        precise,
                         args: inst[3..].to_vec(),
                     };
                     if let Some(&existing) = blk_sb_loads.get(&key) {
@@ -412,7 +416,7 @@ impl DomWalkCtx<'_> {
                     self.record_fact(cond, false);
                 }
             }
-            self.walk(c);
+            self.walk(c, is_precise);
             while self.facts_undo.len() > c_fact_mark {
                 let (k, prev) = self.facts_undo.pop().unwrap();
                 match prev {
@@ -475,6 +479,7 @@ pub(super) fn run_domtree_gvn_facts(
     let n_ids = t.val_ty.len();
     let mut is_non_uniform = vec![false; n_ids];
     let mut has_other_dec = vec![false; n_ids];
+    let mut is_precise = vec![false; n_ids];
     let mut is_non_writable = vec![false; n_ids];
     let mut is_vol_coh = vec![false; n_ids];
     let mut is_helper_invocation = vec![false; n_ids];
@@ -492,6 +497,8 @@ pub(super) fn run_domtree_gvn_facts(
             if target < n_ids {
                 if decoration == dec::NON_UNIFORM {
                     is_non_uniform[target] = true;
+                } else if decoration == dec::NO_CONTRACTION {
+                    is_precise[target] = true;
                 } else {
                     has_other_dec[target] = true;
                     if decoration == dec::NON_WRITABLE {
@@ -798,7 +805,7 @@ pub(super) fn run_domtree_gvn_facts(
         changed: false,
         branch_folded: false,
     };
-    ctx.walk(0);
+    ctx.walk(0, &is_precise);
     let walk_changed = ctx.changed;
     let walk_branch_folded = ctx.branch_folded;
     let mem_info = GvnMemInfo {

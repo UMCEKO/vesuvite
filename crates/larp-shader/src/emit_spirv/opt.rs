@@ -4,8 +4,8 @@ use std::sync::OnceLock;
 use super::builder::{SpvBuilder, for_each_id_operand, is_void_op};
 use super::types::{BlockId, SpvId, builtin, dec, glsl_op, mem_op, op, storage};
 
-const SSA_MAX_PHIS_PER_VAR: usize = 12;
-const SSA_MAX_TOTAL_PHIS: usize = 2000;
+const SSA_PHI_WORD_RATIO: usize = 2;
+const SSA_MAX_TOTAL_INCOMING: usize = 1 << 17;
 
 struct OptTables {
     val_ty: Vec<SpvId>,
@@ -36,6 +36,7 @@ struct GvnKey {
     opc: u16,
     ty: SpvId,
     non_uniform: bool,
+    precise: bool,
     args: Vec<u32>,
 }
 

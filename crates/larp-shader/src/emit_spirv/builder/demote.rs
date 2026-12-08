@@ -1,5 +1,40 @@
 use super::*;
 
+/// Euler-tour entry/exit stamps of the dominator tree rooted at block 0; unreached blocks keep `tin == u32::MAX`.
+pub(super) fn euler_dom(idom: &[Option<usize>]) -> (Vec<u32>, Vec<u32>) {
+    let m = idom.len();
+    let mut tin = vec![u32::MAX; m];
+    let mut tout = vec![0u32; m];
+    if m == 0 {
+        return (tin, tout);
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for (b, p) in idom.iter().enumerate().skip(1) {
+        if let &Some(p) = p
+            && p != b
+        {
+            children[p].push(b);
+        }
+    }
+    let mut timer = 0u32;
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    tin[0] = timer;
+    timer += 1;
+    while let Some(&mut (u, ref mut next)) = stack.last_mut() {
+        if let Some(&c) = children[u].get(*next) {
+            *next += 1;
+            tin[c] = timer;
+            timer += 1;
+            stack.push((c, 0));
+        } else {
+            tout[u] = timer;
+            timer += 1;
+            stack.pop();
+        }
+    }
+    (tin, tout)
+}
+
 impl SpvBuilder {
     pub fn demote_non_dominated_ssa(&mut self, block_order: &[BlockId]) {
         let m = block_order.len();
@@ -53,20 +88,10 @@ impl SpvBuilder {
                 }
             }
         }
-        let dom = |a: usize, mut b: usize| -> bool {
-            if a == b {
-                return true;
-            }
-            while let Some(p) = idom[b] {
-                if p == a {
-                    return true;
-                }
-                if p == b {
-                    break;
-                }
-                b = p;
-            }
-            false
+        let (tin, tout) = euler_dom(&idom);
+        let dom = |a: usize, b: usize| -> bool {
+            a == b
+                || (tin[a] != u32::MAX && tin[b] != u32::MAX && tin[a] <= tin[b] && tout[b] <= tout[a])
         };
 
         let mut need_spill: Vec<(SpvId, SpvId)> = Vec::new();

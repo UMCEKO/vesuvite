@@ -198,6 +198,8 @@ impl<'a> LowerCtx<'a> {
             pair: None,
             no_barrier,
             flat_tid: None,
+            guard_scope: Default::default(),
+            vote_memo: Default::default(),
             input_semantics: Vec::new(),
             output_semantics: Vec::new(),
             prim_output_semantics: Vec::new(),

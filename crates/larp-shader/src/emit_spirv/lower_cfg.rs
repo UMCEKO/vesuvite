@@ -110,6 +110,8 @@ struct Structurizer<'a> {
 
 mod plan;
 mod region;
+#[cfg(test)]
+mod region_tests;
 mod exit;
 mod graph;
 use self::graph::*;

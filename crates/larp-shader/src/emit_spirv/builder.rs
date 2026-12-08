@@ -68,6 +68,8 @@ mod type_keys;
 mod constants;
 mod block_ops;
 mod demote;
+#[cfg(test)]
+mod demote_tests;
 mod bda;
 mod bda_vec;
 mod finish;

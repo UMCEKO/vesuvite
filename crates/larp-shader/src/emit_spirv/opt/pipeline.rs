@@ -657,18 +657,23 @@ pub(super) fn optimize_with_ssa(
             }
         }
 
-        if ssa_enabled
-            && !ssa_promoted
-            && promote_scalar_locals_ssa(b, entry, &active_blocks, &mut t)
-        {
-            ssa_promoted = true;
-            changed = true;
+        if ssa_enabled && !ssa_promoted {
+            let dom = DomTree::build(b, entry);
+            if promote_scalar_locals_ssa(b, &dom, &active_blocks, &mut t) {
+                ssa_promoted = true;
+                changed = true;
+            }
+            if eliminate_dead_local_stores(b, &dom, &active_blocks, &mut t) {
+                changed = true;
+            }
         }
 
         if !changed || pass == 1 {
             break;
         }
     }
+
+    retype_bitcast_phis_and_selects(b, &active_blocks, &mut t);
 
     let n_ids = t.val_ty.len();
     let mut use_count: Vec<u32> = vec![0; n_ids];

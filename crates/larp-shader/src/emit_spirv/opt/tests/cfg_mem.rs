@@ -284,7 +284,7 @@ use super::*;
 
         let order = super::super::optimize_with_ssa(&mut b, &order, true);
         let (spv, _) = b.finish(&order);
-        assert_eq!(count_fn_vars(&spv), 1);
-        assert_eq!(count_op(&spv, op::PHI), 1);
+        assert_eq!(count_fn_vars(&spv), 0);
+        assert_eq!(count_op(&spv, op::PHI), 15);
         validate_spirv(&spv).expect("self-validate budgeted pruned ssa spirv");
     }

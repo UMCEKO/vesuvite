@@ -7,7 +7,15 @@ pub(in crate::emit_spirv) fn opt_enabled() -> bool {
 
 pub(super) fn opt_ssa_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_SHADER_OPT_SSA").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| parse_ssa_flag(std::env::var_os("LARP_SHADER_OPT_SSA").as_deref()))
+}
+
+pub(super) fn parse_ssa_flag(v: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = v else {
+        return true;
+    };
+    let v = v.to_string_lossy();
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
 }
 
 pub(super) fn resolve(alias: &mut [SpvId], mut id: SpvId) -> SpvId {

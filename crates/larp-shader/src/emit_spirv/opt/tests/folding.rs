@@ -166,3 +166,246 @@ use super::*;
         assert_eq!(count_op(&spv, op::BRANCH_CONDITIONAL), 1);
         validate_spirv(&spv).expect("self-validate domtree facts spirv");
     }
+
+    fn result_tys(spv: &[u32], target: u16) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut i = 5usize;
+        while i < spv.len() {
+            let wc = (spv[i] >> 16) as usize;
+            if (spv[i] & 0xffff) as u16 == target && wc >= 3 {
+                out.push(spv[i + 1]);
+            }
+            i += wc;
+        }
+        out
+    }
+
+    fn find_inst(spv: &[u32], target: u16, pred: impl Fn(&[u32]) -> bool) -> Option<Vec<u32>> {
+        let mut i = 5usize;
+        while i < spv.len() {
+            let wc = (spv[i] >> 16) as usize;
+            if (spv[i] & 0xffff) as u16 == target && pred(&spv[i..i + wc]) {
+                return Some(spv[i..i + wc].to_vec());
+            }
+            i += wc;
+        }
+        None
+    }
+
+    struct RetypeFixture {
+        b: SpvBuilder,
+        u32_ty: u32,
+        f32_ty: u32,
+        bool_ty: u32,
+        addr: u32,
+        size: u32,
+        zero_va: u32,
+        sink_va: u32,
+    }
+
+    fn retype_fixture() -> RetypeFixture {
+        let mut b = SpvBuilder::new(5);
+        b.add_exec_mode(exec_mode::LOCAL_SIZE, &[32, 1, 1]);
+        let u32_ty = b.ty_u32();
+        let f32_ty = b.ty_f32();
+        let bool_ty = b.ty_bool();
+        let addr = b.const_u64(0x1000);
+        let size = b.const_u32(256);
+        let zero_va = b.const_u64(0x2000);
+        let sink_va = b.const_u64(0x3000);
+        RetypeFixture {
+            b,
+            u32_ty,
+            f32_ty,
+            bool_ty,
+            addr,
+            size,
+            zero_va,
+            sink_va,
+        }
+    }
+
+    impl RetypeFixture {
+        fn load_f32(&mut self, blk: u32, byte_off: u32) -> (u32, u32) {
+            let off = self.b.const_u32(byte_off);
+            let raw =
+                self.b.call_bda_load_u32(blk, self.addr, self.size, off, self.zero_va, true);
+            let f = self.b.emit_res(blk, op::CONVERT_U_TO_F, self.f32_ty, &[raw]);
+            (raw, f)
+        }
+
+        fn store_f32(&mut self, blk: u32, v: u32, byte_off: u32) {
+            let off = self.b.const_u32(byte_off);
+            let u = self.b.emit_res(blk, op::CONVERT_F_TO_U, self.u32_ty, &[v]);
+            self.b.call_bda_store_u32(blk, self.addr, self.size, off, u, self.sink_va);
+        }
+
+        fn store_u32(&mut self, blk: u32, v: u32, byte_off: u32) {
+            let off = self.b.const_u32(byte_off);
+            self.b.call_bda_store_u32(blk, self.addr, self.size, off, v, self.sink_va);
+        }
+    }
+
+    #[test]
+    fn retypes_bitcast_phi_with_neg_zero_const_to_f32() {
+        let mut fx = retype_fixture();
+        let (u32_ty, f32_ty, bool_ty) = (fx.u32_ty, fx.f32_ty, fx.bool_ty);
+        let entry = fx.b.new_block();
+        let then_blk = fx.b.new_block();
+        let merge = fx.b.new_block();
+        let c0 = fx.b.const_u32(0);
+        let neg0 = fx.b.const_u32(0x8000_0000);
+        let (raw, xf) = fx.load_f32(entry, 0);
+        let xu = fx.b.emit_res(entry, op::BITCAST, u32_ty, &[xf]);
+        let cond = fx.b.emit_res(entry, op::I_NOT_EQUAL, bool_ty, &[raw, c0]);
+        fx.b.terminate_selection(entry, cond, then_blk, merge, merge);
+        fx.b.terminate_branch(then_blk, merge);
+        let phi = fx.b.emit_phi(merge, u32_ty);
+        fx.b.set_phi_operands(merge, phi, &[(xu, entry), (neg0, then_blk)]);
+        let pf = fx.b.emit_res(merge, op::BITCAST, f32_ty, &[phi]);
+        let sum = fx.b.emit_res(merge, op::F_ADD, f32_ty, &[pf, xf]);
+        fx.store_f32(merge, sum, 0);
+        fx.b.terminate_return(merge);
+
+        let (spv, _) = fx.b.finish(&[entry, then_blk, merge]);
+        assert_eq!(count_op(&spv, op::BITCAST), 0);
+        assert_eq!(result_tys(&spv, op::PHI), vec![f32_ty]);
+        let neg0_f32 = |w: &[u32]| w.len() == 4 && w[1] == f32_ty && w[3] == 0x8000_0000;
+        assert!(find_inst(&spv, op::CONSTANT, neg0_f32).is_some());
+        validate_spirv(&spv).expect("self-validate retyped phi spirv");
+        run_spirv_val(&spv);
+    }
+
+    #[test]
+    fn retypes_loop_phi_and_select_cycle_to_f32() {
+        let mut fx = retype_fixture();
+        let (u32_ty, f32_ty, bool_ty) = (fx.u32_ty, fx.f32_ty, fx.bool_ty);
+        let entry = fx.b.new_block();
+        let hdr = fx.b.new_block();
+        let body = fx.b.new_block();
+        let cont = fx.b.new_block();
+        let exit = fx.b.new_block();
+        let c0 = fx.b.const_u32(0);
+        let c1 = fx.b.const_u32(1);
+        let c10 = fx.b.const_u32(10);
+        let (_, xf) = fx.load_f32(entry, 0);
+        let (_, yf) = fx.load_f32(entry, 4);
+        let xu = fx.b.emit_res(entry, op::BITCAST, u32_ty, &[xf]);
+        let yu = fx.b.emit_res(entry, op::BITCAST, u32_ty, &[yf]);
+        fx.b.terminate_branch(entry, hdr);
+
+        let i_phi = fx.b.emit_phi(hdr, u32_ty);
+        let acc = fx.b.emit_phi(hdr, u32_ty);
+        let lp_cond = fx.b.emit_res(hdr, op::U_LESS_THAN, bool_ty, &[i_phi, c10]);
+        fx.b.terminate_loop_branch(hdr, exit, cont, Some((lp_cond, body, exit)), None);
+
+        let bit = fx.b.emit_res(body, op::BITWISE_AND, u32_ty, &[i_phi, c1]);
+        let odd = fx.b.emit_res(body, op::I_NOT_EQUAL, bool_ty, &[bit, c0]);
+        let sel = fx.b.emit_res(body, op::SELECT, u32_ty, &[odd, acc, yu]);
+        fx.b.terminate_branch(body, cont);
+
+        let i_next = fx.b.emit_res(cont, op::I_ADD, u32_ty, &[i_phi, c1]);
+        fx.b.terminate_branch(cont, hdr);
+        fx.b.set_phi_operands(hdr, i_phi, &[(c0, entry), (i_next, cont)]);
+        fx.b.set_phi_operands(hdr, acc, &[(xu, entry), (sel, cont)]);
+
+        let af = fx.b.emit_res(exit, op::BITCAST, f32_ty, &[acc]);
+        fx.store_f32(exit, af, 0);
+        fx.b.terminate_return(exit);
+
+        let (spv, _) = fx.b.finish(&[entry, hdr, body, cont, exit]);
+        assert_eq!(count_op(&spv, op::BITCAST), 0);
+        let mut phi_tys = result_tys(&spv, op::PHI);
+        phi_tys.sort_unstable();
+        let mut want = vec![u32_ty, f32_ty];
+        want.sort_unstable();
+        assert_eq!(phi_tys, want);
+        assert_eq!(result_tys(&spv, op::SELECT).iter().filter(|&&t| t == f32_ty).count(), 1);
+        validate_spirv(&spv).expect("self-validate retyped loop spirv");
+        run_spirv_val(&spv);
+    }
+
+    #[test]
+    fn keeps_u32_phi_with_integer_use() {
+        let mut fx = retype_fixture();
+        let (u32_ty, f32_ty, bool_ty) = (fx.u32_ty, fx.f32_ty, fx.bool_ty);
+        let entry = fx.b.new_block();
+        let then_blk = fx.b.new_block();
+        let merge = fx.b.new_block();
+        let c0 = fx.b.const_u32(0);
+        let c1 = fx.b.const_u32(1);
+        let (raw, xf) = fx.load_f32(entry, 0);
+        let xu = fx.b.emit_res(entry, op::BITCAST, u32_ty, &[xf]);
+        let cond = fx.b.emit_res(entry, op::I_NOT_EQUAL, bool_ty, &[raw, c0]);
+        fx.b.terminate_selection(entry, cond, then_blk, merge, merge);
+        fx.b.terminate_branch(then_blk, merge);
+        let phi = fx.b.emit_phi(merge, u32_ty);
+        fx.b.set_phi_operands(merge, phi, &[(xu, entry), (c1, then_blk)]);
+        let pf = fx.b.emit_res(merge, op::BITCAST, f32_ty, &[phi]);
+        fx.store_f32(merge, pf, 0);
+        let inc = fx.b.emit_res(merge, op::I_ADD, u32_ty, &[phi, c1]);
+        fx.store_u32(merge, inc, 4);
+        fx.b.terminate_return(merge);
+
+        let (spv, _) = fx.b.finish(&[entry, then_blk, merge]);
+        assert_eq!(result_tys(&spv, op::PHI), vec![u32_ty]);
+        assert_eq!(count_op(&spv, op::BITCAST), 2);
+        validate_spirv(&spv).expect("self-validate kept phi spirv");
+        run_spirv_val(&spv);
+    }
+
+    #[test]
+    fn keeps_u32_phi_with_integer_input() {
+        let mut fx = retype_fixture();
+        let (u32_ty, f32_ty, bool_ty) = (fx.u32_ty, fx.f32_ty, fx.bool_ty);
+        let entry = fx.b.new_block();
+        let then_blk = fx.b.new_block();
+        let merge = fx.b.new_block();
+        let c0 = fx.b.const_u32(0);
+        let c1 = fx.b.const_u32(1);
+        let (raw, xf) = fx.load_f32(entry, 0);
+        let xu = fx.b.emit_res(entry, op::BITCAST, u32_ty, &[xf]);
+        let cond = fx.b.emit_res(entry, op::I_NOT_EQUAL, bool_ty, &[raw, c0]);
+        fx.b.terminate_selection(entry, cond, then_blk, merge, merge);
+        let inc = fx.b.emit_res(then_blk, op::I_ADD, u32_ty, &[raw, c1]);
+        fx.b.terminate_branch(then_blk, merge);
+        let phi = fx.b.emit_phi(merge, u32_ty);
+        fx.b.set_phi_operands(merge, phi, &[(xu, entry), (inc, then_blk)]);
+        let pf = fx.b.emit_res(merge, op::BITCAST, f32_ty, &[phi]);
+        fx.store_f32(merge, pf, 0);
+        fx.b.terminate_return(merge);
+
+        let (spv, _) = fx.b.finish(&[entry, then_blk, merge]);
+        assert_eq!(result_tys(&spv, op::PHI), vec![u32_ty]);
+        assert_eq!(count_op(&spv, op::BITCAST), 2);
+        validate_spirv(&spv).expect("self-validate kept phi input spirv");
+        run_spirv_val(&spv);
+    }
+
+    #[test]
+    fn retypes_bitcast_select_and_keeps_bool_condition() {
+        let mut fx = retype_fixture();
+        let (u32_ty, f32_ty, bool_ty) = (fx.u32_ty, fx.f32_ty, fx.bool_ty);
+        let entry = fx.b.new_block();
+        let c0 = fx.b.const_u32(0);
+        let (raw, xf) = fx.load_f32(entry, 0);
+        let (_, yf) = fx.load_f32(entry, 4);
+        let xu = fx.b.emit_res(entry, op::BITCAST, u32_ty, &[xf]);
+        let yu = fx.b.emit_res(entry, op::BITCAST, u32_ty, &[yf]);
+        let cond = fx.b.emit_res(entry, op::I_NOT_EQUAL, bool_ty, &[raw, c0]);
+        let sel = fx.b.emit_res(entry, op::SELECT, u32_ty, &[cond, xu, yu]);
+        let sf = fx.b.emit_res(entry, op::BITCAST, f32_ty, &[sel]);
+        let sum = fx.b.emit_res(entry, op::F_ADD, f32_ty, &[sf, yf]);
+        fx.store_f32(entry, sum, 0);
+        fx.b.terminate_return(entry);
+
+        let (spv, _) = fx.b.finish(&[entry]);
+        assert_eq!(count_op(&spv, op::BITCAST), 0);
+        let sel_inst =
+            find_inst(&spv, op::SELECT, |w| w.len() == 6 && w[3] == cond).expect("select kept");
+        assert_eq!(sel_inst[1], f32_ty);
+        assert_eq!(sel_inst[3], cond);
+        assert_eq!(&sel_inst[4..], &[xf, yf]);
+        validate_spirv(&spv).expect("self-validate retyped select spirv");
+        run_spirv_val(&spv);
+    }

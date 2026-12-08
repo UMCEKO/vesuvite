@@ -1,20 +1,29 @@
 use super::*;
 
-pub(super) fn promote_scalar_locals_ssa(
-    b: &mut SpvBuilder,
-    entry: BlockId,
+struct LocalScan {
+    var_cands: Vec<SpvId>,
+    cand_idx: Vec<u32>,
+    var_scalar_ty: Vec<SpvId>,
+    escaped: Vec<bool>,
+    loads: Vec<u32>,
+    stores: Vec<u32>,
+    def_blks: Vec<Vec<usize>>,
+    use_before_def: Vec<Vec<usize>>,
+}
+
+impl LocalScan {
+    fn cand_of(&self, ptr: SpvId) -> Option<usize> {
+        let ci = *self.cand_idx.get(ptr as usize)?;
+        (ci != u32::MAX && !self.escaped[ci as usize]).then_some(ci as usize)
+    }
+}
+
+fn scan_scalar_locals(
+    b: &SpvBuilder,
+    dom: &DomTree,
     active_blocks: &[BlockId],
     t: &mut OptTables,
-) -> bool {
-    if b.local_vars.is_empty() {
-        return false;
-    }
-    let dom = DomTree::build(b, entry);
-    let m = dom.rpo.len();
-    if m == 0 {
-        return false;
-    }
-
+) -> Option<LocalScan> {
     let n_ids = t.val_ty.len();
     let mut is_scalar_ty = vec![false; n_ids];
     let mut fn_ptr_pointee = vec![0u32; n_ids];
@@ -72,10 +81,7 @@ pub(super) fn promote_scalar_locals_ssa(
         if opc == op::VARIABLE && len == 4 && b.local_vars[lv + 3] == storage::FUNCTION {
             let ptr_ty = b.local_vars[lv + 1] as usize;
             let var_id = b.local_vars[lv + 2];
-            if (var_id as usize) < n_ids
-                && !t.is_decorated[var_id as usize]
-                && ptr_ty < n_ids
-            {
+            if (var_id as usize) < n_ids && !t.is_decorated[var_id as usize] && ptr_ty < n_ids {
                 let pointee = fn_ptr_pointee[ptr_ty];
                 if (pointee as usize) < n_ids && is_scalar_ty[pointee as usize] {
                     var_scalar_ty[var_id as usize] = pointee;
@@ -86,7 +92,7 @@ pub(super) fn promote_scalar_locals_ssa(
         lv += len;
     }
     if var_cands.is_empty() {
-        return false;
+        return None;
     }
 
     let nc = var_cands.len();
@@ -99,9 +105,10 @@ pub(super) fn promote_scalar_locals_ssa(
     let mut stores = vec![0u32; nc];
     let mut def_blks: Vec<Vec<usize>> = vec![Vec::new(); nc];
     let mut use_before_def: Vec<Vec<usize>> = vec![Vec::new(); nc];
-    let mut killed: Vec<HashSet<usize>> = vec![HashSet::new(); nc];
+    let mut def_seen = vec![usize::MAX; nc];
+    let mut ubd_seen = vec![usize::MAX; nc];
 
-    for &blk_id in active_blocks {
+    for (seq, &blk_id) in active_blocks.iter().enumerate() {
         let rpo_opt = dom.pos.get(&blk_id).copied();
         let Some(blk) = b.blocks.get(&blk_id) else {
             continue;
@@ -125,8 +132,6 @@ pub(super) fn promote_scalar_locals_ssa(
                 }
             }
         }
-        let mut seen_def: HashSet<usize> = HashSet::new();
-        let mut seen_ubd: HashSet<usize> = HashSet::new();
         let mut p = 0usize;
         while p < blk.insts.len() {
             let len = (blk.insts[p] >> 16) as usize;
@@ -142,15 +147,14 @@ pub(super) fn promote_scalar_locals_ssa(
                 }
                 if ptr < n_ids && cand_idx[ptr] != u32::MAX {
                     let ci = cand_idx[ptr] as usize;
-                    let expected_ty = var_scalar_ty[ptr];
                     if let Some(ri) = rpo_opt
                         && val < t.val_ty.len()
-                        && t.val_ty[val] == expected_ty
+                        && t.val_ty[val] == var_scalar_ty[ptr]
                     {
                         stores[ci] = stores[ci].saturating_add(1);
-                        if seen_def.insert(ci) {
+                        if def_seen[ci] != seq {
+                            def_seen[ci] = seq;
                             def_blks[ci].push(ri);
-                            killed[ci].insert(ri);
                         }
                     } else {
                         escaped[ci] = true;
@@ -162,14 +166,14 @@ pub(super) fn promote_scalar_locals_ssa(
                 let ptr = resolve(&mut t.alias, blk.insts[p + 3]) as usize;
                 if ptr < n_ids && cand_idx[ptr] != u32::MAX {
                     let ci = cand_idx[ptr] as usize;
-                    let expected_ty = var_scalar_ty[ptr];
                     if let Some(ri) = rpo_opt
-                        && ty == expected_ty
+                        && ty == var_scalar_ty[ptr]
                         && id < t.is_decorated.len()
                         && !t.is_decorated[id]
                     {
                         loads[ci] = loads[ci].saturating_add(1);
-                        if !seen_def.contains(&ci) && seen_ubd.insert(ci) {
+                        if def_seen[ci] != seq && ubd_seen[ci] != seq {
+                            ubd_seen[ci] = seq;
                             use_before_def[ci].push(ri);
                         }
                     } else {
@@ -188,7 +192,67 @@ pub(super) fn promote_scalar_locals_ssa(
         }
     }
 
+    Some(LocalScan {
+        var_cands,
+        cand_idx,
+        var_scalar_ty,
+        escaped,
+        loads,
+        stores,
+        def_blks,
+        use_before_def,
+    })
+}
+
+struct LiveIn {
+    live: Vec<u32>,
+    kill: Vec<u32>,
+    stamp: u32,
+    stack: Vec<usize>,
+}
+
+impl LiveIn {
+    fn new(m: usize) -> Self {
+        Self {
+            live: vec![0; m],
+            kill: vec![0; m],
+            stamp: 0,
+            stack: Vec::new(),
+        }
+    }
+
+    fn compute(&mut self, dom: &DomTree, defs: &[usize], ubd: &[usize]) {
+        self.stamp += 1;
+        let s = self.stamp;
+        for &d in defs {
+            self.kill[d] = s;
+        }
+        self.stack.clear();
+        for &u in ubd {
+            if self.live[u] != s {
+                self.live[u] = s;
+                self.stack.push(u);
+            }
+        }
+        while let Some(u) = self.stack.pop() {
+            for &p in &dom.preds[u] {
+                if self.kill[p] != s && self.live[p] != s {
+                    self.live[p] = s;
+                    self.stack.push(p);
+                }
+            }
+        }
+    }
+
+    fn is_live(&self, blk: usize) -> bool {
+        self.live[blk] == self.stamp
+    }
+}
+
+fn dominance_frontiers(dom: &DomTree) -> Vec<Vec<usize>> {
+    let m = dom.rpo.len();
     let mut df: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut last_df_mark = vec![u32::MAX; m];
     for b_idx in 1..m {
         if dom.preds[b_idx].len() < 2 {
             continue;
@@ -198,10 +262,9 @@ pub(super) fn promote_scalar_locals_ssa(
         };
         for &p_idx in &dom.preds[b_idx] {
             let mut runner = p_idx;
-            while runner != idom_b {
-                if !df[runner].contains(&b_idx) {
-                    df[runner].push(b_idx);
-                }
+            while runner != idom_b && last_df_mark[runner] != b_idx as u32 {
+                last_df_mark[runner] = b_idx as u32;
+                df[runner].push(b_idx);
                 let Some(next) = dom.idom[runner] else {
                     break;
                 };
@@ -212,88 +275,126 @@ pub(super) fn promote_scalar_locals_ssa(
             }
         }
     }
+    df
+}
 
-    let mut eligible: Vec<(usize, Vec<usize>, u32)> = Vec::new();
-    for ci in 0..nc {
-        if escaped[ci] || loads[ci] == 0 || stores[ci] == 0 {
-            continue;
-        }
-        let mut live_in = vec![false; m];
-        let mut q: VecDeque<usize> = VecDeque::new();
-        for &u in &use_before_def[ci] {
-            if !live_in[u] {
-                live_in[u] = true;
-                q.push_back(u);
-            }
-        }
-        while let Some(u) = q.pop_front() {
-            for &p_idx in &dom.preds[u] {
-                if !killed[ci].contains(&p_idx) && !live_in[p_idx] {
-                    live_in[p_idx] = true;
-                    q.push_back(p_idx);
+fn rpo_succs(b: &SpvBuilder, dom: &DomTree) -> Vec<Vec<usize>> {
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); dom.rpo.len()];
+    for (i, &blk_id) in dom.rpo.iter().enumerate() {
+        if let Some(term) = b.blocks.get(&blk_id).and_then(|bd| bd.term.as_deref()) {
+            for s in term_succs(term) {
+                if let Some(&si) = dom.pos.get(&s)
+                    && !succs[i].contains(&si)
+                {
+                    succs[i].push(si);
                 }
             }
         }
-        let mut in_idf = vec![false; m];
-        let mut in_work = vec![false; m];
-        let mut work: VecDeque<usize> = VecDeque::new();
-        for &d in &def_blks[ci] {
-            if !in_work[d] {
-                in_work[d] = true;
-                work.push_back(d);
+    }
+    succs
+}
+
+fn all_preds_by_rpo(b: &SpvBuilder, dom: &DomTree, active_blocks: &[BlockId]) -> Vec<Vec<BlockId>> {
+    let mut all: Vec<Vec<BlockId>> = vec![Vec::new(); dom.rpo.len()];
+    for &blk_id in active_blocks {
+        let Some(term) = b.blocks.get(&blk_id).and_then(|bd| bd.term.as_deref()) else {
+            continue;
+        };
+        for s in term_succs(term) {
+            if let Some(&si) = dom.pos.get(&s)
+                && all[si].last() != Some(&blk_id)
+            {
+                all[si].push(blk_id);
+            }
+        }
+    }
+    all
+}
+
+fn typed_undef(b: &mut SpvBuilder, t: &mut OptTables, ty: SpvId) -> SpvId {
+    let id = b.undef(ty);
+    t.ensure_len(b.next_id as usize);
+    t.val_ty[id as usize] = ty;
+    id
+}
+
+pub(super) fn promote_scalar_locals_ssa(
+    b: &mut SpvBuilder,
+    dom: &DomTree,
+    active_blocks: &[BlockId],
+    t: &mut OptTables,
+) -> bool {
+    let m = dom.rpo.len();
+    if m == 0 || b.local_vars.is_empty() {
+        return false;
+    }
+    let Some(scan) = scan_scalar_locals(b, dom, active_blocks, t) else {
+        return false;
+    };
+    let df = dominance_frontiers(dom);
+    let all_preds = all_preds_by_rpo(b, dom, active_blocks);
+
+    let mut live = LiveIn::new(m);
+    let mut idf_mark = vec![0u32; m];
+    let mut work_mark = vec![0u32; m];
+    let mut work: Vec<usize> = Vec::new();
+    let mut eligible: Vec<(i64, usize, Vec<usize>, usize)> = Vec::new();
+    for ci in 0..scan.var_cands.len() {
+        if scan.escaped[ci] || scan.loads[ci] == 0 || scan.stores[ci] == 0 {
+            continue;
+        }
+        live.compute(dom, &scan.def_blks[ci], &scan.use_before_def[ci]);
+        let s = live.stamp;
+        work.clear();
+        for &d in &scan.def_blks[ci] {
+            if work_mark[d] != s {
+                work_mark[d] = s;
+                work.push(d);
             }
         }
         let mut idf_blocks: Vec<usize> = Vec::new();
-        let mut over_budget = false;
-        while let Some(x) = work.pop_front() {
+        let mut incoming = 0usize;
+        while let Some(x) = work.pop() {
             for &y in &df[x] {
-                if live_in[y] && !in_idf[y] {
-                    in_idf[y] = true;
+                if live.is_live(y) && idf_mark[y] != s {
+                    idf_mark[y] = s;
                     idf_blocks.push(y);
-                    if idf_blocks.len() > SSA_MAX_PHIS_PER_VAR {
-                        over_budget = true;
-                        break;
-                    }
-                    if !in_work[y] {
-                        in_work[y] = true;
-                        work.push_back(y);
+                    incoming += all_preds[y].len();
+                    if work_mark[y] != s {
+                        work_mark[y] = s;
+                        work.push(y);
                     }
                 }
             }
-            if over_budget {
-                break;
-            }
         }
-        if over_budget {
+        let mem_words = 4 + 4 * u64::from(scan.loads[ci]) + 3 * u64::from(scan.stores[ci]);
+        let phi_words = 3 * idf_blocks.len() as u64 + 2 * incoming as u64;
+        if phi_words > SSA_PHI_WORD_RATIO as u64 * mem_words {
             continue;
         }
         idf_blocks.sort_unstable();
-        eligible.push((ci, idf_blocks, loads[ci].saturating_add(stores[ci])));
+        eligible.push((mem_words as i64 - phi_words as i64, ci, idf_blocks, incoming));
     }
     if eligible.is_empty() {
         return false;
     }
+    eligible.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
 
-    eligible.sort_by(|a, b| {
-        let lhs = u64::from(a.2) * (b.1.len().max(1) as u64);
-        let rhs = u64::from(b.2) * (a.1.len().max(1) as u64);
-        rhs.cmp(&lhs).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut total_phis = 0usize;
+    let n_ids = scan.cand_idx.len();
+    let mut total_incoming = 0usize;
     let mut prom_idx = vec![u32::MAX; n_ids];
     let mut prom_ty: Vec<SpvId> = Vec::new();
     let mut inserted_phis: Vec<Vec<(usize, SpvId)>> = vec![Vec::new(); m];
-    for (ci, idf_blocks, _) in eligible {
-        if total_phis + idf_blocks.len() > SSA_MAX_TOTAL_PHIS {
+    for (_, ci, idf_blocks, incoming) in eligible {
+        if total_incoming + incoming > SSA_MAX_TOTAL_INCOMING {
             continue;
         }
-        let vid = var_cands[ci];
-        let scalar_ty = var_scalar_ty[vid as usize];
+        total_incoming += incoming;
+        let vid = scan.var_cands[ci];
+        let scalar_ty = scan.var_scalar_ty[vid as usize];
         let p_idx = prom_ty.len();
         prom_idx[vid as usize] = p_idx as u32;
         prom_ty.push(scalar_ty);
-        total_phis += idf_blocks.len();
         for b_rpo in idf_blocks {
             let phi_id = b.emit_phi(dom.rpo[b_rpo], scalar_ty);
             t.ensure_len(b.next_id as usize);
@@ -306,19 +407,7 @@ pub(super) fn promote_scalar_locals_ssa(
         return false;
     }
 
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); m];
-    for (i, &blk_id) in dom.rpo.iter().enumerate() {
-        if let Some(term) = b.blocks.get(&blk_id).and_then(|bd| bd.term.as_deref()) {
-            for s in term_succs(term) {
-                if let Some(&si) = dom.pos.get(&s)
-                    && !succs[i].contains(&si)
-                {
-                    succs[i].push(si);
-                }
-            }
-        }
-    }
-
+    let succs = rpo_succs(b, dom);
     let mut stacks: Vec<Vec<SpvId>> = vec![Vec::new(); num_promoted];
     let mut phi_incoming: HashMap<SpvId, Vec<(SpvId, BlockId)>> = HashMap::new();
     let mut dfs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
@@ -363,13 +452,9 @@ pub(super) fn promote_scalar_locals_ssa(
                 if ptr < prom_idx.len() && prom_idx[ptr] != u32::MAX {
                     let p_idx = prom_idx[ptr] as usize;
                     let id = raw[p + 2] as usize;
-                    let val = if let Some(&v) = stacks[p_idx].last() {
-                        resolve(&mut t.alias, v)
-                    } else {
-                        let u_id = b.undef(prom_ty[p_idx]);
-                        t.ensure_len(b.next_id as usize);
-                        t.val_ty[u_id as usize] = prom_ty[p_idx];
-                        u_id
+                    let val = match stacks[p_idx].last() {
+                        Some(&v) => resolve(&mut t.alias, v),
+                        None => typed_undef(b, t, prom_ty[p_idx]),
                     };
                     t.alias[id] = val;
                     t.removed[id] = true;
@@ -385,13 +470,9 @@ pub(super) fn promote_scalar_locals_ssa(
         }
         for &s_rpo in &succs[u] {
             for &(p_idx, phi_id) in &inserted_phis[s_rpo] {
-                let val = if let Some(&v) = stacks[p_idx].last() {
-                    resolve(&mut t.alias, v)
-                } else {
-                    let u_id = b.undef(prom_ty[p_idx]);
-                    t.ensure_len(b.next_id as usize);
-                    t.val_ty[u_id as usize] = prom_ty[p_idx];
-                    u_id
+                let val = match stacks[p_idx].last() {
+                    Some(&v) => resolve(&mut t.alias, v),
+                    None => typed_undef(b, t, prom_ty[p_idx]),
                 };
                 phi_incoming.entry(phi_id).or_default().push((val, blk_id));
             }
@@ -425,18 +506,123 @@ pub(super) fn promote_scalar_locals_ssa(
     }
 
     for (b_rpo, phis) in inserted_phis.iter().enumerate() {
-        if phis.is_empty() {
-            continue;
-        }
         let blk_id = dom.rpo[b_rpo];
-        for &(_, phi_id) in phis {
-            if let Some(incoming) = phi_incoming.remove(&phi_id) {
-                b.set_phi_operands(blk_id, phi_id, &incoming);
+        for &(p_idx, phi_id) in phis {
+            let mut incoming = phi_incoming.remove(&phi_id).unwrap_or_default();
+            // Structurally kept blocks outside the RPO still branch here, so spirv-val needs their edges.
+            for &pred in &all_preds[b_rpo] {
+                if !dom.pos.contains_key(&pred) {
+                    incoming.push((typed_undef(b, t, prom_ty[p_idx]), pred));
+                }
             }
+            b.set_phi_operands(blk_id, phi_id, &incoming);
         }
     }
     resolve_all_uses(b, active_blocks, t);
     true
+}
+
+pub(super) fn eliminate_dead_local_stores(
+    b: &mut SpvBuilder,
+    dom: &DomTree,
+    active_blocks: &[BlockId],
+    t: &mut OptTables,
+) -> bool {
+    let m = dom.rpo.len();
+    if m == 0 || b.local_vars.is_empty() {
+        return false;
+    }
+    let Some(scan) = scan_scalar_locals(b, dom, active_blocks, t) else {
+        return false;
+    };
+    let nc = scan.var_cands.len();
+    if !(0..nc).any(|ci| !scan.escaped[ci] && scan.stores[ci] > 0) {
+        return false;
+    }
+
+    let mut pending: Vec<Option<usize>> = vec![None; nc];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut tail_stores: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nc];
+    let mut dead: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for &blk_id in active_blocks {
+        let Some(&ri) = dom.pos.get(&blk_id) else {
+            continue;
+        };
+        let Some(blk) = b.blocks.get(&blk_id) else {
+            continue;
+        };
+        let mut p = 0usize;
+        while p < blk.insts.len() {
+            let len = (blk.insts[p] >> 16) as usize;
+            let opc = (blk.insts[p] & 0xFFFF) as u16;
+            if len == 0 || p + len > blk.insts.len() {
+                break;
+            }
+            if opc == op::STORE && len == 3 {
+                if let Some(ci) = scan.cand_of(resolve(&mut t.alias, blk.insts[p + 1])) {
+                    match pending[ci].replace(p) {
+                        Some(prev) => dead[ri].push(prev),
+                        None => touched.push(ci),
+                    }
+                }
+            } else if opc == op::LOAD
+                && len == 4
+                && let Some(ci) = scan.cand_of(resolve(&mut t.alias, blk.insts[p + 3]))
+            {
+                pending[ci] = None;
+            }
+            p += len;
+        }
+        for ci in touched.drain(..) {
+            if let Some(off) = pending[ci].take() {
+                tail_stores[ci].push((ri, off));
+            }
+        }
+    }
+
+    let succs = rpo_succs(b, dom);
+    let mut live = LiveIn::new(m);
+    for (ci, tails) in tail_stores.iter().enumerate() {
+        if tails.is_empty() {
+            continue;
+        }
+        live.compute(dom, &scan.def_blks[ci], &scan.use_before_def[ci]);
+        for &(ri, off) in tails {
+            if !succs[ri].iter().any(|&s| live.is_live(s)) {
+                dead[ri].push(off);
+            }
+        }
+    }
+
+    let mut changed = false;
+    for (ri, offs) in dead.iter_mut().enumerate() {
+        if offs.is_empty() {
+            continue;
+        }
+        offs.sort_unstable();
+        let Some(blk) = b.blocks.get_mut(&dom.rpo[ri]) else {
+            continue;
+        };
+        let mut kept = Vec::with_capacity(blk.insts.len());
+        let mut k = 0usize;
+        let mut p = 0usize;
+        while p < blk.insts.len() {
+            let len = (blk.insts[p] >> 16) as usize;
+            if len == 0 || p + len > blk.insts.len() {
+                kept.extend_from_slice(&blk.insts[p..]);
+                break;
+            }
+            if k < offs.len() && offs[k] == p {
+                k += 1;
+            } else {
+                kept.extend_from_slice(&blk.insts[p..p + len]);
+            }
+            p += len;
+        }
+        blk.insts = kept;
+        changed = true;
+    }
+    changed
 }
 
 pub(super) fn forward_single_store_vars(
