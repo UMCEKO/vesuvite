@@ -14,14 +14,33 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let size = compact.unwrap_or(src.size);
     let (backing, offset) = match find_block_offset(dest) {
         Some((b, off, avail)) if avail >= size && off.is_multiple_of(256) => (b, off),
-        _ => match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, size, true, true) {
-            Ok(b) => (OwnedBuffer::new(b), 0),
-            Err(_) => return,
-        },
+        _ => {
+            let fallbacks = note_as_fallback(src.top);
+            if fallbacks.is_power_of_two() {
+                tracing::warn!(dest, size, top = src.top, fallbacks, "host ray tracing: no arena block at copy dest, using a private acceleration structure buffer");
+            }
+            match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, size, true, true) {
+                Ok(b) => (OwnedBuffer::new(b), 0),
+                Err(e) => {
+                    let skips = note_as_build_skip();
+                    if skips.is_power_of_two() {
+                        tracing::warn!(dest, size, top = src.top, skips, error = ?e, "host ray tracing: copy buffer allocation failed, copy skipped");
+                    }
+                    return;
+                }
+            }
+        }
     };
     let level = if src.top { AccelStructLevel::TopLevel } else { AccelStructLevel::BottomLevel };
-    let Ok(dst_handle) = backend.create_accel_struct(level, backing.id(), offset, size) else {
-        return;
+    let dst_handle = match backend.create_accel_struct(level, backing.id(), offset, size) {
+        Ok(h) => h,
+        Err(e) => {
+            let skips = note_as_build_skip();
+            if skips.is_power_of_two() {
+                tracing::warn!(dest, size, top = src.top, skips, error = ?e, "host ray tracing: create_accel_struct failed on copy, copy skipped");
+            }
+            return;
+        }
     };
     let gpu = backend.accel_struct_gpu_address(dst_handle);
     let dst_range = src.range.as_ref().and_then(|r| {
@@ -75,16 +94,19 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 | BarrierAccess::SHADER_RESOURCE.0
                 | BarrierAccess::UNORDERED_ACCESS.0,
         );
+        let top = dst.top;
+        let displaced = MAP.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, dst);
+        if top {
+            remake_shown(dest);
+        } else {
+            bump_blas_gen();
+        }
+        if let Some(old_s) = displaced {
+            l.hold(Box::new(old_s));
+        }
     });
     if recorded.is_none() {
         return;
-    }
-    let top = dst.top;
-    MAP.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, dst);
-    if top {
-        remake_shown(dest);
-    } else {
-        bump_blas_gen();
     }
     COPIES.fetch_add(1, Ordering::Relaxed);
 }
@@ -185,6 +207,9 @@ pub(crate) fn log_stats(reason: &str) {
         tlas_builds = TLAS_BUILDS.load(Ordering::Relaxed),
         shown_slots,
         live_tlas_binds = LIVE_TLAS_BINDS.load(Ordering::Relaxed),
+        as_fallback_buffers = AS_FALLBACK_BUFFERS.load(Ordering::Relaxed),
+        tlas_fallback_buffers = TLAS_FALLBACK_BUFFERS.load(Ordering::Relaxed),
+        as_build_skips = AS_BUILD_SKIPS.load(Ordering::Relaxed),
         drawn = crate::draw::drawn(),
         dispatched = crate::draw::dispatched(),
         dropped = crate::draw::dropped_now(),

@@ -58,6 +58,10 @@ impl VulkanBackend {
     pub fn set0_pinned_sync_stats(&self) -> (u64, u64, u64) {
         self.descriptors.pinned_sync_stats()
     }
+
+    pub fn set0_upload_stats(&self) -> crate::descriptors::Set0UploadStats {
+        self.descriptors.set0_upload_stats()
+    }
 }
 
 impl HostBackend for VulkanBackend {

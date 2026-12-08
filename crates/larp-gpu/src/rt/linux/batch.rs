@@ -69,13 +69,17 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
         post: Option<(Arc<PostBuild>, u32)>,
         posts: Vec<u64>,
         tri_range: Option<Arc<Range>>,
+        structure: Arc<Structure>,
         created_new: bool,
     }
     crate::list::with_recording(list as crate::object::This, |l, state| {
         let mut card_arena = BatchArena::new(false);
         let mut upload_arena = BatchArena::new(true);
         let mut remake_titles: Vec<u64> = Vec::new();
+        let mut removed_titles: Vec<u64> = Vec::new();
+        let mut displaced_early: Vec<Arc<Structure>> = Vec::new();
         let mut pending: Vec<PendingBuild> = Vec::new();
+        let mut replaced: Vec<(u64, Arc<Structure>, Arc<Structure>)> = Vec::new();
         let mut scratch_len = 0u64;
         let mut prep_barrier = false;
         let mut ran_compute = false;
@@ -108,14 +112,16 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
                         continue;
                     };
                     let Some(range) = allocate_range(u64::from(h.count) * 4) else {
-                        if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&dest).is_some() {
-                            remake_titles.push(dest);
+                        if let Some(old_s) = MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&dest) {
+                            removed_titles.push(dest);
+                            displaced_early.push(old_s);
                         }
                         continue;
                     };
                     let Some((entries, table_va, copies_va, tbl_buf, cpy_buf, blas_holds)) = blas_table(backend) else {
-                        if MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&dest).is_some() {
-                            remake_titles.push(dest);
+                        if let Some(old_s) = MAP.lock().unwrap_or_else(|e| e.into_inner()).remove(&dest) {
+                            removed_titles.push(dest);
+                            displaced_early.push(old_s);
                         }
                         continue;
                     };
@@ -300,14 +306,33 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
             } else {
                 let (backing, offset) = match find_block_offset(dest) {
                     Some((b, off, avail)) if avail >= result_size && off.is_multiple_of(256) => (b, off),
-                    _ => match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, result_size, true, true) {
-                        Ok(b) => (OwnedBuffer::new(b), 0),
-                        Err(_) => continue,
-                    },
+                    _ => {
+                        let fallbacks = note_as_fallback(h.top);
+                        if fallbacks.is_power_of_two() {
+                            tracing::warn!(dest, size = result_size, top = h.top, fallbacks, "host ray tracing: no arena block at dest, using a private acceleration structure buffer");
+                        }
+                        match backend.create_buffer(MemoryKind::Card, MemoryPool::RayTracing, result_size, true, true) {
+                            Ok(b) => (OwnedBuffer::new(b), 0),
+                            Err(e) => {
+                                let skips = note_as_build_skip();
+                                if skips.is_power_of_two() {
+                                    tracing::warn!(dest, size = result_size, top = h.top, skips, error = ?e, "host ray tracing: acceleration structure buffer allocation failed, build skipped");
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 };
                 let level = if h.top { AccelStructLevel::TopLevel } else { AccelStructLevel::BottomLevel };
-                let Ok(handle) = backend.create_accel_struct(level, backing.id(), offset, result_size) else {
-                    continue;
+                let handle = match backend.create_accel_struct(level, backing.id(), offset, result_size) {
+                    Ok(handle) => handle,
+                    Err(e) => {
+                        let skips = note_as_build_skip();
+                        if skips.is_power_of_two() {
+                            tracing::warn!(dest, size = result_size, top = h.top, skips, error = ?e, "host ray tracing: create_accel_struct failed, build skipped");
+                        }
+                        continue;
+                    }
                 };
                 let gpu = backend.accel_struct_gpu_address(handle);
                 (Arc::new(AccelOwned { handle, backing }), gpu, result_size, true)
@@ -361,8 +386,10 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
                 post: post.clone(),
                 holds: tlas_holds,
             });
-            MAP.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, new_s.clone());
-            l.hold(Box::new(new_s));
+            if let Some(old_s) = MAP.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, new_s.clone()) {
+                replaced.push((dest, old_s, new_s.clone()));
+            }
+            l.hold(Box::new(new_s.clone()));
             if blas_changed {
                 bump_blas_gen();
             }
@@ -383,6 +410,7 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
                 post,
                 posts,
                 tri_range,
+                structure: new_s,
                 created_new,
             });
         }
@@ -518,22 +546,29 @@ pub(super) fn record_batched(list: usize, count: u32, descs: *const u8, rehydrat
                 }
                 None => {
                     let mut m = MAP.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut removed_blas = false;
-                    for job in &pending {
-                        if job.created_new && m.remove(&job.dest).is_some_and(|s| !s.top) {
-                            removed_blas = true;
-                        }
-                    }
+                    let restored = restore_replaced_entries(&mut m, std::mem::take(&mut replaced));
+                    let removed_blas = rollback_created_entries(
+                        &mut m,
+                        pending
+                            .iter()
+                            .filter(|job| job.created_new)
+                            .map(|job| (job.dest, job.structure.clone(), job.top)),
+                    );
                     drop(m);
-                    if removed_blas {
+                    if removed_blas || restored > 0 {
                         bump_blas_gen();
                     }
                     remake_titles.clear();
                 }
             }
         }
-        for title in remake_titles {
+        for title in removed_titles.into_iter().chain(remake_titles) {
             remake_shown(title);
+        }
+        let mut displaced = displaced_early;
+        displaced.extend(replaced.into_iter().map(|(_, old_s, _)| old_s));
+        if !displaced.is_empty() {
+            l.hold(Box::new(displaced));
         }
         if ran_compute {
             state.host_compute_lost();

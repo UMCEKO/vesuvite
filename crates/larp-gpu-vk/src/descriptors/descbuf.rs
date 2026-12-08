@@ -10,6 +10,7 @@ use ash::vk;
 use larp_gpu_abi::{BackendError, BackendResult, ImageId, MemoryKind};
 
 use super::DescBufferBinding;
+use super::chunks::ChunkBits;
 use super::geometry::{Set0Geometry, set0_descriptor_type};
 use super::helpers::vk_err;
 use super::raw::{Set0Copy, Set0Src, Set0Write, WRITE_CHUNK};
@@ -226,7 +227,6 @@ pub(super) const DESC_BYTES_MAX: usize = 256;
 pub(super) const IMAGE_CACHE_MAX_BYTES: usize = 64;
 const IMAGE_CACHE_ENTRIES: usize = 4096;
 const IMAGE_CACHE_WORDS: usize = IMAGE_CACHE_MAX_BYTES / 8;
-pub(super) const COALESCE_GAP_BYTES: usize = 128;
 
 #[derive(Clone, Copy)]
 pub(super) struct DescBytes {
@@ -461,42 +461,14 @@ impl ImageDescCache {
     }
 }
 
-// Merges set0 runs into sorted byte ranges, bridging gaps up to `max_gap` bytes.
-pub(super) fn coalesce_byte_ranges(
-    geom: &Set0Geometry,
-    runs: &[(u32, u32, u32)],
-    max_gap: usize,
-    out: &mut Vec<Range<usize>>,
-) {
-    out.clear();
-    out.extend(
-        runs.iter()
-            .filter_map(|&(binding, start, count)| geom.slot_range(binding, start, count))
-            .filter(|r| !r.is_empty()),
-    );
-    out.sort_unstable_by_key(|r| r.start);
-    let mut last = 0;
-    for i in 1..out.len() {
-        let next = out[i].clone();
-        if next.start <= out[last].end.saturating_add(max_gap) {
-            out[last].end = out[last].end.max(next.end);
-        } else {
-            last += 1;
-            out[last] = next;
-        }
-    }
-    out.truncate(if out.is_empty() { 0 } else { last + 1 });
-}
-
 pub(super) struct DescBufSet0 {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
-    mapped: *mut u8,
     address: vk::DeviceAddress,
     usage: vk::BufferUsageFlags,
     geom: Set0Geometry,
-    regions: u32,
     shadow: Shadow,
+    dirty: ChunkBits,
     tlas_is_accel: bool,
     null_desc: bool,
     sampler_bytes: RwLock<HashMap<u64, DescBytes>>,
@@ -505,43 +477,9 @@ pub(super) struct DescBufSet0 {
     image_cache: ImageDescCache,
 }
 
-// SAFETY: lock invariant: commit/copy_checked hold the stripes of every touched slot (plus ring read in ring mode); replay_runs holds ring write; fill runs before sharing.
+// SAFETY: lock invariant: commit/copy_checked hold the stripes of every touched slot; stage_runs holds all stripes; the GPU buffer is never mapped.
 unsafe impl Send for DescBufSet0 {}
 unsafe impl Sync for DescBufSet0 {}
-
-fn device_local_type_bits(props: &vk::PhysicalDeviceMemoryProperties) -> u32 {
-    (0..props.memory_type_count)
-        .filter(|&i| {
-            props.memory_types[i as usize]
-                .property_flags
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        })
-        .fold(0, |bits, i| bits | (1 << i))
-}
-
-// HOST_VISIBLE|HOST_COHERENT type, ReBAR first (O2a); `host_only` excludes every DEVICE_LOCAL type.
-pub(super) fn descbuf_memory_type(
-    props: &vk::PhysicalDeviceMemoryProperties,
-    type_bits: u32,
-    host_only: bool,
-) -> BackendResult<u32> {
-    let bits = if host_only {
-        type_bits & !device_local_type_bits(props)
-    } else {
-        type_bits
-    };
-    let (type_index, _) = select_memory_type_from_props(props, None, bits, MemoryKind::CardMapped)?;
-    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-    if !props.memory_types[type_index as usize]
-        .property_flags
-        .contains(coherent)
-    {
-        return Err(BackendError::Unsupported(format!(
-            "set0 descriptor buffer needs a HOST_VISIBLE|HOST_COHERENT memory type (bits 0x{bits:x})"
-        )));
-    }
-    Ok(type_index)
-}
 
 fn allocate_device_address_memory(
     raw: &ash::Device,
@@ -557,10 +495,10 @@ fn allocate_device_address_memory(
     unsafe { raw.allocate_memory(&alloc, None) }
 }
 
-fn bind_mapped_memory(
+fn bind_device_local_memory(
     device: &VkDevice,
     buffer: vk::Buffer,
-) -> BackendResult<(vk::DeviceMemory, *mut u8, u32, vk::MemoryPropertyFlags)> {
+) -> BackendResult<(vk::DeviceMemory, u32, vk::MemoryPropertyFlags)> {
     let raw = &device.raw;
     let req = unsafe { raw.get_buffer_memory_requirements(buffer) };
     let inst = &device.instance;
@@ -568,44 +506,23 @@ fn bind_mapped_memory(
         inst.instance
             .get_physical_device_memory_properties(inst.physical_device)
     };
-    let flags_of = |idx: u32| props.memory_types[idx as usize].property_flags;
-    let alloc_err = |e| vk_err("vkAllocateMemory(set0 descriptor buffer)", e);
-    let primary = descbuf_memory_type(&props, req.memory_type_bits, false)?;
-    let (memory, type_index) = match allocate_device_address_memory(raw, req.size, primary) {
-        Ok(memory) => (memory, primary),
-        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
-            if flags_of(primary).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) =>
-        {
-            // Without ReBAR the DEVICE_LOCAL|HOST_VISIBLE heap is ~256 MiB, so retry once in host memory.
-            let host = descbuf_memory_type(&props, req.memory_type_bits, true)
-                .map_err(|_| alloc_err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))?;
-            tracing::warn!(
-                target: "larp_gpu_vk::descriptors",
-                size = req.size,
-                device_local_type = primary,
-                host_type = host,
-                "set0 descriptor buffer does not fit DEVICE_LOCAL|HOST_VISIBLE memory; retrying in host memory"
-            );
-            let memory = allocate_device_address_memory(raw, req.size, host).map_err(alloc_err)?;
-            (memory, host)
-        }
-        Err(e) => return Err(alloc_err(e)),
-    };
-    let mapped = unsafe {
-        raw.bind_buffer_memory(buffer, memory, 0)
-            .and_then(|()| raw.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()))
-    };
-    match mapped {
-        Ok(p) => Ok((memory, p.cast(), type_index, flags_of(type_index))),
-        Err(e) => {
-            unsafe { raw.free_memory(memory, None) };
-            Err(vk_err("bind/map set0 descriptor buffer", e))
-        }
+    let (type_index, _) =
+        select_memory_type_from_props(&props, None, req.memory_type_bits, MemoryKind::Card)?;
+    let memory = allocate_device_address_memory(raw, req.size, type_index)
+        .map_err(|e| vk_err("vkAllocateMemory(set0 descriptor buffer)", e))?;
+    if let Err(e) = unsafe { raw.bind_buffer_memory(buffer, memory, 0) } {
+        unsafe { raw.free_memory(memory, None) };
+        return Err(vk_err("vkBindBufferMemory(set0 descriptor buffer)", e));
     }
+    Ok((
+        memory,
+        type_index,
+        props.memory_types[type_index as usize].property_flags,
+    ))
 }
 
 impl DescBufSet0 {
-    pub fn new(device: &VkDevice, geom: Set0Geometry, regions: u32) -> BackendResult<Self> {
+    pub(super) fn new(device: &VkDevice, geom: Set0Geometry) -> BackendResult<Self> {
         let caps = device.desc_buffer.as_ref().ok_or_else(|| {
             BackendError::Unsupported(
                 "set0 descriptor buffer needs VK_EXT_descriptor_buffer".into(),
@@ -614,20 +531,16 @@ impl DescBufSet0 {
         validate_desc_sizes(&geom)?;
         let too_big = || {
             BackendError::InvalidArgument(format!(
-                "set0 descriptor buffer: {regions} regions of {} B",
+                "set0 descriptor buffer region of {} B",
                 geom.stride
             ))
         };
-        let size = geom
-            .stride
-            .checked_mul(u64::from(regions))
-            .filter(|&s| s > 0)
-            .ok_or_else(too_big)?;
-        let map_len = usize::try_from(size).map_err(|_| too_big())?;
-        let shadow_len = usize::try_from(geom.stride).map_err(|_| too_big())?;
+        let size = Some(geom.stride).filter(|&s| s > 0).ok_or_else(too_big)?;
+        let region_len = usize::try_from(size).map_err(|_| too_big())?;
         let usage = vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
             | vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+            | vk::BufferUsageFlags::TRANSFER_DST;
         let families = device.buffer_sharing_families();
         let info = vk::BufferCreateInfo::default().size(size).usage(usage);
         let info = match families.as_ref() {
@@ -639,15 +552,13 @@ impl DescBufSet0 {
         let raw = &device.raw;
         let buffer = unsafe { raw.create_buffer(&info, None) }
             .map_err(|e| vk_err("vkCreateBuffer(set0 descriptor buffer)", e))?;
-        let (memory, mapped, type_index, memory_flags) = match bind_mapped_memory(device, buffer) {
+        let (memory, type_index, memory_flags) = match bind_device_local_memory(device, buffer) {
             Ok(v) => v,
             Err(e) => {
                 unsafe { raw.destroy_buffer(buffer, None) };
                 return Err(e);
             }
         };
-        // SAFETY: the mapping covers the whole allocation, which holds at least `size` bytes.
-        unsafe { ptr::write_bytes(mapped, 0, map_len) };
         let address = unsafe {
             raw.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
         };
@@ -658,22 +569,22 @@ impl DescBufSet0 {
         );
         tracing::info!(
             target: "larp_gpu_vk::descriptors",
-            regions,
             stride = geom.stride,
             layout_size = geom.layout_size,
             memory_type = type_index,
             memory_flags = ?memory_flags,
-            "set0 descriptor buffer: {size} B mapped + {shadow_len} B host shadow"
+            "set0 descriptor buffer: {size} B device-local + {region_len} B host shadow"
         );
+        let dirty = ChunkBits::new(region_len);
+        dirty.mark_all();
         Ok(Self {
             buffer,
             memory,
-            mapped,
             address,
             usage,
             geom,
-            regions,
-            shadow: Shadow::zeroed(shadow_len),
+            shadow: Shadow::zeroed(region_len),
+            dirty,
             tlas_is_accel: device.has_ray_query,
             null_desc: device.has_robustness2,
             sampler_bytes: RwLock::new(HashMap::new()),
@@ -683,18 +594,17 @@ impl DescBufSet0 {
         })
     }
 
-    // SAFETY: `mapped` must stay valid for `geom.stride * regions` bytes for the life of the returned value.
     #[cfg(test)]
-    pub(super) unsafe fn for_test(geom: Set0Geometry, regions: u32, mapped: *mut u8) -> Self {
+    pub(super) fn for_test(geom: Set0Geometry) -> Self {
+        let len = geom.stride as usize;
         Self {
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
-            mapped,
             address: 0,
             usage: vk::BufferUsageFlags::empty(),
-            shadow: Shadow::zeroed(geom.stride as usize),
+            shadow: Shadow::zeroed(len),
+            dirty: ChunkBits::new(len),
             geom,
-            regions,
             tlas_is_accel: true,
             null_desc: true,
             sampler_bytes: RwLock::new(HashMap::new()),
@@ -710,54 +620,77 @@ impl DescBufSet0 {
     }
 
     // SAFETY: the GPU no longer reads the buffer.
-    pub unsafe fn destroy(&mut self, device: &VkDevice) {
+    pub(super) unsafe fn destroy(&mut self, device: &VkDevice) {
         let raw = &device.raw;
         unsafe {
-            if !self.mapped.is_null() {
-                raw.unmap_memory(self.memory);
-            }
             raw.destroy_buffer(self.buffer, None);
             raw.free_memory(self.memory, None);
         }
-        self.mapped = ptr::null_mut();
         self.buffer = vk::Buffer::null();
         self.memory = vk::DeviceMemory::null();
     }
 
-    pub fn binding(&self) -> DescBufferBinding {
+    pub(super) fn binding(&self) -> DescBufferBinding {
         DescBufferBinding {
             address: self.address,
             usage: self.usage,
         }
     }
 
-    pub fn geom(&self) -> &Set0Geometry {
+    #[cfg(test)]
+    pub(super) fn geom(&self) -> &Set0Geometry {
         &self.geom
     }
 
-    pub fn regions(&self) -> u32 {
-        self.regions
+    pub(super) fn buffer(&self) -> vk::Buffer {
+        self.buffer
     }
 
-    fn write_region(&self, region: u32, range: Range<usize>) {
-        assert!(
-            region < self.regions,
-            "set0 region {region} >= {}",
-            self.regions
-        );
+    #[cfg(test)]
+    pub(super) fn regions(&self) -> usize {
+        1
+    }
+
+    pub(super) fn region_offset(&self, _idx: usize) -> u64 {
+        self.geom.region_offset(0)
+    }
+
+    pub(super) fn dirty(&self) -> &ChunkBits {
+        &self.dirty
+    }
+
+    pub(super) fn mark_all_dirty(&self) {
+        self.dirty.mark_all();
+    }
+
+    fn write_region(&self, range: Range<usize>) {
         assert!(
             range.end <= self.shadow.len(),
             "set0 range {range:?} outside region"
         );
-        let base = self.geom.region_offset(region) as usize;
-        // SAFETY: bounds checked above; the lock invariant makes these bytes ours.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.shadow.ptr().add(range.start),
-                self.mapped.add(base + range.start),
-                range.len(),
+        self.dirty.mark_bytes(range);
+    }
+
+    // Caller must hold all 128 descriptor stripes so the shadow has no concurrent writers, and `dst` must fit the summed run lengths.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub(super) fn stage_runs(&self, runs: &[Range<usize>], dst: *mut u8) -> usize {
+        let mut staged = 0usize;
+        for run in runs {
+            assert!(
+                run.start <= run.end && run.end <= self.shadow.len(),
+                "set0 stage run {run:?} outside shadow"
             );
+            // SAFETY: bounds asserted above; all stripes are held and `dst` has room for every run.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.shadow.ptr().add(run.start),
+                    dst.add(staged),
+                    run.len(),
+                )
+            };
+            staged += run.len();
         }
+        staged
     }
 
     pub(super) fn cache_stats(&self) -> (u64, u64, u64, u64) {
@@ -831,8 +764,8 @@ impl DescBufSet0 {
         }
     }
 
-    // Returns whether the shadow changed and the region was written; never reads `mapped`.
-    pub(super) fn commit(&self, w: &EncodedWrite, region: u32) -> bool {
+    // Returns whether the shadow changed and its chunks were marked dirty.
+    pub(super) fn commit(&self, w: &EncodedWrite) -> bool {
         let Some(range) = self.geom.slot_range(w.binding, w.elem, 1) else {
             return false;
         };
@@ -850,12 +783,12 @@ impl DescBufSet0 {
             return false;
         }
         slot.copy_from_slice(bytes);
-        self.write_region(region, range);
+        self.write_region(range);
         true
     }
 
-    // Returns whether any byte moved; identical or self copies skip the ReBAR write.
-    pub(super) fn copy_checked(&self, c: &Set0Copy, region: u32) -> bool {
+    // Returns whether any byte moved; identical or self copies leave the dirty bits untouched.
+    pub(super) fn copy_checked(&self, c: &Set0Copy) -> bool {
         if c.count == 0 || c.src_elem == c.dst_elem {
             return false;
         }
@@ -885,30 +818,7 @@ impl DescBufSet0 {
                 src.len(),
             )
         };
-        self.write_region(region, dst);
+        self.write_region(dst);
         true
-    }
-
-    // Replays runs as gap-coalesced bursts; returns (bytes written, burst count).
-    pub(super) fn replay_runs(
-        &self,
-        target: u32,
-        runs: &[(u32, u32, u32)],
-        scratch: &mut Vec<Range<usize>>,
-    ) -> (u64, u64) {
-        coalesce_byte_ranges(&self.geom, runs, COALESCE_GAP_BYTES, scratch);
-        let mut total = 0u64;
-        for range in scratch.iter() {
-            self.write_region(target, range.clone());
-            total += range.len() as u64;
-        }
-        (total, scratch.len() as u64)
-    }
-
-    pub fn fill_regions_from_shadow(&self) {
-        let len = self.geom.layout_size as usize;
-        for region in 0..self.regions {
-            self.write_region(region, 0..len);
-        }
     }
 }

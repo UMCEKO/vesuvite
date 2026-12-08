@@ -1,7 +1,7 @@
 use super::*;
 
 use ash::vk;
-use larp_gpu_abi::{BufferId, DescHeapHandle, ImageId, PipelineId};
+use larp_gpu_abi::{BufferId, CmdListHandle, DescHeapHandle, ImageId, PipelineId};
 use larp_gpu_vk::device::parse_desc_buffer_env;
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -363,8 +363,7 @@ fn setup(backend: &VulkanBackend) -> Fixture {
     Fixture { view_heap, sampler_heap, pso, out, sentinel_src: data_up, readback, in_a, in_b, img }
 }
 
-fn dispatch_and_read(backend: &VulkanBackend, fx: &Fixture, base: u32, sampler: u32) -> Vec<u32> {
-    unsafe { std::ptr::write_bytes(mapped(backend, fx.readback), 0xAA, OUT_BYTES as usize) };
+fn record_dispatch(backend: &VulkanBackend, fx: &Fixture, base: u32, sampler: u32, readback: BufferId) -> CmdListHandle {
     let cmd = backend
         .create_cmd_list(QueueKind::Graphics, true)
         .expect("create_cmd_list failed");
@@ -400,17 +399,39 @@ fn dispatch_and_read(backend: &VulkanBackend, fx: &Fixture, base: u32, sampler: 
             size: OUT_BYTES,
         }],
     );
-    backend.cmd_copy_buffer_region(cmd, fx.readback, 0, fx.out, 0, OUT_BYTES);
+    backend.cmd_copy_buffer_region(cmd, readback, 0, fx.out, 0, OUT_BYTES);
+    cmd
+}
+
+fn new_readback(backend: &VulkanBackend) -> BufferId {
+    let rb = backend
+        .create_buffer(MemoryKind::ReadBack, MemoryPool::ReadBack, OUT_BYTES, false, false)
+        .expect("create readback failed");
+    unsafe { std::ptr::write_bytes(mapped(backend, rb), 0xAA, OUT_BYTES as usize) };
+    rb
+}
+
+fn read_words(backend: &VulkanBackend, readback: BufferId) -> Vec<u32> {
+    unsafe { std::slice::from_raw_parts(mapped(backend, readback).cast::<u32>(), OUT_WORDS) }.to_vec()
+}
+
+fn dispatch_and_read(backend: &VulkanBackend, fx: &Fixture, base: u32, sampler: u32) -> Vec<u32> {
+    unsafe { std::ptr::write_bytes(mapped(backend, fx.readback), 0xAA, OUT_BYTES as usize) };
+    let cmd = record_dispatch(backend, fx, base, sampler, fx.readback);
     submit_and_wait(backend, QueueKind::Graphics, cmd);
     backend.destroy_cmd_list(cmd);
-    unsafe { std::slice::from_raw_parts(mapped(backend, fx.readback).cast::<u32>(), OUT_WORDS) }.to_vec()
+    read_words(backend, fx.readback)
 }
 
 fn assert_set0_contents(got: &[u32], phase: &str) {
+    assert_set0_contents_from(got, phase, a_word);
+}
+
+fn assert_set0_contents_from(got: &[u32], phase: &str, slot_x_word: fn(u64) -> u32) {
     let t = texel_rgba(2, 1).map(u32::from);
     let want = [
-        a_word(5),
-        a_word(6),
+        slot_x_word(5),
+        slot_x_word(6),
         b_word(7),
         b_word(8),
         b_word(9),
@@ -487,7 +508,7 @@ fn run_set0_readback(backend: &VulkanBackend) {
 
     backend.copy_descriptors_simple(fx.view_heap, DST_BASE, fx.view_heap, SRC_BASE, 3);
     backend.copy_descriptors_simple(fx.sampler_heap, DST_SAMPLER, fx.sampler_heap, SRC_SAMPLER, 1);
-    // No-op with one persistent region; with a multi-region ring it verifies dirty replay and non-zero region offsets on GPU.
+    // No-op with one persistent region; with a classic multi-set ring it verifies dirty replay and non-zero set offsets on GPU.
     let (_, replayed_before, _, skips_before) = backend.descriptor_frame_stats();
     backend.advance_descriptor_frame();
     if backend.set0_region_count() > 1 {
@@ -518,7 +539,8 @@ fn vk_set0_contents_readback() {
 }
 
 const PERSISTENT_CHILD: &str = "descbuf::vk_descbuf_persistent_set0_child";
-const RING_CHILD: &str = "descbuf::vk_descbuf_ring_set0_child";
+const RING_ENV_CHILD: &str = "descbuf::vk_descbuf_ring_env_set0_child";
+const WAR_CHILD: &str = "descbuf::vk_descbuf_war_snapshot_child";
 
 #[test]
 fn vk_descbuf_persistent_set0_reports_logical_host_frames() {
@@ -558,23 +580,27 @@ fn vk_descbuf_persistent_set0_child() {
     assert_eq!(sync_waits, 0, "FL={latency}: persistent set0 must not sync-wait");
     assert_eq!(sync_replays, 0, "FL={latency}: persistent set0 must not replay on submit");
     assert_eq!(hazards, 0, "FL={latency}: persistent set0 must not report ring hazards");
+    let uploads = backend.set0_upload_stats();
+    assert!(uploads.uploads > 0, "FL={latency}: GPU-ordered set0 must record uploads: {uploads:?}");
+    assert!(uploads.bytes > 0, "FL={latency}: GPU-ordered set0 uploads must move bytes: {uploads:?}");
     set0_child_done(ChildOutcome::Ran);
 }
 
+
 #[test]
-fn vk_descbuf_ring_opt_in_keeps_multi_region_replay() {
+fn vk_descbuf_ring_env_is_obsolete_single_region_gpu_ordered() {
     let envs = [
         ("LARP_VK_DESC_BUFFER", "1"),
         ("LARP_FRAME_LATENCY", "1"),
         ("LARP_VK_DESC_BUFFER_RING", "1"),
     ];
-    run_set0_child(RING_CHILD, &envs, &[]);
+    run_set0_child(RING_ENV_CHILD, &envs, &[]);
 }
 
 #[test]
 #[ignore]
-fn vk_descbuf_ring_set0_child() {
-    if !set0_child_active(RING_CHILD) {
+fn vk_descbuf_ring_env_set0_child() {
+    if !set0_child_active(RING_ENV_CHILD) {
         return;
     }
     let backend = create_backend();
@@ -582,16 +608,115 @@ fn vk_descbuf_ring_set0_child() {
         set0_child_done(ChildOutcome::Skipped);
         return;
     }
-    let regions = backend.set0_region_count();
-    assert_eq!(backend.descriptor_frame_count(), regions, "ring host frames must equal its regions");
-    if regions >= 2 {
-        assert_eq!(regions, 2, "FL=1 with LARP_VK_DESC_BUFFER_RING=1 must keep a 2-region ring");
-    }
-    let (_, replayed_before, _, _) = backend.descriptor_frame_stats();
+    assert_eq!(backend.set0_region_count(), 1, "LARP_VK_DESC_BUFFER_RING=1 is obsolete: set0 stays one region");
+    assert_eq!(backend.descriptor_frame_count(), 2, "FL=1 logical host frames");
+    let uploads_before = backend.set0_upload_stats();
     run_set0_readback(&backend);
-    if regions >= 2 {
-        let (_, replayed_after, _, _) = backend.descriptor_frame_stats();
-        assert!(replayed_after > replayed_before, "ring regions must replay dirty slots");
+    let (_, replayed, flip_waits, skips) = backend.descriptor_frame_stats();
+    assert_eq!((replayed, flip_waits, skips), (0, 0, 0), "single-region set0 must not replay, flip-wait or skip");
+    let (sync_waits, sync_replays, hazards) = backend.set0_pinned_sync_stats();
+    assert_eq!((sync_waits, sync_replays, hazards), (0, 0, 0), "single-region set0 must not sync, replay or hazard");
+    let uploads = backend.set0_upload_stats();
+    assert!(uploads.uploads > uploads_before.uploads, "ring env must still record GPU uploads: {uploads:?}");
+    assert!(uploads.bytes > uploads_before.bytes, "ring env GPU uploads must move bytes: {uploads:?}");
+    set0_child_done(ChildOutcome::Ran);
+}
+
+fn slot_x_srv_desc() -> BufferSrvDesc {
+    BufferSrvDesc {
+        format: DxgiFormat::R32_UINT,
+        first_element: 0,
+        num_elements: DATA_WORDS as u32,
+        structure_byte_stride: 0,
+        flags: 0,
+        byte_offset: 0,
     }
+}
+
+const WAR_ROUNDS: u32 = 16;
+
+fn run_war_snapshot(backend: &VulkanBackend) {
+    let fx = setup(backend);
+    let desc = slot_x_srv_desc();
+    let fence = backend.create_fence(0).expect("create_fence failed");
+    let mut next = 0u64;
+    for round in 0..WAR_ROUNDS {
+        let (first, first_word, second, second_word): (BufferId, fn(u64) -> u32, BufferId, fn(u64) -> u32) =
+            if round % 2 == 0 { (fx.in_a, a_word, fx.in_b, b_word) } else { (fx.in_b, b_word, fx.in_a, a_word) };
+        backend.write_srv_buffer(fx.view_heap, SRC_BASE, first, &desc);
+        let rb_a = new_readback(backend);
+        let rb_b = new_readback(backend);
+        let uploads_before = backend.set0_upload_stats();
+
+        let cmd_a = record_dispatch(backend, &fx, SRC_BASE, SRC_SAMPLER, rb_a);
+        backend.close_cmd_list(cmd_a).expect("close list A failed");
+        next += 1;
+        let fence_a = next;
+        backend
+            .queue_submit(QueueKind::Graphics, &[cmd_a], &[], &[(fence, fence_a)])
+            .expect("submit list A failed");
+
+        backend.write_srv_buffer(fx.view_heap, SRC_BASE, second, &desc);
+        let cmd_b = record_dispatch(backend, &fx, SRC_BASE, SRC_SAMPLER, rb_b);
+        backend.close_cmd_list(cmd_b).expect("close list B failed");
+        next += 1;
+        let fence_b = next;
+        backend
+            .queue_submit(QueueKind::Graphics, &[cmd_b], &[(fence, fence_a)], &[(fence, fence_b)])
+            .expect("submit list B failed");
+
+        assert!(
+            backend.fence_wait_cpu(fence, fence_b, FENCE_TIMEOUT_NS).expect("fence_wait_cpu failed"),
+            "round {round}: WAR fence timed out"
+        );
+        let uploads_after = backend.set0_upload_stats();
+        assert!(
+            uploads_after.uploads >= uploads_before.uploads + 2,
+            "round {round}: two submits with a dirty slot X must each upload ({uploads_before:?} -> {uploads_after:?})"
+        );
+        assert!(uploads_after.bytes > uploads_before.bytes, "round {round}: uploads must move bytes");
+        assert_set0_contents_from(&read_words(backend, rb_a), &format!("round {round} list A (slot X = v1)"), first_word);
+        assert_set0_contents_from(&read_words(backend, rb_b), &format!("round {round} list B (slot X = v2)"), second_word);
+
+        backend.destroy_cmd_list(cmd_a);
+        backend.destroy_cmd_list(cmd_b);
+        backend.destroy_buffer(rb_a);
+        backend.destroy_buffer(rb_b);
+    }
+    backend.destroy_fence(fence);
+    backend.destroy_pipeline(fx.pso);
+    backend.destroy_descriptor_heap(fx.view_heap);
+    backend.destroy_descriptor_heap(fx.sampler_heap);
+    for b in [fx.out, fx.sentinel_src, fx.readback, fx.in_a, fx.in_b] {
+        backend.destroy_buffer(b);
+    }
+    backend.destroy_image(fx.img);
+}
+
+#[test]
+fn vk_descbuf_war_snapshot_keeps_in_flight_list_descriptors() {
+    for latency in ["1", "2"] {
+        let envs = [("LARP_VK_DESC_BUFFER", "1"), ("LARP_FRAME_LATENCY", latency)];
+        if run_set0_child(WAR_CHILD, &envs, &["LARP_VK_DESC_BUFFER_RING"]) == ChildOutcome::Skipped {
+            return;
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn vk_descbuf_war_snapshot_child() {
+    if !set0_child_active(WAR_CHILD) {
+        return;
+    }
+    let backend = create_backend();
+    if !backend.capabilities().supports_descriptor_buffer {
+        set0_child_done(ChildOutcome::Skipped);
+        return;
+    }
+    assert_eq!(backend.set0_region_count(), 1, "WAR snapshot needs the single GPU-ordered region");
+    run_war_snapshot(&backend);
+    let (_, replayed, _, _) = backend.descriptor_frame_stats();
+    assert_eq!(replayed, 0, "WAR snapshot must be resolved by GPU-ordered uploads, not CPU replay");
     set0_child_done(ChildOutcome::Ran);
 }

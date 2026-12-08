@@ -96,12 +96,19 @@ fn log_pinned_sync(target: usize, waits: u32, replayed: u64, psos: (Option<u64>,
     }
 }
 
-// The set0 layout plus its storage: a UAB pool with one set per frame slot, or descriptor-buffer regions.
+// Classic set0 storage, or the single GPU-ordered descriptor buffer with its dirty-chunk uploader.
+enum Set0Storage {
+    Classic(vk::DescriptorPool, Vec<vk::DescriptorSet>),
+    DescBuf(DescBufSet0, Set0Uploader),
+}
+
+// The set0 layout plus its storage: a UAB pool with one set per frame slot, or one descriptor-buffer region.
 struct Set0Backing {
     layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     binds: Box<[Set0Bind]>,
     descbuf: Option<DescBufSet0>,
+    uploader: Option<Set0Uploader>,
     mode: Set0Mode,
     host_frames: u32,
 }
@@ -113,36 +120,49 @@ impl Set0Backing {
         layout: vk::DescriptorSetLayout,
         counts: [u32; SET0_BINDING_COUNT],
         logical_frames: u32,
-        ring_env: Option<&str>,
     ) -> BackendResult<Self> {
-        let mode = Set0Mode::select(device.desc_buffer.is_some(), ring_env);
+        let mode = Set0Mode::select(device.desc_buffer.is_some());
         let requested = mode.physical_request(logical_frames);
         let storage = match device.desc_buffer.as_ref() {
-            Some(caps) => create_descbuf_set0(device, caps, layout, counts, requested)
-                .map(|db| (vk::DescriptorPool::null(), region_binds(db.regions()), Some(db))),
-            None => create_classic_sets(device, layout, counts, requested).map(|(pool, sets)| {
-                (pool, sets.into_iter().map(Set0Bind::Set).collect(), None)
-            }),
+            Some(caps) => create_descbuf_set0(device, caps, layout, counts),
+            None => create_classic_sets(device, layout, counts, requested)
+                .map(|(pool, sets)| Set0Storage::Classic(pool, sets)),
         };
-        match storage {
-            Ok((pool, binds, descbuf)) => Ok(Self {
-                layout,
+        let (pool, binds, descbuf, uploader): (_, Box<[Set0Bind]>, _, _) = match storage {
+            Ok(Set0Storage::Classic(pool, sets)) => (
                 pool,
-                host_frames: mode.host_frames(logical_frames, binds.len() as u32),
-                binds,
-                descbuf,
-                mode,
-            }),
+                sets.into_iter().map(Set0Bind::Set).collect(),
+                None,
+                None,
+            ),
+            Ok(Set0Storage::DescBuf(db, uploader)) => (
+                vk::DescriptorPool::null(),
+                vec![Set0Bind::Region(0)].into_boxed_slice(),
+                Some(db),
+                Some(uploader),
+            ),
             Err(err) => {
                 unsafe { device.raw.destroy_descriptor_set_layout(layout, None) };
-                Err(err)
+                return Err(err);
             }
-        }
+        };
+        Ok(Self {
+            layout,
+            pool,
+            host_frames: mode.host_frames(logical_frames, binds.len() as u32),
+            binds,
+            descbuf,
+            uploader,
+            mode,
+        })
     }
 
     // SAFETY: the GPU no longer reads set0.
     unsafe fn destroy(mut self, device: &VkDevice) {
         unsafe {
+            if let Some(uploader) = self.uploader.as_mut() {
+                uploader.destroy(device);
+            }
             if let Some(db) = self.descbuf.as_mut() {
                 db.destroy(device);
             }
@@ -237,8 +257,7 @@ fn create_descbuf_set0(
     caps: &DescBufferCaps,
     layout: vk::DescriptorSetLayout,
     counts: [u32; SET0_BINDING_COUNT],
-    requested: u32,
-) -> BackendResult<DescBufSet0> {
+) -> BackendResult<Set0Storage> {
     // Binding offsets are driver-defined (U5): query every one instead of assuming packing.
     let layout_size = unsafe { caps.ext.get_descriptor_set_layout_size(layout) };
     let mut offsets = [0u64; SET0_BINDING_COUNT];
@@ -255,21 +274,19 @@ fn create_descbuf_set0(
         layout_size,
         caps.offset_alignment,
     );
-    let regions = plan_region_count(&geom, requested, &RegionLimits::of(caps)).map_err(|e| {
+    plan_region_count(&geom, 1, &RegionLimits::of(caps)).map_err(|e| {
         BackendError::Unsupported(format!(
             "LARP_VK_DESC_BUFFER=1: {e}; unset LARP_VK_DESC_BUFFER to use classic descriptor sets"
         ))
     })?;
-    if regions < requested {
-        tracing::warn!(
-            target: "larp_gpu_vk::descriptors",
-            requested,
-            clamped = regions,
-            stride = geom.stride,
-            "clamping set0 descriptor-buffer regions to fit the descriptor buffer address space and ranges"
-        );
+    let mut db = DescBufSet0::new(device, geom)?;
+    match Set0Uploader::new(device) {
+        Ok(uploader) => Ok(Set0Storage::DescBuf(db, uploader)),
+        Err(err) => {
+            unsafe { db.destroy(device) };
+            Err(err)
+        }
     }
-    DescBufSet0::new(device, geom, regions)
 }
 
 impl DescriptorManager {
@@ -312,15 +329,15 @@ impl DescriptorManager {
         let lat_env = std::env::var("LARP_FRAME_LATENCY").ok();
         let sync_env = std::env::var("LARP_SYNC_MODE").ok();
         let ring_env = std::env::var("LARP_VK_DESC_BUFFER_RING").ok();
+        if crate::device::parse_desc_buffer_env(ring_env.as_deref()) {
+            tracing::info!(
+                target: "larp_gpu_vk::descriptors",
+                "LARP_VK_DESC_BUFFER_RING is obsolete; set0 descriptor buffer uses GPU-ordered dirty-chunk upload"
+            );
+        }
         let logical_frames = requested_frame_set_count(lat_env.as_deref(), sync_env.as_deref());
         let counts = set0_binding_counts(view_slots, sampler_slots, tlas_count);
-        let backing = Set0Backing::create(
-            &device,
-            set0_layout,
-            counts,
-            logical_frames,
-            ring_env.as_deref(),
-        )?;
+        let backing = Set0Backing::create(&device, set0_layout, counts, logical_frames)?;
 
         let empty_set_layout = match build_empty_set_layout(&device, descbuf_mode) {
             Ok(layout) => layout,
@@ -360,6 +377,7 @@ impl DescriptorManager {
             set0_pool: backing.pool,
             set0_binds: backing.binds,
             descbuf: backing.descbuf,
+            set0_uploader: backing.uploader,
             host_frames,
             sync_waits: AtomicU64::new(0),
             sync_replay_calls: AtomicU64::new(0),
@@ -428,7 +446,7 @@ impl DescriptorManager {
         self.ring.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    // Lock order: heaps -> ring -> tlas_gate -> slot_stripes (ascending) -> ring entry pending.
+    // Lock order: heaps -> ring -> tlas_gate -> slot_stripes (ascending, all of them for set0 upload) -> ring entry pending.
     pub(super) fn with_set0_lock<R>(
         &self,
         stripes: StripeMask,
@@ -539,23 +557,16 @@ impl DescriptorManager {
             .unwrap_or(self.set0_binds[0])
     }
 
-    // Runs under ring write: copies `to`'s dirty runs from set `from` (classic) or the host shadow (descbuf).
+    // Runs under ring write: copies `to`'s dirty runs from classic set `from`; descriptor buffers never flip.
     fn replay_dirty(
         &self,
         from: usize,
         to: usize,
         runs: &[DirtyRun],
-        scratch: &mut Vec<Range<usize>>,
+        _scratch: &mut Vec<Range<usize>>,
     ) -> (u64, u64) {
-        match (
-            self.descbuf.as_ref(),
-            self.set0_binds[from],
-            self.set0_binds[to],
-        ) {
-            (Some(db), _, Set0Bind::Region(region)) => {
-                db.replay_runs(u32::from(region), runs, scratch)
-            }
-            (None, Set0Bind::Set(src_set), Set0Bind::Set(dst_set)) => {
+        match (self.set0_binds[from], self.set0_binds[to]) {
+            (Set0Bind::Set(src_set), Set0Bind::Set(dst_set)) => {
                 let mut copies = [vk::CopyDescriptorSet::default(); REPLAY_COPY_CHUNK];
                 let mut bursts = 0u64;
                 for chunk in runs.chunks(REPLAY_COPY_CHUNK) {
@@ -571,8 +582,8 @@ impl DescriptorManager {
                 }
                 (0, bursts)
             }
-            (_, src, dst) => {
-                unreachable!("set0 replay {src:?} -> {dst:?} does not match the descriptor mode")
+            (src, dst) => {
+                unreachable!("set0 replay {src:?} -> {dst:?} needs classic descriptor sets")
             }
         }
     }
@@ -701,9 +712,10 @@ impl DescriptorManager {
         }
         let (waits, replay_calls, hazards) = self.pinned_sync_stats();
         let t = self.telemetry();
+        let u = self.set0_upload_stats();
         tracing::info!(
             target: "larp_gpu_vk::lat",
-            "set0 sync summary: sync_waits={waits} sync_replay_calls={replay_calls} requested={} written={} elided={} replayed_descs={} replayed_bytes={} replay_bursts={} flip_waits={} flip_skips={} sampler_hits={} sampler_misses={} image_view_hits={} image_view_misses={} hazards={hazards}",
+            "set0 sync summary: sync_waits={waits} sync_replay_calls={replay_calls} requested={} written={} elided={} replayed_descs={} replayed_bytes={} replay_bursts={} flip_waits={} flip_skips={} sampler_hits={} sampler_misses={} image_view_hits={} image_view_misses={} hazards={hazards} uploads={} upload_bytes={} upload_regions={} upload_blocks={} upload_grows={} stripe_hold_ns_max={}",
             t.requested,
             t.written,
             t.elided,
@@ -716,6 +728,12 @@ impl DescriptorManager {
             t.sampler_misses,
             t.image_view_hits,
             t.image_view_misses,
+            u.uploads,
+            u.bytes,
+            u.regions,
+            u.blocks,
+            u.grows,
+            u.stripe_hold_ns_max,
         );
     }
 

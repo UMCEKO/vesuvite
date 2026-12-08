@@ -4,13 +4,15 @@ use larp_gpu_abi::{
     BIND_STORAGE_TEXEL, BIND_TLAS, BIND_UNIFORM_TEXEL,
 };
 
+use std::ops::Range;
 use std::ptr;
 
 use larp_gpu_abi::BackendError;
 
+use super::chunks::CHUNK_BYTES;
 use super::descbuf::{
     DESC_BYTES_MAX, DescBufSet0, DescBytes, EncodedWrite, IMAGE_CACHE_MAX_BYTES, ImageDescCache,
-    Shadow, coalesce_byte_ranges, copy_into, encode_into, validate_desc_sizes,
+    Shadow, copy_into, encode_into, validate_desc_sizes,
 };
 use super::geometry::{
     RegionLimits, SET0_BINDINGS, Set0Geometry, plan_region_count, set0_desc_sizes,
@@ -159,27 +161,13 @@ fn plan_region_count_clamps_to_max_ranges_from_buffer_start() {
 
 fn plan_set0(
     descriptor_buffer: bool,
-    ring_env: Option<&str>,
     latency: &str,
     physical: impl Fn(u32) -> u32,
 ) -> (Set0Mode, u32, u32) {
-    let mode = Set0Mode::select(descriptor_buffer, ring_env);
+    let mode = Set0Mode::select(descriptor_buffer);
     let logical = requested_frame_set_count(Some(latency), None);
     let regions = physical(mode.physical_request(logical));
     (mode, regions, mode.host_frames(logical, regions))
-}
-
-#[test]
-fn set0_mode_parses_desc_buffer_ring_env() {
-    for on in ["1", " 1 ", "true", "TRUE", "On", "yes"] {
-        assert_eq!(Set0Mode::select(true, Some(on)), Set0Mode::DescBufRing, "{on:?}");
-        assert_eq!(Set0Mode::select(false, Some(on)), Set0Mode::Classic, "{on:?}");
-    }
-    let offs = [None, Some(""), Some("0"), Some("false"), Some("off"), Some("2"), Some("ring")];
-    for off in offs {
-        assert_eq!(Set0Mode::select(true, off), Set0Mode::DescBufPersistent, "{off:?}");
-        assert_eq!(Set0Mode::select(false, off), Set0Mode::Classic, "{off:?}");
-    }
 }
 
 #[test]
@@ -188,52 +176,32 @@ fn set0_plan_classic_host_frames_follow_pool_clamp() {
     let tight = |req| clamp_frame_set_count(req, 400_000, 1_000_000);
     let single = |req| clamp_frame_set_count(req, 600_000, 1_000_000);
     for (fl, want) in [("0", 1), ("1", 2), ("2", 3)] {
-        let plan = plan_set0(false, None, fl, roomy);
+        let plan = plan_set0(false, fl, roomy);
         assert_eq!(plan, (Set0Mode::Classic, want, want), "FL={fl}");
     }
-    assert_eq!(plan_set0(false, None, "2", tight), (Set0Mode::Classic, 2, 2));
-    assert_eq!(plan_set0(false, None, "1", single), (Set0Mode::Classic, 1, 1));
+    assert_eq!(plan_set0(false, "2", tight), (Set0Mode::Classic, 2, 2));
+    assert_eq!(plan_set0(false, "1", single), (Set0Mode::Classic, 1, 1));
 }
 
 #[test]
-fn set0_plan_descbuf_default_is_one_persistent_region() {
+fn set0_plan_descbuf_is_one_persistent_region() {
     let g = geom_4090();
     let roomy = |req| plan_region_count(&g, req, &limits(0x40, TIB, TIB)).unwrap();
     let one_fits = limits(0x40, TIB, 2 * g.stride - 1);
     let tight = |req| plan_region_count(&g, req, &one_fits).unwrap();
     for (fl, host) in [("0", 1), ("1", 2), ("2", 3)] {
         let want = (Set0Mode::DescBufPersistent, 1, host);
-        assert_eq!(plan_set0(true, None, fl, roomy), want, "FL={fl}");
-        assert_eq!(plan_set0(true, Some("0"), fl, tight), want, "FL={fl}");
+        assert_eq!(plan_set0(true, fl, roomy), want, "FL={fl}");
+        assert_eq!(plan_set0(true, fl, tight), want, "FL={fl}");
     }
-}
-
-#[test]
-fn set0_plan_descbuf_ring_opt_in_keeps_multi_region_ring() {
-    let g = geom_4090();
-    let roomy = |req| plan_region_count(&g, req, &limits(0x40, TIB, TIB)).unwrap();
-    for (fl, want) in [("0", 1), ("1", 2), ("2", 3)] {
-        let plan = plan_set0(true, Some("1"), fl, roomy);
-        assert_eq!(plan, (Set0Mode::DescBufRing, want, want), "FL={fl}");
-    }
-    let s = scattered();
-    let mut lim = limits(0x40, TIB, TIB);
-    lim.max_sampler_range = s.stride + 416;
-    let two = |req| plan_region_count(&s, req, &lim).unwrap();
-    assert_eq!(plan_set0(true, Some("1"), "2", two), (Set0Mode::DescBufRing, 2, 2));
-    let one_fits = limits(0x40, TIB, 2 * g.stride - 1);
-    let one = |req| plan_region_count(&g, req, &one_fits).unwrap();
-    assert_eq!(plan_set0(true, Some("1"), "2", one), (Set0Mode::DescBufRing, 1, 1));
 }
 
 #[test]
 fn set0_plan_descbuf_fallback_to_classic_reports_physical_sets() {
     let tight = |req| clamp_frame_set_count(req, 400_000, 1_000_000);
-    for ring in [None, Some("1")] {
-        for (fl, want) in [("0", 1), ("1", 2), ("2", 2)] {
-            let plan = plan_set0(false, ring, fl, tight);
-            assert_eq!(plan, (Set0Mode::Classic, want, want), "FL={fl} ring={ring:?}");
-        }
+    for (fl, want) in [("0", 1), ("1", 2), ("2", 2)] {
+        let plan = plan_set0(false, fl, tight);
+        assert_eq!(plan, (Set0Mode::Classic, want, want), "FL={fl}");
     }
 }
 
@@ -408,95 +376,104 @@ fn copy_into_rejects_out_of_range_without_writing() {
 
 struct TestDescBuf {
     buf: DescBufSet0,
-    mapped: *mut u8,
-    mapped_len: usize,
 }
 
 impl TestDescBuf {
-    fn new(geom: Set0Geometry, regions: u32, fill: u8) -> Self {
-        let mapped_len = geom.stride as usize * regions as usize;
-        let mapped = Box::into_raw(vec![fill; mapped_len].into_boxed_slice()).cast::<u8>();
-        // SAFETY: `mapped` stays allocated until Drop.
-        let buf = unsafe { DescBufSet0::for_test(geom, regions, mapped) };
+    fn new(geom: Set0Geometry) -> Self {
         Self {
-            buf,
-            mapped,
-            mapped_len,
+            buf: DescBufSet0::for_test(geom),
         }
     }
 
-    fn mapped(&self) -> &[u8] {
-        // SAFETY: tests are single-threaded on the mapping while this slice lives.
-        unsafe { std::slice::from_raw_parts(self.mapped, self.mapped_len) }
-    }
-
-    fn region(&self, region: u32) -> &[u8] {
-        let base = self.buf.geom().region_offset(region) as usize;
-        &self.mapped()[base..base + self.buf.geom().stride as usize]
-    }
-
-    fn write(&self, binding: u32, elem: u32, bytes: &[u8], region: u32) -> bool {
+    fn write(&self, binding: u32, elem: u32, bytes: &[u8]) -> bool {
         let w = EncodedWrite {
             binding,
             elem,
             bytes: DescBytes::from_slice(bytes),
         };
-        self.buf.commit(&w, region)
+        self.buf.commit(&w)
+    }
+
+    fn drain(&self, gap_chunks: usize) -> Vec<Range<usize>> {
+        let mut runs = Vec::new();
+        self.buf.dirty().drain_runs(gap_chunks, &mut runs);
+        runs
+    }
+
+    fn stage(&self, runs: &[Range<usize>]) -> Vec<u8> {
+        let total: usize = runs.iter().map(|r| r.len()).sum();
+        let mut out = vec![0u8; total];
+        assert_eq!(self.buf.stage_runs(runs, out.as_mut_ptr()), total);
+        out
     }
 }
-
-impl Drop for TestDescBuf {
-    fn drop(&mut self) {
-        let slice = ptr::slice_from_raw_parts_mut(self.mapped, self.mapped_len);
-        // SAFETY: allocated by Box::into_raw in `new` with the same length.
-        drop(unsafe { Box::from_raw(slice) });
-    }
-}
-
-const POISON: u8 = 0xEE;
 
 fn uniform_geom() -> Set0Geometry {
     let offset = [0, 64, 128, 192, 256, 320, 384];
     Set0Geometry::new(offset, [8; 7], [8; 7], 448, 0x40)
 }
 
-#[test]
-fn commit_identical_returns_false_and_skips_mapped() {
-    let t = TestDescBuf::new(uniform_geom(), 2, POISON);
-    assert!(t.write(BIND_STORAGE_BUFFER, 2, &[7; 8], 0));
-    let slot = t.buf.geom().slot_range(BIND_STORAGE_BUFFER, 2, 1).unwrap();
-    unsafe { *t.mapped.add(slot.start) = 0x55 };
-    assert!(!t.write(BIND_STORAGE_BUFFER, 2, &[7; 8], 0));
-    assert_eq!(t.mapped()[slot.start], 0x55);
+fn chunked_geom() -> Set0Geometry {
+    let offset = [0, 4096, 8192, 12288, 16384, 20480, 24576];
+    Set0Geometry::new(offset, [256; 7], [16; 7], 28672, 0x40)
+}
+
+fn chunk_span(range: &Range<usize>, byte_len: usize) -> Range<usize> {
+    let start = range.start / CHUNK_BYTES * CHUNK_BYTES;
+    let end = range.end.div_ceil(CHUNK_BYTES) * CHUNK_BYTES;
+    start..end.min(byte_len)
+}
+
+fn covers(runs: &[Range<usize>], range: &Range<usize>) -> bool {
+    runs.iter()
+        .any(|r| r.start <= range.start && range.end <= r.end)
 }
 
 #[test]
-fn commit_changed_updates_shadow_and_target_region_only() {
-    let t = TestDescBuf::new(uniform_geom(), 2, POISON);
-    let slot = t.buf.geom().slot_range(BIND_STORAGE_BUFFER, 3, 1).unwrap();
-    assert!(t.write(BIND_STORAGE_BUFFER, 3, &[9; 8], 1));
-    assert_eq!(&t.buf.shadow_bytes()[slot.clone()], &[9; 8]);
-    assert_eq!(&t.region(1)[slot.clone()], &[9; 8]);
-    assert_eq!(&t.region(0)[slot], &[POISON; 8]);
+fn commit_identical_returns_false_and_skips_dirty() {
+    let t = TestDescBuf::new(uniform_geom());
+    assert!(t.write(BIND_STORAGE_BUFFER, 2, &[7; 8]));
+    assert_eq!(t.drain(0), vec![0..448]);
+    assert!(!t.write(BIND_STORAGE_BUFFER, 2, &[7; 8]));
+    assert!(!t.buf.dirty().any());
+}
+
+#[test]
+fn commit_changed_updates_shadow_and_marks_exact_chunk() {
+    let g = chunked_geom();
+    let t = TestDescBuf::new(g);
+    let slot = g.slot_range(BIND_STORAGE_BUFFER, 3, 1).unwrap();
+    assert!(t.write(BIND_STORAGE_BUFFER, 3, &[9; 256]));
+    assert_eq!(&t.buf.shadow_bytes()[slot.clone()], &[9; 256]);
+    assert_eq!(t.drain(0), vec![chunk_span(&slot, g.stride as usize)]);
+    assert!(!t.buf.dirty().any());
+}
+
+#[test]
+fn commit_spanning_a_chunk_boundary_marks_both_chunks() {
+    let offset = [1016, 2048, 3072, 4096, 5120, 6144, 7168];
+    let g = Set0Geometry::new(offset, [16; 7], [1; 7], 8192, 0x40);
+    let t = TestDescBuf::new(g);
+    assert!(t.write(BIND_SAMPLED_IMAGE, 0, &[5; 16]));
+    assert_eq!(t.drain(0), vec![0..2048]);
 }
 
 #[test]
 fn commit_out_of_range_is_a_noop() {
-    let t = TestDescBuf::new(uniform_geom(), 1, POISON);
-    assert!(!t.write(BIND_STORAGE_BUFFER, 8, &[1; 8], 0));
-    assert!(t.mapped().iter().all(|&b| b == POISON));
+    let t = TestDescBuf::new(uniform_geom());
+    assert!(!t.write(BIND_STORAGE_BUFFER, 8, &[1; 8]));
+    assert!(!t.buf.dirty().any());
+    assert!(t.buf.shadow_bytes().iter().all(|&b| b == 0));
 }
 
 #[test]
 fn commit_cold_zero_descriptor_is_safe() {
-    let t = TestDescBuf::new(uniform_geom(), 1, 0);
-    let slot = t.buf.geom().slot_range(BIND_SAMPLED_IMAGE, 1, 1).unwrap();
-    assert!(!t.write(BIND_SAMPLED_IMAGE, 1, &[0; 8], 0));
-    assert!(t.mapped().iter().all(|&b| b == 0));
-    assert!(t.write(BIND_SAMPLED_IMAGE, 1, &[3; 8], 0));
-    assert_eq!(&t.region(0)[slot.clone()], &[3; 8]);
-    assert!(t.write(BIND_SAMPLED_IMAGE, 1, &[0; 8], 0));
-    assert!(t.mapped().iter().all(|&b| b == 0));
+    let t = TestDescBuf::new(uniform_geom());
+    assert!(!t.write(BIND_SAMPLED_IMAGE, 1, &[0; 8]));
+    assert!(!t.buf.dirty().any());
+    assert!(t.write(BIND_SAMPLED_IMAGE, 1, &[3; 8]));
+    assert!(t.buf.dirty().any());
+    assert!(t.write(BIND_SAMPLED_IMAGE, 1, &[0; 8]));
     assert!(t.buf.shadow_bytes().iter().all(|&b| b == 0));
 }
 
@@ -511,45 +488,44 @@ fn copy_of(binding: u32, src_elem: u32, dst_elem: u32, count: u32) -> Set0Copy {
 
 fn fill_tagged(t: &TestDescBuf, binding: u32) {
     for e in 0..8u32 {
-        assert!(t.write(binding, e, &[0xA0 + e as u8; 8], 0));
+        assert!(t.write(binding, e, &[0xA0 + e as u8; 8]));
     }
 }
 
 #[test]
 fn copy_checked_self_and_empty_copies_return_false() {
-    let t = TestDescBuf::new(uniform_geom(), 1, POISON);
+    let t = TestDescBuf::new(uniform_geom());
     let b = BIND_STORAGE_BUFFER;
     fill_tagged(&t, b);
-    let slot = t.buf.geom().slot_range(b, 0, 8).unwrap();
-    unsafe { *t.mapped.add(slot.start) = 0x55 };
-    assert!(!t.buf.copy_checked(&copy_of(b, 2, 2, 3), 0));
-    assert!(!t.buf.copy_checked(&copy_of(b, 1, 2, 0), 0));
-    assert!(!t.buf.copy_checked(&copy_of(b, 6, 2, 3), 0));
-    assert_eq!(t.mapped()[slot.start], 0x55);
+    t.drain(0);
+    assert!(!t.buf.copy_checked(&copy_of(b, 2, 2, 3)));
+    assert!(!t.buf.copy_checked(&copy_of(b, 1, 2, 0)));
+    assert!(!t.buf.copy_checked(&copy_of(b, 6, 2, 3)));
+    assert!(!t.buf.dirty().any());
 }
 
 #[test]
-fn copy_checked_identical_content_skips_mapped() {
-    let t = TestDescBuf::new(uniform_geom(), 1, POISON);
+fn copy_checked_identical_content_skips_dirty() {
+    let t = TestDescBuf::new(uniform_geom());
     let b = BIND_STORAGE_BUFFER;
-    assert!(t.write(b, 0, &[4; 8], 0));
-    assert!(t.write(b, 1, &[4; 8], 0));
-    let dst = t.buf.geom().slot_range(b, 1, 1).unwrap();
-    unsafe { *t.mapped.add(dst.start) = 0x55 };
-    assert!(!t.buf.copy_checked(&copy_of(b, 0, 1, 1), 0));
-    assert_eq!(t.mapped()[dst.start], 0x55);
+    assert!(t.write(b, 0, &[4; 8]));
+    assert!(t.write(b, 1, &[4; 8]));
+    t.drain(0);
+    assert!(!t.buf.copy_checked(&copy_of(b, 0, 1, 1)));
+    assert!(!t.buf.dirty().any());
 }
 
 #[test]
-fn copy_checked_differing_matches_classic_overlap() {
+fn copy_checked_differing_matches_classic_overlap_and_marks_destination() {
     let g = uniform_geom();
     let b = BIND_STORAGE_BUFFER;
     for (src, dst, count) in [(1, 3, 4), (4, 2, 4), (0, 1, 7), (0, 5, 3), (5, 0, 3)] {
-        let t = TestDescBuf::new(g, 2, POISON);
+        let t = TestDescBuf::new(g);
         fill_tagged(&t, b);
+        t.drain(0);
         let mut model: Vec<Vec<u8>> = (0..8u8).map(|e| vec![0xA0 + e; 8]).collect();
         let c = copy_of(b, src, dst, count);
-        assert!(t.buf.copy_checked(&c, 1), "copy {src}->{dst} x{count}");
+        assert!(t.buf.copy_checked(&c), "copy {src}->{dst} x{count}");
         classic_copy(&mut model, &c, dst > src);
         let bytes = t.buf.shadow_bytes();
         let got: Vec<Vec<u8>> = (0..8)
@@ -557,99 +533,100 @@ fn copy_checked_differing_matches_classic_overlap() {
             .collect();
         assert_eq!(got, model, "copy {src}->{dst} x{count}");
         let dst_range = g.slot_range(b, dst, count).unwrap();
-        assert_eq!(t.region(1)[dst_range.clone()], bytes[dst_range]);
+        assert!(
+            covers(&t.drain(0), &dst_range),
+            "copy {src}->{dst} x{count}"
+        );
     }
 }
 
 #[test]
-fn coalesce_merges_within_gap_and_splits_beyond() {
-    let g = uniform_geom();
-    let mut out = Vec::new();
-    let runs = [(BIND_STORAGE_BUFFER, 0, 1), (BIND_STORAGE_BUFFER, 3, 1)];
-    coalesce_byte_ranges(&g, &runs, 128, &mut out);
-    assert_eq!(out, vec![128..160]);
-    coalesce_byte_ranges(&g, &runs, 15, &mut out);
-    assert_eq!(out, vec![128..136, 152..160]);
-    coalesce_byte_ranges(&g, &runs, 16, &mut out);
-    assert_eq!(out, vec![128..160]);
-    coalesce_byte_ranges(
-        &g,
-        &[(BIND_STORAGE_BUFFER, 9, 1), (BIND_TLAS, 0, 0)],
-        128,
-        &mut out,
-    );
-    assert!(out.is_empty());
-}
-
-#[test]
-fn coalesce_sorts_scattered_bindings_and_absorbs_nested_runs() {
-    let g = scattered();
-    let mut out = Vec::new();
-    let runs = [
-        (BIND_UNIFORM_TEXEL, 0, 4),
-        (BIND_STORAGE_IMAGE, 0, 4),
-        (BIND_STORAGE_IMAGE, 1, 1),
-        (BIND_TLAS, 1, 1),
-    ];
-    coalesce_byte_ranges(&g, &runs, 0, &mut out);
-    assert_eq!(out, vec![0..32, 264..272, 320..384]);
-    coalesce_byte_ranges(&g, &runs, 128, &mut out);
-    assert_eq!(out, vec![0..32, 264..384]);
-    coalesce_byte_ranges(&g, &runs, 232, &mut out);
-    assert_eq!(out, vec![0..384]);
-}
-
-fn wide_geom() -> Set0Geometry {
-    let offset = [0, 512, 1024, 1536, 2048, 2560, 3072];
-    Set0Geometry::new(offset, [16; 7], [16; 7], 3584, 0x40)
-}
-
-#[test]
-fn replay_runs_gap_within_limit_is_one_burst_with_clean_middle() {
-    let g = wide_geom();
-    let t = TestDescBuf::new(g, 2, POISON);
+fn copy_checked_marks_only_destination_chunks() {
+    let g = chunked_geom();
     let b = BIND_STORAGE_BUFFER;
-    assert!(t.write(b, 0, &[1; 16], 0));
-    assert!(t.write(b, 4, &[2; 16], 0));
-    assert!(t.write(b, 5, &[5; 16], 0));
-    let mut scratch = Vec::new();
-    let (bytes, bursts) = t.buf.replay_runs(1, &[(b, 0, 1), (b, 4, 1)], &mut scratch);
-    assert_eq!((bytes, bursts), (80, 1));
+    let t = TestDescBuf::new(g);
+    assert!(t.write(b, 0, &[6; 256]));
+    t.drain(0);
+    assert!(t.buf.copy_checked(&copy_of(b, 0, 9, 1)));
+    let dst = g.slot_range(b, 9, 1).unwrap();
+    assert_eq!(t.drain(0), vec![chunk_span(&dst, g.stride as usize)]);
+}
+
+#[test]
+fn mark_all_dirty_and_stage_runs_copies_the_whole_shadow() {
+    let g = chunked_geom();
+    let t = TestDescBuf::new(g);
+    for binding in 0..SET0_BINDINGS as u32 {
+        for elem in [0u32, 7, 15] {
+            let tag = 0x10 + binding as u8 * 16 + elem as u8;
+            assert!(t.write(binding, elem, &[tag; 256]));
+        }
+    }
+    t.drain(0);
+    t.buf.mark_all_dirty();
+    let runs = t.drain(0);
+    assert_eq!(runs, vec![0..g.stride as usize]);
+    assert_eq!(t.stage(&runs), t.buf.shadow_bytes());
+    assert!(!t.buf.dirty().any());
+}
+
+#[test]
+fn scattered_writes_drain_and_stage_reproduce_shadow_on_a_simulated_gpu_buffer() {
+    let g = chunked_geom();
+    let t = TestDescBuf::new(g);
+    let mut gpu = vec![0u8; g.stride as usize];
+    for (round, bindings) in [[0u32, 2, 5], [1, 2, 6]].into_iter().enumerate() {
+        for binding in bindings {
+            for elem in [1u32, 14] {
+                let tag = 0x40 + round as u8 * 32 + binding as u8;
+                assert!(t.write(binding, elem, &[tag; 256]));
+            }
+        }
+        let runs = t.drain(0);
+        assert!(runs.len() > 3, "round {round}: {runs:?}");
+        let staged = t.stage(&runs);
+        let mut at = 0;
+        for run in &runs {
+            gpu[run.clone()].copy_from_slice(&staged[at..at + run.len()]);
+            at += run.len();
+        }
+        assert_eq!(at, staged.len());
+        assert_eq!(gpu, t.buf.shadow_bytes(), "round {round}");
+    }
+}
+
+#[test]
+fn stage_runs_packs_runs_linearly_in_order() {
+    let g = chunked_geom();
+    let t = TestDescBuf::new(g);
+    assert!(t.write(BIND_SAMPLED_IMAGE, 0, &[0xAB; 256]));
+    assert!(t.write(BIND_STORAGE_IMAGE, 0, &[0xCD; 256]));
     let shadow = t.buf.shadow_bytes();
-    let span = g.slot_range(b, 0, 5).unwrap();
-    assert_eq!(t.region(1)[span.clone()], shadow[span]);
-    let untouched = g.slot_range(b, 5, 1).unwrap();
-    assert_eq!(&t.region(1)[untouched], &[POISON; 16]);
+    let first = g.slot_range(BIND_SAMPLED_IMAGE, 0, 1).unwrap();
+    let second = g.slot_range(BIND_STORAGE_IMAGE, 0, 1).unwrap();
+    let runs = [second.clone(), first.clone(), 3..3];
+    let staged = t.stage(&runs);
+    assert_eq!(&staged[..256], &shadow[second]);
+    assert_eq!(&staged[256..], &shadow[first]);
+    assert_eq!(t.buf.stage_runs(&[], ptr::null_mut()), 0);
 }
 
 #[test]
-fn replay_runs_gap_over_limit_splits_and_keeps_poison_between() {
-    let g = wide_geom();
-    let t = TestDescBuf::new(g, 1, POISON);
-    let b = BIND_STORAGE_BUFFER;
-    assert!(t.write(b, 0, &[1; 16], 0));
-    assert!(t.write(b, 10, &[2; 16], 0));
-    let mut scratch = Vec::new();
-    let (bytes, bursts) = t.buf.replay_runs(0, &[(b, 10, 1), (b, 0, 1)], &mut scratch);
-    assert_eq!((bytes, bursts), (32, 2));
-    let gap = g.slot_range(b, 1, 9).unwrap();
-    assert!(t.region(0)[gap].iter().all(|&x| x == POISON));
-    assert_eq!(&t.region(0)[g.slot_range(b, 10, 1).unwrap()], &[2; 16]);
+#[should_panic(expected = "outside shadow")]
+fn stage_runs_rejects_out_of_range_run() {
+    let t = TestDescBuf::new(uniform_geom());
+    let mut out = [0u8; 8];
+    t.buf.stage_runs(&[440..456], out.as_mut_ptr());
 }
 
 #[test]
-fn replay_runs_scattered_bindings_sort_and_coalesce() {
-    let g = scattered();
-    let t = TestDescBuf::new(g, 1, POISON);
-    assert!(t.write(BIND_STORAGE_IMAGE, 0, &[1; 8], 0));
-    assert!(t.write(BIND_TLAS, 0, &[2; 8], 0));
-    let mut scratch = Vec::new();
-    let runs = [(BIND_TLAS, 0, 1), (BIND_STORAGE_IMAGE, 0, 1)];
-    let (bytes, bursts) = t.buf.replay_runs(0, &runs, &mut scratch);
-    assert_eq!((bytes, bursts), (16, 2));
-    assert_eq!(scratch, vec![0..8, 256..264]);
-    assert_eq!(&t.region(0)[0..8], &[1; 8]);
-    assert_eq!(&t.region(0)[256..264], &[2; 8]);
+fn fresh_for_test_buffer_has_no_dirty_chunks_and_one_region() {
+    let t = TestDescBuf::new(chunked_geom());
+    assert!(!t.buf.dirty().any());
+    assert_eq!(t.buf.dirty().byte_len(), 28672);
+    assert_eq!(t.buf.regions(), 1);
+    assert_eq!(t.buf.region_offset(3), 0);
+    assert_eq!(t.buf.buffer(), vk::Buffer::null());
 }
 
 #[test]
@@ -690,7 +667,7 @@ fn image_id(index: u32, generation: u32) -> u64 {
 
 #[test]
 fn sampler_cache_counts_hits_and_preserves_bytes() {
-    let t = TestDescBuf::new(uniform_geom(), 1, 0);
+    let t = TestDescBuf::new(uniform_geom());
     let mut calls = 0;
     let mut get = |raw: u64| {
         t.buf.lookup_or_encode_sampler(raw, 16, |dst| {
