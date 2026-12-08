@@ -33,6 +33,10 @@ pub(super) fn load_sdl_audio() -> Option<&'static SdlAudioApi> {
             }
             Some(SdlAudioApi {
                 init_subsystem: sym!("SDL_InitSubSystem", unsafe extern "C" fn(u32) -> bool),
+                set_hint: sym!(
+                    "SDL_SetHint",
+                    unsafe extern "C" fn(*const c_char, *const c_char) -> bool
+                ),
                 open_audio_device_stream: sym!(
                     "SDL_OpenAudioDeviceStream",
                     unsafe extern "C" fn(
@@ -71,11 +75,35 @@ pub(super) fn load_sdl_audio() -> Option<&'static SdlAudioApi> {
         .as_ref()
 }
 
+const DEVICE_SAMPLE_FRAMES_HINT: &str = "SDL_AUDIO_DEVICE_SAMPLE_FRAMES";
+const DEFAULT_DEVICE_SAMPLE_FRAMES: &str = "512";
+
+/// The device pull size LARP asks for, or `None` when the user already chose one.
+fn device_sample_frames_default(user_value: Option<&str>) -> Option<&'static str> {
+    match user_value {
+        Some(v) if !v.trim().is_empty() => None,
+        _ => Some(DEFAULT_DEVICE_SAMPLE_FRAMES),
+    }
+}
+
+fn apply_device_sample_frames_hint(api: &SdlAudioApi) {
+    let user = std::env::var(DEVICE_SAMPLE_FRAMES_HINT).ok();
+    let Some(frames) = device_sample_frames_default(user.as_deref()) else {
+        return;
+    };
+    let name = std::ffi::CString::new(DEVICE_SAMPLE_FRAMES_HINT).unwrap_or_default();
+    let value = std::ffi::CString::new(frames).unwrap_or_default();
+    if !unsafe { (api.set_hint)(name.as_ptr(), value.as_ptr()) } {
+        tracing::warn!(frames, "SDL rejected the audio device sample-frames hint");
+    }
+}
+
 pub(super) fn ensure_sdl_audio() -> Option<&'static SdlAudioApi> {
     let api = load_sdl_audio()?;
     if SDL_AUDIO_READY.load(Ordering::Acquire) {
         return Some(api);
     }
+    apply_device_sample_frames_hint(api);
     if unsafe { (api.init_subsystem)(SDL_INIT_AUDIO) } {
         SDL_AUDIO_READY.store(true, Ordering::Release);
         Some(api)
@@ -122,3 +150,15 @@ pub(super) fn signal_win32_event(handle: isize) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_pull_defaults_to_512_frames_but_respects_the_user() {
+        assert_eq!(device_sample_frames_default(None), Some("512"));
+        assert_eq!(device_sample_frames_default(Some("")), Some("512"));
+        assert_eq!(device_sample_frames_default(Some("  ")), Some("512"));
+        assert_eq!(device_sample_frames_default(Some("1024")), None);
+    }
+}

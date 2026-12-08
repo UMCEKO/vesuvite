@@ -30,6 +30,8 @@ impl Harness {
                 max_dynamic: 0,
                 mix_buf: vec![0.0; FRAMES as usize * 2],
                 objects: Vec::new(),
+                declick: Declick::new(48_000),
+                pause_when_drained: false,
             }),
             clock_state,
             running: AtomicBool::new(false),

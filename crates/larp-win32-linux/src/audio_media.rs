@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -75,6 +75,7 @@ struct SdlAudioSpec {
 
 struct SdlAudioApi {
     init_subsystem: unsafe extern "C" fn(u32) -> bool,
+    set_hint: unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
     open_audio_device_stream:
         unsafe extern "C" fn(u32, *const SdlAudioSpec, *const c_void, *mut c_void) -> *mut c_void,
     put_audio_stream_data: unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> bool,
@@ -401,6 +402,8 @@ struct SpatialAudioStreamInner {
     max_dynamic: u32,
     mix_buf: Vec<f32>,
     objects: Vec<Arc<Mutex<SpatialObjData>>>,
+    declick: Declick,
+    pause_when_drained: bool,
 }
 
 struct SpatialAudioStreamState {

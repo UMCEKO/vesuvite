@@ -2,6 +2,7 @@ use super::*;
 
 mod mix;
 use mix::*;
+pub(in crate::audio_media) use mix::Declick;
 
 #[cfg(test)]
 mod tests;
@@ -127,6 +128,31 @@ fn spatial_queued_frames(inner: &SpatialAudioStreamInner) -> Option<u64> {
     Some((bytes.max(0) as u64) / SPATIAL_FRAME_BYTES)
 }
 
+fn queue_samples(api: &SdlAudioApi, stream: usize, samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let byte_len = (samples.len() * std::mem::size_of::<f32>()) as c_int;
+    let _ = unsafe { (api.put_audio_stream_data)(stream as *mut c_void, samples.as_ptr().cast(), byte_len) };
+}
+
+/// Pauses a stopped stream once the faded-out tail has been consumed, so the device never freezes mid-waveform.
+fn pause_if_drained(state: &SpatialAudioStreamState) {
+    let Ok(mut inner) = state.inner.lock() else {
+        return;
+    };
+    if !inner.pause_when_drained || inner.stream == 0 || state.running.load(Ordering::Acquire) {
+        return;
+    }
+    if spatial_queued_frames(&inner).unwrap_or(0) > 0 {
+        return;
+    }
+    if let Some(api) = load_sdl_audio() {
+        let _ = unsafe { (api.pause_audio_stream_device)(inner.stream as *mut c_void) };
+    }
+    inner.pause_when_drained = false;
+}
+
 pub(super) fn spawn_spatial_audio_pacer(state: Arc<SpatialAudioStreamState>) {
     if state.pacer_spawned.swap(true, Ordering::AcqRel) {
         return;
@@ -144,7 +170,8 @@ pub(super) fn spawn_spatial_audio_pacer(state: Arc<SpatialAudioStreamState>) {
         .map(|i| i.sample_rate)
         .unwrap_or(48_000);
     let target_frames = cushion_frames(sample_rate).max(period_frames);
-    let mut pacer = CushionPacer::new(period, period_frames, target_frames, Instant::now());
+    let mut pacer = CushionPacer::new(period, period_frames, target_frames, Instant::now())
+        .adaptive(adaptive_cushion_cap_frames(sample_rate));
     let weak: Weak<SpatialAudioStreamState> = Arc::downgrade(&state);
     if std::thread::Builder::new()
         .name("spatial-audio-pacer".to_owned())
@@ -164,11 +191,21 @@ pub(super) fn spawn_spatial_audio_pacer(state: Arc<SpatialAudioStreamState>) {
                         .and_then(|i| spatial_queued_frames(&i))
                         .unwrap_or(target_frames.saturating_sub(1));
                     let h = st.event_handle.load(Ordering::Acquire);
-                    if pacer.step(Instant::now(), queued) && h != 0 {
+                    let before = pacer.target_frames();
+                    let wake = pacer.step(Instant::now(), queued);
+                    if pacer.target_frames() != before {
+                        tracing::info!(
+                            from_ms = before * 1000 / u64::from(sample_rate),
+                            to_ms = pacer.target_frames() * 1000 / u64::from(sample_rate),
+                            "spatial audio: SDL queue underran, raising the cushion"
+                        );
+                    }
+                    if wake && h != 0 {
                         signal_win32_event(h);
                     }
                 } else {
-                    pacer.step(Instant::now(), u64::MAX);
+                    pacer.idle(Instant::now());
+                    pause_if_drained(&st);
                 }
                 drop(st);
                 sleep_until(pacer.deadline());
@@ -185,7 +222,8 @@ pub(super) unsafe extern "win64" fn sas_start(this: *mut c_void) -> i32 {
     let event_handle = obj.state.event_handle.load(Ordering::Acquire);
     tracing::debug!(event_handle, "ISpatialAudioObjectRenderStream::Start");
     obj.state.running.store(true, Ordering::Release);
-    if let Ok(inner) = obj.state.inner.lock() {
+    if let Ok(mut inner) = obj.state.inner.lock() {
+        inner.pause_when_drained = false;
         if inner.stream != 0 {
             if let Some(api) = load_sdl_audio() {
                 let _ = unsafe { (api.resume_audio_stream_device)(inner.stream as *mut c_void) };
@@ -201,10 +239,17 @@ pub(super) unsafe extern "win64" fn sas_start(this: *mut c_void) -> i32 {
 pub(super) unsafe extern "win64" fn sas_stop(this: *mut c_void) -> i32 {
     let obj = unsafe { &*(this as *const SpatialAudioStreamObj) };
     obj.state.running.store(false, Ordering::Release);
-    if let Ok(inner) = obj.state.inner.lock() {
+    if let Ok(mut inner) = obj.state.inner.lock() {
         if inner.stream != 0 {
             if let Some(api) = load_sdl_audio() {
-                let _ = unsafe { (api.pause_audio_stream_device)(inner.stream as *mut c_void) };
+                let stream = inner.stream;
+                inner.declick.fade_out(|tail| queue_samples(api, stream, tail));
+                let drained = spatial_queued_frames(&inner).unwrap_or(0) == 0;
+                if drained || !obj.state.pacer_spawned.load(Ordering::Acquire) {
+                    let _ = unsafe { (api.pause_audio_stream_device)(stream as *mut c_void) };
+                } else {
+                    inner.pause_when_drained = true;
+                }
             }
         }
     }
@@ -222,7 +267,13 @@ pub(super) unsafe extern "win64" fn sas_reset(this: *mut c_void) -> i32 {
         inner.mix_buf.fill(0.0);
         if inner.stream != 0 {
             if let Some(api) = load_sdl_audio() {
-                let _ = unsafe { (api.clear_audio_stream)(inner.stream as *mut c_void) };
+                let stream = inner.stream;
+                let queued = spatial_queued_frames(&inner).unwrap_or(0);
+                let tail = inner.declick.fade_out_cleared(queued);
+                let _ = unsafe { (api.clear_audio_stream)(stream as *mut c_void) };
+                if let Some(tail) = tail {
+                    queue_samples(api, stream, &tail);
+                }
             }
         }
     }
@@ -281,17 +332,21 @@ pub(super) unsafe extern "win64" fn sas_end_updating_audio_objects(this: *mut c_
         .objects
         .retain(|o| o.lock().map(|d| !d.end_of_stream).unwrap_or(false));
     let stats = finalize(&mut inner.mix_buf);
-    report(&inner.mix_buf, stats);
+    let queued = spatial_queued_frames(&inner);
+    let timing = PassTiming {
+        at: Instant::now(),
+        queued_frames: queued,
+        pass_frames: frames as u64,
+    };
+    report(&inner.mix_buf, stats, timing);
+    let inner = &mut *inner;
     if inner.stream != 0 {
         if let Some(api) = load_sdl_audio() {
-            let byte_len = (frames * 2 * std::mem::size_of::<f32>()) as c_int;
-            let _ = unsafe {
-                (api.put_audio_stream_data)(
-                    inner.stream as *mut c_void,
-                    inner.mix_buf.as_ptr().cast(),
-                    byte_len,
-                )
-            };
+            if queued == Some(0) {
+                inner.declick.recover_from_underrun();
+            }
+            let stream = inner.stream;
+            inner.declick.pass(&inner.mix_buf, |chunk| queue_samples(api, stream, chunk));
         }
     }
     obj.state

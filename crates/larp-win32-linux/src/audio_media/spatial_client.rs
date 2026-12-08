@@ -359,6 +359,8 @@ pub(super) unsafe extern "win64" fn sac_activate_spatial_audio_stream(
             max_dynamic,
             mix_buf: vec![0.0f32; frame_count as usize * 2],
             objects: Vec::new(),
+            declick: Declick::new(sample_rate),
+            pause_when_drained: false,
         }),
         clock_state,
         running: AtomicBool::new(false),

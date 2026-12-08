@@ -322,7 +322,7 @@ pub(super) fn spawn_wasapi_event_pacer(state: Arc<WasapiState>) {
                         signal_win32_event(h);
                     }
                 } else {
-                    pacer.step(Instant::now(), u64::MAX);
+                    pacer.idle(Instant::now());
                 }
                 drop(st);
                 sleep_until(pacer.deadline());
