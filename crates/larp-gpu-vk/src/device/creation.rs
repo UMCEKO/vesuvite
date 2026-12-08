@@ -59,7 +59,6 @@ impl VkDevice {
                 ext_names.push(name);
             }
         };
-        add_ext(has_descriptor_buffer, vk::EXT_DESCRIPTOR_BUFFER_NAME);
         add_ext(has_mutable_desc, vk::EXT_MUTABLE_DESCRIPTOR_TYPE_NAME);
         add_ext(has_gpl, vk::EXT_GRAPHICS_PIPELINE_LIBRARY_NAME);
         add_ext(has_gpl, vk::KHR_PIPELINE_LIBRARY_NAME);
@@ -472,7 +471,24 @@ impl VkDevice {
         let accel_enabled = has_accel_struct && e_accel.acceleration_structure == vk::TRUE;
         let ray_query_enabled = has_ray_query && e_ray_query.ray_query == vk::TRUE;
         let gpl_enabled = has_gpl && e_gpl.graphics_pipeline_library == vk::TRUE;
-        let desc_buf_enabled = has_descriptor_buffer && e_desc_buf.descriptor_buffer == vk::TRUE;
+        let desc_buf_available = has_descriptor_buffer && q_desc_buf.descriptor_buffer == vk::TRUE;
+        let desc_buf_env = std::env::var("LARP_VK_DESC_BUFFER").ok();
+        let want_db = parse_desc_buffer_env(desc_buf_env.as_deref());
+        let desc_buf_mode = want_db && desc_buf_available;
+        let desc_buf_status = desc_buffer_status(
+            want_db,
+            has_descriptor_buffer,
+            q_desc_buf.descriptor_buffer == vk::TRUE,
+        );
+        if want_db && !desc_buf_mode {
+            tracing::warn!(
+                status = desc_buf_status,
+                "LARP_VK_DESC_BUFFER requested but unavailable; using classic descriptor sets"
+            );
+        }
+        if desc_buf_mode && !all_ext_names.contains(&vk::EXT_DESCRIPTOR_BUFFER_NAME) {
+            ext_ptrs.push(vk::EXT_DESCRIPTOR_BUFFER_NAME.as_ptr());
+        }
         let sparse_buf_enabled =
             e_core.sparse_binding == vk::TRUE && e_core.sparse_residency_buffer == vk::TRUE;
         let sparse_aliased_enabled =
@@ -523,7 +539,7 @@ impl VkDevice {
             .push_next(&mut e_vk11)
             .push_next(&mut e_vk12)
             .push_next(&mut e_vk13);
-        if has_descriptor_buffer {
+        if desc_buf_mode {
             enabled_features2 = enabled_features2.push_next(&mut e_desc_buf);
         }
         if has_mutable_desc {
@@ -624,7 +640,7 @@ impl VkDevice {
         let mut accel_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut host_ptr_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut desc_idx_props);
-        if desc_buf_enabled {
+        if desc_buf_available {
             props2 = props2.push_next(&mut desc_buf_props);
         }
         if accel_enabled {
@@ -650,6 +666,7 @@ impl VkDevice {
         let max_storage_buffer_range = u64::from(props2.properties.limits.max_storage_buffer_range);
         let per_stage_res = props2.properties.limits.max_per_stage_resources;
         let max_compute_work_group_count = props2.properties.limits.max_compute_work_group_count;
+        let limits = props2.properties.limits;
 
         let is_lavapipe = props2.properties.device_type == vk::PhysicalDeviceType::CPU
             || instance
@@ -662,7 +679,7 @@ impl VkDevice {
             0
         };
         let small_desc_space =
-            desc_buf_enabled && desc_buf_props.descriptor_buffer_address_space_size < (256 << 20);
+            desc_buf_available && desc_buf_props.descriptor_buffer_address_space_size < (256 << 20);
         let base_cap = if is_lavapipe || small_desc_space {
             MAX_VIEW_SLOTS_PORTABLE
         } else {
@@ -682,6 +699,15 @@ impl VkDevice {
         let ssbo_max = desc_idx_props
             .max_per_stage_descriptor_update_after_bind_storage_buffers
             .min(desc_idx_props.max_descriptor_set_update_after_bind_storage_buffers);
+        // Descriptor-buffer layouts are not UAB, so the non-UAB per-stage/per-set limits apply.
+        let (mut sampled_half, mut storage_half, mut ssbo_max) =
+            (sampled_half, storage_half, ssbo_max);
+        if desc_buf_mode {
+            let [sampled, storage, ssbo] = non_uab_view_limits(&limits);
+            sampled_half = min_nonzero_limit(sampled_half, &[sampled]);
+            storage_half = min_nonzero_limit(storage_half, &[storage]);
+            ssbo_max = min_nonzero_limit(ssbo_max, &[ssbo]);
+        }
         let mut view_heap_limit = base_cap;
         if sampled_half > 0 {
             view_heap_limit = view_heap_limit.min(sampled_half);
@@ -692,9 +718,18 @@ impl VkDevice {
         if ssbo_max > 0 {
             view_heap_limit = view_heap_limit.min(ssbo_max);
         }
-        let max_sampler_descriptors = desc_idx_props
+        let mut max_sampler_descriptors = desc_idx_props
             .max_per_stage_descriptor_update_after_bind_samplers
             .min(desc_idx_props.max_descriptor_set_update_after_bind_samplers);
+        if desc_buf_mode {
+            max_sampler_descriptors = min_nonzero_limit(
+                max_sampler_descriptors,
+                &[
+                    limits.max_per_stage_descriptor_samplers,
+                    limits.max_descriptor_set_samplers,
+                ],
+            );
+        }
         let sampler_budget = if max_sampler_descriptors > 0 {
             larp_gpu_abi::MAX_SAMPLER_SLOTS.min(max_sampler_descriptors)
         } else {
@@ -708,9 +743,18 @@ impl VkDevice {
             }
         }
         let max_accel_descriptors = if ray_query_enabled {
-            let lim = accel_props
+            let mut lim = accel_props
                 .max_per_stage_descriptor_update_after_bind_acceleration_structures
                 .min(accel_props.max_descriptor_set_update_after_bind_acceleration_structures);
+            if desc_buf_mode {
+                lim = min_nonzero_limit(
+                    lim,
+                    &[
+                        accel_props.max_per_stage_descriptor_acceleration_structures,
+                        accel_props.max_descriptor_set_acceleration_structures,
+                    ],
+                );
+            }
             if lim > 0 { lim } else { view_heap_limit }
         } else {
             0
@@ -737,7 +781,7 @@ impl VkDevice {
             is_nvidia,
             is_lavapipe,
             timestamp_period_ns: instance.timestamp_period_ns,
-            supports_descriptor_buffer: desc_buf_enabled,
+            supports_descriptor_buffer: desc_buf_mode,
             supports_hdr10: instance.has_swapchain_colorspace,
             supports_dlss: false,
             supports_dlss_fg: false,
@@ -749,6 +793,13 @@ impl VkDevice {
             mesh_enabled.then(|| ash::ext::mesh_shader::Device::new(vk_inst, &raw));
         let ext_accel_struct =
             accel_enabled.then(|| ash::khr::acceleration_structure::Device::new(vk_inst, &raw));
+        let desc_buffer = desc_buf_mode.then(|| {
+            DescBufferCaps::from_props(
+                ash::ext::descriptor_buffer::Device::new(vk_inst, &raw),
+                &desc_buf_props,
+                robust_buf_enabled,
+            )
+        });
         let ext_swapchain = ash::khr::swapchain::Device::new(vk_inst, &raw);
         let ext_debug_utils = instance
             .debug_utils
@@ -793,6 +844,7 @@ impl VkDevice {
             robust_image_access2 = robust_img2_enabled,
             null_descriptor = robustness2_null_desc,
             maintenance8 = maintenance8_enabled,
+            descriptor_buffer = desc_buf_status,
             host_query_reset = host_query_reset_enabled,
             max_uab_descriptors = max_update_after_bind_descriptors_in_all_pools,
             max_compute_work_group_count = ?max_compute_work_group_count,
@@ -849,6 +901,7 @@ impl VkDevice {
             max_accel_descriptors,
             max_sampler_descriptors: sampler_budget,
             max_update_after_bind_descriptors_in_all_pools,
+            desc_buffer,
             fences: HandleTable::new(),
             diag,
             busy_tracker,

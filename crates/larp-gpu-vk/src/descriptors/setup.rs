@@ -1,4 +1,7 @@
+use super::geometry::{RegionLimits, Set0Geometry, plan_region_count, set0_desc_sizes};
+use super::layouts::{build_empty_set_layout, build_set0_layout};
 use super::*;
+use crate::device::DescBufferCaps;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -67,6 +70,178 @@ fn log_pinned_sync(target: usize, waits: u32, replayed: u64, psos: (Option<u64>,
     }
 }
 
+// The set0 layout plus its storage: a UAB pool with one set per frame slot, or descriptor-buffer regions.
+struct Set0Backing {
+    layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    binds: Box<[Set0Bind]>,
+    descbuf: Option<DescBufSet0>,
+}
+
+impl Set0Backing {
+    // Takes ownership of `layout` and destroys it on error.
+    fn create(
+        device: &VkDevice,
+        layout: vk::DescriptorSetLayout,
+        counts: [u32; SET0_BINDING_COUNT],
+        requested: u32,
+    ) -> BackendResult<Self> {
+        let built = match device.desc_buffer.as_ref() {
+            Some(caps) => {
+                create_descbuf_set0(device, caps, layout, counts, requested).map(|db| Self {
+                    layout,
+                    pool: vk::DescriptorPool::null(),
+                    binds: region_binds(db.regions()),
+                    descbuf: Some(db),
+                })
+            }
+            None => {
+                create_classic_sets(device, layout, counts, requested).map(|(pool, sets)| Self {
+                    layout,
+                    pool,
+                    binds: sets.into_iter().map(Set0Bind::Set).collect(),
+                    descbuf: None,
+                })
+            }
+        };
+        if built.is_err() {
+            unsafe { device.raw.destroy_descriptor_set_layout(layout, None) };
+        }
+        built
+    }
+
+    // SAFETY: the GPU no longer reads set0.
+    unsafe fn destroy(mut self, device: &VkDevice) {
+        unsafe {
+            if let Some(db) = self.descbuf.as_mut() {
+                db.destroy(device);
+            }
+            device.raw.destroy_descriptor_pool(self.pool, None);
+            device.raw.destroy_descriptor_set_layout(self.layout, None);
+        }
+    }
+}
+
+fn create_classic_sets(
+    device: &VkDevice,
+    layout: vk::DescriptorSetLayout,
+    counts: [u32; SET0_BINDING_COUNT],
+    requested: u32,
+) -> BackendResult<(vk::DescriptorPool, Vec<vk::DescriptorSet>)> {
+    let view_slots = counts[BIND_SAMPLED_IMAGE as usize];
+    let sampler_slots = counts[BIND_SAMPLER_HEAP as usize];
+    let tlas_count = counts[BIND_TLAS as usize];
+    let bindings_per_set = total_bindings_per_set(view_slots, sampler_slots, tlas_count);
+    let max_uab = device.max_update_after_bind_descriptors();
+    let frame_set_count = clamp_frame_set_count(requested, bindings_per_set, max_uab);
+    if frame_set_count < requested {
+        tracing::warn!(
+            target: "larp_gpu_vk::descriptors",
+            requested,
+            clamped = frame_set_count,
+            bindings_per_set,
+            max_uab_descriptors = max_uab,
+            "clamping set0 frame buffering to fit maxUpdateAfterBindDescriptorsInAllPools"
+        );
+    }
+
+    let mut pool_sizes = vec![
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(view_slots.saturating_mul(frame_set_count)),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(view_slots.saturating_mul(frame_set_count)),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(
+                (view_slots + if device.has_ray_query { 0 } else { 1 })
+                    .saturating_mul(frame_set_count),
+            ),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+            .descriptor_count(view_slots.saturating_mul(frame_set_count)),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLER)
+            .descriptor_count(sampler_slots.saturating_mul(frame_set_count)),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+            .descriptor_count(view_slots.saturating_mul(frame_set_count)),
+    ];
+    if device.has_ray_query {
+        pool_sizes.push(
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                .descriptor_count(tlas_count.saturating_mul(frame_set_count)),
+        );
+    }
+
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+        .max_sets(frame_set_count)
+        .pool_sizes(&pool_sizes);
+    let pool = unsafe {
+        device
+            .raw
+            .create_descriptor_pool(&pool_info, None)
+            .map_err(|e| vk_err("create set0 descriptor pool", e))?
+    };
+    let layouts = vec![layout; frame_set_count as usize];
+    let alloc_info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&layouts);
+    let sets = unsafe {
+        device
+            .raw
+            .allocate_descriptor_sets(&alloc_info)
+            .map_err(|e| {
+                device.raw.destroy_descriptor_pool(pool, None);
+                vk_err("allocate set0 descriptor sets", e)
+            })?
+    };
+    Ok((pool, sets))
+}
+
+fn create_descbuf_set0(
+    device: &VkDevice,
+    caps: &DescBufferCaps,
+    layout: vk::DescriptorSetLayout,
+    counts: [u32; SET0_BINDING_COUNT],
+    requested: u32,
+) -> BackendResult<DescBufSet0> {
+    // Binding offsets are driver-defined (U5): query every one instead of assuming packing.
+    let layout_size = unsafe { caps.ext.get_descriptor_set_layout_size(layout) };
+    let mut offsets = [0u64; SET0_BINDING_COUNT];
+    for (binding, offset) in offsets.iter_mut().enumerate() {
+        *offset = unsafe {
+            caps.ext
+                .get_descriptor_set_layout_binding_offset(layout, binding as u32)
+        };
+    }
+    let geom = Set0Geometry::new(
+        offsets,
+        set0_desc_sizes(&caps.sizes, device.has_ray_query),
+        counts,
+        layout_size,
+        caps.offset_alignment,
+    );
+    let regions = plan_region_count(&geom, requested, &RegionLimits::of(caps)).map_err(|e| {
+        BackendError::Unsupported(format!(
+            "LARP_VK_DESC_BUFFER=1: {e}; unset LARP_VK_DESC_BUFFER to use classic descriptor sets"
+        ))
+    })?;
+    if regions < requested {
+        tracing::warn!(
+            target: "larp_gpu_vk::descriptors",
+            requested,
+            clamped = regions,
+            stride = geom.stride,
+            "clamping set0 descriptor-buffer regions to fit the descriptor buffer address space and ranges"
+        );
+    }
+    DescBufSet0::new(device, geom, regions)
+}
+
 impl DescriptorManager {
     pub fn new(device: Arc<VkDevice>, resources: Arc<ResourceStore>) -> BackendResult<Self> {
         let view_slots = if device.caps.view_heap_limit > 0 {
@@ -74,13 +249,6 @@ impl DescriptorManager {
         } else {
             MAX_VIEW_SLOTS_PORTABLE
         };
-
-        let mut bind_flags =
-            vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::PARTIALLY_BOUND;
-        if device.has_update_unused_while_pending {
-            bind_flags |= vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-        }
-
         let sampler_slots = if device.max_sampler_descriptors > 0 {
             MAX_SAMPLER_SLOTS.min(device.max_sampler_descriptors)
         } else {
@@ -96,178 +264,56 @@ impl DescriptorManager {
         } else {
             1
         };
-        let tlas_needs_serial = device.has_ray_query && !device.has_accel_update_after_bind;
-        let tlas_flags = if tlas_needs_serial {
-            bind_flags & !vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-        } else {
-            bind_flags
-        };
-
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(BIND_SAMPLED_IMAGE)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(view_slots)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(BIND_STORAGE_IMAGE)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(view_slots)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(BIND_STORAGE_BUFFER)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(view_slots)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(BIND_UNIFORM_TEXEL)
-                .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                .descriptor_count(view_slots)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(BIND_SAMPLER_HEAP)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .descriptor_count(sampler_slots)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(BIND_TLAS)
-                .descriptor_type(tlas_type)
-                .descriptor_count(tlas_count)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(BIND_STORAGE_TEXEL)
-                .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
-                .descriptor_count(view_slots)
-                .stage_flags(vk::ShaderStageFlags::ALL),
-        ];
-        let binding_flags = [
-            bind_flags, bind_flags, bind_flags, bind_flags, bind_flags, tlas_flags, bind_flags,
-        ];
-        let mut flags_info =
-            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
-        let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
-            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
-            .bindings(&bindings)
-            .push_next(&mut flags_info);
-
-        let set0_layout = unsafe {
-            device
-                .raw
-                .create_descriptor_set_layout(&layout_info, None)
-                .map_err(|e| vk_err("create set0 descriptor set layout", e))?
-        };
+        let descbuf_mode = device.uses_descriptor_buffer();
+        // Descriptor buffers have no update-after-bind, so TLAS writes never need the serial gate.
+        let tlas_needs_serial =
+            !descbuf_mode && device.has_ray_query && !device.has_accel_update_after_bind;
+        let set0_layout = build_set0_layout(
+            &device,
+            descbuf_mode,
+            view_slots,
+            sampler_slots,
+            tlas_count,
+            tlas_type,
+            tlas_needs_serial,
+        )?;
 
         let bindings_per_set = total_bindings_per_set(view_slots, sampler_slots, tlas_count);
         let lat_env = std::env::var("LARP_FRAME_LATENCY").ok();
         let sync_env = std::env::var("LARP_SYNC_MODE").ok();
         let requested_sets = requested_frame_set_count(lat_env.as_deref(), sync_env.as_deref());
-        let max_uab = device.max_update_after_bind_descriptors();
-        let frame_set_count = clamp_frame_set_count(requested_sets, bindings_per_set, max_uab);
-        if frame_set_count < requested_sets {
-            tracing::warn!(
-                target: "larp_gpu_vk::descriptors",
-                requested = requested_sets,
-                clamped = frame_set_count,
-                bindings_per_set,
-                max_uab_descriptors = max_uab,
-                "clamping set0 frame buffering to fit maxUpdateAfterBindDescriptorsInAllPools"
-            );
-        }
+        let counts = set0_binding_counts(view_slots, sampler_slots, tlas_count);
+        let backing = Set0Backing::create(&device, set0_layout, counts, requested_sets)?;
 
-        let mut pool_sizes = vec![
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(view_slots.saturating_mul(frame_set_count)),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(view_slots.saturating_mul(frame_set_count)),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(
-                    (view_slots + if device.has_ray_query { 0 } else { 1 })
-                        .saturating_mul(frame_set_count),
-                ),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
-                .descriptor_count(view_slots.saturating_mul(frame_set_count)),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::SAMPLER)
-                .descriptor_count(sampler_slots.saturating_mul(frame_set_count)),
-            vk::DescriptorPoolSize::default()
-                .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
-                .descriptor_count(view_slots.saturating_mul(frame_set_count)),
-        ];
-        if device.has_ray_query {
-            pool_sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                    .descriptor_count(tlas_count.saturating_mul(frame_set_count)),
-            );
-        }
-
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
-            .max_sets(frame_set_count)
-            .pool_sizes(&pool_sizes);
-        let set0_pool = unsafe {
-            device
-                .raw
-                .create_descriptor_pool(&pool_info, None)
-                .map_err(|e| {
-                    device.raw.destroy_descriptor_set_layout(set0_layout, None);
-                    vk_err("create set0 descriptor pool", e)
-                })?
-        };
-
-        let layouts = vec![set0_layout; frame_set_count as usize];
-        let alloc_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(set0_pool)
-            .set_layouts(&layouts);
-        let allocated_sets = unsafe {
-            device
-                .raw
-                .allocate_descriptor_sets(&alloc_info)
-                .map_err(|e| {
-                    device.raw.destroy_descriptor_pool(set0_pool, None);
-                    device.raw.destroy_descriptor_set_layout(set0_layout, None);
-                    vk_err("allocate set0 descriptor sets", e)
-                })?
-        };
-
-        let empty_info = vk::DescriptorSetLayoutCreateInfo::default();
-        let empty_set_layout = unsafe {
-            device
-                .raw
-                .create_descriptor_set_layout(&empty_info, None)
-                .map_err(|e| {
-                    device.raw.destroy_descriptor_pool(set0_pool, None);
-                    device.raw.destroy_descriptor_set_layout(set0_layout, None);
-                    vk_err("create empty descriptor set layout", e)
-                })?
+        let empty_set_layout = match build_empty_set_layout(&device, descbuf_mode) {
+            Ok(layout) => layout,
+            Err(err) => {
+                unsafe { backing.destroy(&device) };
+                return Err(err);
+            }
         };
 
         let null_res = match create_null_resources(&resources) {
             Ok(res) => res,
             Err(err) => {
                 unsafe {
-                    device.raw.destroy_descriptor_set_layout(empty_set_layout, None);
-                    device.raw.destroy_descriptor_pool(set0_pool, None);
-                    device.raw.destroy_descriptor_set_layout(set0_layout, None);
+                    device
+                        .raw
+                        .destroy_descriptor_set_layout(empty_set_layout, None);
+                    backing.destroy(&device);
                 }
                 return Err(err);
             }
         };
 
+        let frame_set_count = backing.binds.len() as u32;
         let mask_len = if frame_set_count > 1 {
             view_slots.max(sampler_slots) as usize
         } else {
             0
         };
-        let set0_handles: Box<[vk::DescriptorSet]> = allocated_sets.iter().copied().collect();
-        let entries: Vec<FrameSet> = allocated_sets
-            .into_iter()
-            .map(|set| FrameSet {
-                set,
+        let entries: Vec<FrameSet> = (0..frame_set_count)
+            .map(|_| FrameSet {
                 open_lists: 0,
                 pending: Vec::new(),
                 dirty_mask: vec![0u8; mask_len].into_boxed_slice(),
@@ -279,12 +325,14 @@ impl DescriptorManager {
             device,
             resources,
             null_res,
-            set0_layout,
-            set0_pool,
-            set0_handles,
+            set0_layout: backing.layout,
+            set0_pool: backing.pool,
+            set0_binds: backing.binds,
+            descbuf: backing.descbuf,
             sets: Mutex::new(FrameSets {
                 current: 0,
                 entries,
+                scratch_runs: Vec::new(),
                 scratch_copies: Vec::new(),
                 writes: 0,
                 replayed: 0,
@@ -323,49 +371,13 @@ impl DescriptorManager {
             max_lod: f32::MAX,
         };
         let fallback_sampler = mgr.get_or_create_sampler(&fallback_desc)?;
-        let img_infos = vec![
-            vk::DescriptorImageInfo::default().sampler(fallback_sampler);
-            sampler_slots as usize
-        ];
-        for &set in mgr.set0_handles.iter() {
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(set)
-                .dst_binding(BIND_SAMPLER_HEAP)
-                .dst_array_element(0)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&img_infos);
-            unsafe {
-                mgr.device.raw.update_descriptor_sets(&[write], &[]);
-            }
-            mgr.write_all_null_views_target(NullWriteTarget::InitSet(set), 0);
-            if view_slots > 1 {
-                mgr.write_all_null_views_target(NullWriteTarget::InitSet(set), view_slots - 1);
-            }
-            if mgr.device.has_ray_query
-                && mgr.device.has_robustness2
-                && tlas_count > 1
-                && tlas_count != view_slots
-            {
-                let accels = [vk::AccelerationStructureKHR::null()];
-                let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
-                    .acceleration_structures(&accels);
-                let tlas_write = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(BIND_TLAS)
-                    .dst_array_element(tlas_count - 1)
-                    .descriptor_count(1)
-                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                    .push_next(&mut as_write);
-                unsafe {
-                    mgr.device.raw.update_descriptor_sets(&[tlas_write], &[]);
-                }
-            }
-        }
+        mgr.init_set0(fallback_sampler);
 
         tracing::info!(
             target: "larp_gpu_vk::descriptors",
             frame_set_count,
             striped_direct = frame_set_count == 1,
+            descriptor_buffer = descbuf_mode,
             tlas_needs_serial,
             view_slots,
             sampler_slots,
@@ -387,13 +399,13 @@ impl DescriptorManager {
         has_tlas: bool,
         f: impl FnOnce(&mut Set0UpdateCtx<'_>) -> R,
     ) -> R {
-        if self.set0_handles.len() == 1 {
+        let descbuf = self.descbuf.as_ref();
+        if self.set0_binds.len() == 1 {
             let mut ctx = Set0UpdateCtx {
                 device: &self.device,
-                target: Set0Target::Direct {
-                    set: self.set0_handles[0],
-                    direct_writes: &self.direct_writes,
-                },
+                descbuf,
+                binds: &self.set0_binds,
+                target: Set0Target::Direct(&self.direct_writes),
             };
             // Serialize non-UAB TLAS updates across set0 while keeping UAB updates striped per slot.
             with_striped_tlas_lock(
@@ -408,6 +420,8 @@ impl DescriptorManager {
             let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
             let mut ctx = Set0UpdateCtx {
                 device: &self.device,
+                descbuf,
+                binds: &self.set0_binds,
                 target: Set0Target::Buffered(&mut state),
             };
             f(&mut ctx)
@@ -419,21 +433,21 @@ impl DescriptorManager {
         heap: DescHeapHandle,
         slot: u32,
         mask: SlotMask,
-        writes: &mut [vk::WriteDescriptorSet<'_>],
+        writes: &[Set0Write],
     ) {
         // Resolve heap Arc before taking set0 locks so self.heaps is never nested inside stripes/sets.
         let entry = self.get_heap_entry(heap);
         let mut stripes = StripeMask::default();
         stripes.insert_range(slot, 1);
         let mut has_tlas = mask.contains(SlotMask::TLAS);
-        for w in writes.iter() {
-            stripes.insert_range(w.dst_array_element, w.descriptor_count);
-            if w.dst_binding == BIND_TLAS {
+        for w in writes {
+            stripes.insert_range(w.elem, 1);
+            if w.binding == BIND_TLAS {
                 has_tlas = true;
             }
         }
         self.with_set0_lock(stripes, has_tlas, |ctx| {
-            ctx.apply(writes, &mut []);
+            ctx.apply(writes, &[]);
             if let Some(ref entry) = entry {
                 entry.slots.store(slot as usize, mask);
             }
@@ -441,33 +455,80 @@ impl DescriptorManager {
     }
 
     pub fn frame_set_count(&self) -> u32 {
-        self.set0_handles.len() as u32
+        self.set0_binds.len() as u32
     }
 
     pub fn is_striped_direct(&self) -> bool {
-        self.set0_handles.len() == 1
+        self.set0_binds.len() == 1
     }
 
-    pub fn pin_current_set(&self) -> (u8, vk::DescriptorSet) {
-        if self.set0_handles.len() == 1 {
-            return (0, self.set0_handles[0]);
+    pub fn pin_current_set(&self) -> (u8, Set0Bind) {
+        if self.set0_binds.len() == 1 {
+            return (0, self.set0_binds[0]);
         }
         let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
         let idx = state.current;
         let entry = &mut state.entries[idx];
         entry.open_lists = entry.open_lists.saturating_add(1);
-        (idx as u8, entry.set)
+        (idx as u8, self.set0_binds[idx])
     }
 
-    pub fn set_for_index(&self, idx: u8) -> vk::DescriptorSet {
-        self.set0_handles
+    pub fn set_for_index(&self, idx: u8) -> Set0Bind {
+        self.set0_binds
             .get(idx as usize)
             .copied()
-            .unwrap_or(self.set0_handles[0])
+            .unwrap_or(self.set0_binds[0])
+    }
+
+    // Replays `dst`'s dirty runs from the latest set0 contents: set `src` (classic) or the host shadow (descbuf).
+    fn replay_dirty(
+        &self,
+        device: &VkDevice,
+        state: &mut FrameSets,
+        src: usize,
+        dst: usize,
+    ) -> u64 {
+        let FrameSets {
+            entries,
+            scratch_runs,
+            scratch_copies,
+            ..
+        } = state;
+        let entry = &mut entries[dst];
+        let total = collect_dirty_runs(&mut entry.dirty, &mut entry.dirty_mask, scratch_runs);
+        if scratch_runs.is_empty() {
+            return 0;
+        }
+        match (
+            self.descbuf.as_ref(),
+            self.set0_binds[src],
+            self.set0_binds[dst],
+        ) {
+            (Some(db), _, Set0Bind::Region(region)) => {
+                for &(binding, start, len) in scratch_runs.iter() {
+                    db.replay_run(u32::from(region), binding, start, len);
+                }
+            }
+            (None, Set0Bind::Set(src_set), Set0Bind::Set(dst_set)) => {
+                scratch_copies.clear();
+                scratch_copies.extend(
+                    scratch_runs
+                        .iter()
+                        .map(|&run| run_copy(src_set, dst_set, run)),
+                );
+                unsafe {
+                    device.raw.update_descriptor_sets(&[], scratch_copies);
+                }
+            }
+            (_, src, dst) => {
+                unreachable!("set0 replay {src:?} -> {dst:?} does not match the descriptor mode")
+            }
+        }
+        total
     }
 
     pub fn release_pinned_set(&self, idx: u8, submitted: Option<(FenceHandle, u64)>) {
-        if self.set0_handles.len() <= 1 {
+        if self.set0_binds.len() <= 1 {
             return;
         }
         let mut state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,7 +546,7 @@ impl DescriptorManager {
     }
 
     pub fn advance_frame(&self, device: &VkDevice) {
-        if self.set0_handles.len() <= 1 || device.diag.is_device_lost() {
+        if self.set0_binds.len() <= 1 || device.diag.is_device_lost() {
             return;
         }
         let mut counted_wait = false;
@@ -542,30 +603,9 @@ impl DescriptorManager {
                     }
                     Some(target)
                 } else {
-                    let src_set = state.entries[prev].set;
-                    let dst_set = state.entries[next].set;
-                    let FrameSets {
-                        entries,
-                        scratch_copies,
-                        replayed,
-                        current,
-                        ..
-                    } = &mut *state;
-                    let next_entry = &mut entries[next];
-                    let replayed_descs = collect_dirty_copies(
-                        &mut next_entry.dirty,
-                        &mut next_entry.dirty_mask,
-                        src_set,
-                        dst_set,
-                        scratch_copies,
-                    );
-                    if !scratch_copies.is_empty() {
-                        unsafe {
-                            device.raw.update_descriptor_sets(&[], scratch_copies);
-                        }
-                        *replayed += replayed_descs;
-                    }
-                    *current = next;
+                    let replayed_descs = self.replay_dirty(device, &mut state, prev, next);
+                    state.replayed += replayed_descs;
+                    state.current = next;
                     None
                 }
             };
@@ -589,7 +629,7 @@ impl DescriptorManager {
     }
 
     pub fn current_set0_index(&self) -> u8 {
-        if self.set0_handles.len() <= 1 {
+        if self.set0_binds.len() <= 1 {
             return 0;
         }
         self.sets.lock().unwrap_or_else(|e| e.into_inner()).current as u8
@@ -639,7 +679,7 @@ impl DescriptorManager {
         idx: u8,
         psos: (Option<u64>, Option<u64>),
     ) -> BackendResult<(u32, u64)> {
-        if self.set0_handles.len() <= 1 || device.diag.is_device_lost() {
+        if self.set0_binds.len() <= 1 || device.diag.is_device_lost() {
             return Ok((0, 0));
         }
         self.log_sync_summary_throttled();
@@ -674,8 +714,6 @@ impl DescriptorManager {
                 if let Some(w) = unready {
                     Some(w)
                 } else {
-                    let src_set = state.entries[cur].set;
-                    let dst_set = state.entries[target].set;
                     let pending_left = state.entries[target].pending.len();
                     let open_lists = state.entries[target].open_lists;
                     let inflight = IN_FLIGHT_SUBMITS
@@ -693,25 +731,9 @@ impl DescriptorManager {
                             open: open_lists,
                         });
                     }
-                    let FrameSets {
-                        entries,
-                        scratch_copies,
-                        replayed,
-                        ..
-                    } = &mut *state;
-                    let target_entry = &mut entries[target];
-                    let replayed_descs = collect_dirty_copies(
-                        &mut target_entry.dirty,
-                        &mut target_entry.dirty_mask,
-                        src_set,
-                        dst_set,
-                        scratch_copies,
-                    );
-                    if !scratch_copies.is_empty() {
-                        unsafe {
-                            device.raw.update_descriptor_sets(&[], scratch_copies);
-                        }
-                        *replayed += replayed_descs;
+                    let replayed_descs = self.replay_dirty(device, &mut state, cur, target);
+                    if replayed_descs > 0 {
+                        state.replayed += replayed_descs;
                         replayed_total += replayed_descs;
                         SYNC_REPLAY_CALLS.fetch_add(1, Ordering::Relaxed);
                     }
@@ -737,7 +759,7 @@ impl DescriptorManager {
     }
 
     pub fn stats(&self) -> (u64, u64, u64, u64) {
-        if self.set0_handles.len() == 1 {
+        if self.set0_binds.len() == 1 {
             return (self.direct_writes.load(Ordering::Relaxed), 0, 0, 0);
         }
         let state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
@@ -756,17 +778,5 @@ impl DescriptorManager {
 
     pub fn set0_layout(&self) -> vk::DescriptorSetLayout {
         self.set0_layout
-    }
-
-    pub fn set0(&self) -> vk::DescriptorSet {
-        if self.set0_handles.len() == 1 {
-            return self.set0_handles[0];
-        }
-        let state = self.sets.lock().unwrap_or_else(|e| e.into_inner());
-        state.entries[state.current].set
-    }
-
-    pub fn set0_descriptor_set(&self) -> vk::DescriptorSet {
-        self.set0()
     }
 }

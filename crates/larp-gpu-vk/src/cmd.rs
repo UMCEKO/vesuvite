@@ -15,7 +15,7 @@ use larp_gpu_abi::{
     RtvDesc, TextureBarrier, TextureCopyLocation, VertexBufferView, Viewport,
 };
 
-use super::descriptors::DescriptorManager;
+use super::descriptors::{DescriptorManager, SamplerSetBind, Set0Bind};
 use super::device::VkDevice;
 use super::handles::HandleTable;
 use super::pipeline::{DynamicGraphicsState, PipelineBindingInfo, PipelineManager};
@@ -92,8 +92,9 @@ struct CmdListSlot {
     bound_compute_handle: Option<PipelineId>,
     last_dyn_state: Option<DynamicGraphicsState>,
     primitive_restart_enabled: Option<bool>,
-    bound_set0_gfx: vk::DescriptorSet,
-    bound_set0_compute: vk::DescriptorSet,
+    bound_set0_gfx: Set0Bind,
+    bound_set0_compute: Set0Bind,
+    desc_buffers_bound: bool,
     frame_set: Option<u8>,
     gfx_push: PushConstantsGraphics,
     compute_push: PushConstantsCompute,
@@ -139,10 +140,26 @@ impl CmdListSlot {
         self.bound_compute_handle = None;
         self.last_dyn_state = None;
         self.primitive_restart_enabled = None;
-        self.bound_set0_gfx = vk::DescriptorSet::null();
-        self.bound_set0_compute = vk::DescriptorSet::null();
+        self.bound_set0_gfx = Set0Bind::Unbound;
+        self.bound_set0_compute = Set0Bind::Unbound;
+        // Cleared only together with both bound_set0_* so the flag never outlives stale offsets.
+        self.desc_buffers_bound = false;
         self.gfx_push_dirty = true;
         self.compute_push_dirty = true;
+        self.vp_dirty = true;
+        self.scissor_dirty = true;
+        self.dyn_defaults_dirty = true;
+    }
+
+    fn invalidate_gfx_after_internal(&mut self) {
+        self.bound_gfx = None;
+        self.bound_gfx_handle = None;
+        self.last_dyn_state = None;
+        self.primitive_restart_enabled = None;
+        self.bound_set0_gfx = Set0Bind::Unbound;
+        self.bound_set0_compute = Set0Bind::Unbound;
+        self.desc_buffers_bound = false;
+        self.gfx_push_dirty = true;
         self.vp_dirty = true;
         self.scissor_dirty = true;
         self.dyn_defaults_dirty = true;

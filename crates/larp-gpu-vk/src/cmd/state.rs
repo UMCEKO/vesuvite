@@ -1,6 +1,155 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Set0BindPlan {
+    pub bind_buffers: bool,
+    pub set_offsets_or_sets: bool,
+}
+
+// Region wants imply descriptor-buffer mode; Set wants are classic and never bind buffers.
+pub(super) fn set0_bind_plan(
+    bound: Set0Bind,
+    want: Set0Bind,
+    buffers_bound: bool,
+    force: bool,
+) -> Set0BindPlan {
+    let bind_buffers = matches!(want, Set0Bind::Region(_)) && !buffers_bound;
+    // Binding buffers resets every offset on the command buffer, so offsets must follow it.
+    let set_offsets_or_sets = want != Set0Bind::Unbound && (force || bind_buffers || bound != want);
+    Set0BindPlan {
+        bind_buffers,
+        set_offsets_or_sets,
+    }
+}
+
+// vkCmdBindDescriptorBuffersEXT resets the offsets of both bind points.
+pub(super) fn other_bind_point_after_plan(plan: Set0BindPlan, other: Set0Bind) -> Set0Bind {
+    if plan.bind_buffers {
+        Set0Bind::Unbound
+    } else {
+        other
+    }
+}
+
 impl CmdManager {
+    pub(super) fn bind_set0(
+        &self,
+        slot: &mut CmdListSlot,
+        bp: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        want: Set0Bind,
+        force: bool,
+    ) {
+        let gfx = bp == vk::PipelineBindPoint::GRAPHICS;
+        let (bound, other) = if gfx {
+            (slot.bound_set0_gfx, slot.bound_set0_compute)
+        } else {
+            (slot.bound_set0_compute, slot.bound_set0_gfx)
+        };
+        let plan = set0_bind_plan(bound, want, slot.desc_buffers_bound, force);
+        let other = other_bind_point_after_plan(plan, other);
+        if plan.bind_buffers {
+            // Copy-queue pools cannot bind descriptor buffers; they never carry a pipeline.
+            debug_assert!(slot.queue != QueueKind::Copy);
+            let binding = self
+                .descriptors
+                .descriptor_buffer_binding()
+                .expect("Region set0 requires a descriptor buffer");
+            let infos = [vk::DescriptorBufferBindingInfoEXT::default()
+                .address(binding.address)
+                .usage(binding.usage)];
+            unsafe {
+                self.desc_buffer_ext()
+                    .cmd_bind_descriptor_buffers(slot.buf, &infos);
+            }
+            slot.desc_buffers_bound = true;
+        }
+        if plan.set_offsets_or_sets {
+            match want {
+                Set0Bind::Set(set) => unsafe {
+                    self.device.raw.cmd_bind_descriptor_sets(
+                        slot.buf,
+                        bp,
+                        layout,
+                        0,
+                        std::slice::from_ref(&set),
+                        &[],
+                    );
+                },
+                Set0Bind::Region(idx) => unsafe {
+                    self.desc_buffer_ext().cmd_set_descriptor_buffer_offsets(
+                        slot.buf,
+                        bp,
+                        layout,
+                        0,
+                        &[0],
+                        &[self.descriptors.region_offset(idx)],
+                    );
+                },
+                Set0Bind::Unbound => unreachable!("plan never sets offsets for Unbound"),
+            }
+        }
+        if gfx {
+            slot.bound_set0_compute = other;
+            if plan.set_offsets_or_sets {
+                slot.bound_set0_gfx = want;
+            }
+        } else {
+            slot.bound_set0_gfx = other;
+            if plan.set_offsets_or_sets {
+                slot.bound_set0_compute = want;
+            }
+        }
+    }
+
+    pub(super) fn bind_static_samplers(
+        &self,
+        slot: &CmdListSlot,
+        bp: vk::PipelineBindPoint,
+        info: &PipelineBindingInfo,
+    ) {
+        // Compute layouts only carry the set1 static samplers.
+        let sets = [(1u32, info.set1), (2u32, info.set2)];
+        let count = if bp == vk::PipelineBindPoint::GRAPHICS {
+            2
+        } else {
+            1
+        };
+        for &(index, bind) in &sets[..count] {
+            match bind {
+                None => {}
+                Some(SamplerSetBind::Set(set)) => unsafe {
+                    self.device.raw.cmd_bind_descriptor_sets(
+                        slot.buf,
+                        bp,
+                        info.layout,
+                        index,
+                        std::slice::from_ref(&set),
+                        &[],
+                    );
+                },
+                Some(SamplerSetBind::Embedded) => unsafe {
+                    self.desc_buffer_ext()
+                        .cmd_bind_descriptor_buffer_embedded_samplers(
+                            slot.buf,
+                            bp,
+                            info.layout,
+                            index,
+                        );
+                },
+            }
+        }
+    }
+
+    fn desc_buffer_ext(&self) -> &ash::ext::descriptor_buffer::Device {
+        &self
+            .device
+            .desc_buffer
+            .as_ref()
+            .expect("descriptor buffer bind requires descriptor-buffer mode")
+            .ext
+    }
+
     pub fn cmd_set_render_targets(
         &self,
         cmd: CmdListHandle,
@@ -604,43 +753,14 @@ impl CmdManager {
                     unsafe {
                         raw.cmd_bind_pipeline(slot.buf, info.bind_point, info.pipeline);
                     }
-                    if slot.bound_set0_gfx != set0 {
-                        unsafe {
-                            raw.cmd_bind_descriptor_sets(
-                                slot.buf,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                info.layout,
-                                0,
-                                std::slice::from_ref(&set0),
-                                &[],
-                            );
-                        }
-                        slot.bound_set0_gfx = set0;
-                    }
-                    if let Some(s1) = info.set1 {
-                        unsafe {
-                            raw.cmd_bind_descriptor_sets(
-                                slot.buf,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                info.layout,
-                                1,
-                                std::slice::from_ref(&s1),
-                                &[],
-                            );
-                        }
-                    }
-                    if let Some(s2) = info.set2 {
-                        unsafe {
-                            raw.cmd_bind_descriptor_sets(
-                                slot.buf,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                info.layout,
-                                2,
-                                std::slice::from_ref(&s2),
-                                &[],
-                            );
-                        }
-                    }
+                    self.bind_set0(
+                        slot,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        info.layout,
+                        set0,
+                        false,
+                    );
+                    self.bind_static_samplers(slot, vk::PipelineBindPoint::GRAPHICS, &info);
                     slot.bound_gfx = Some(info);
                     slot.bound_gfx_handle = Some(pipeline);
                     slot.gfx_push_dirty = true;
@@ -688,31 +808,14 @@ impl CmdManager {
                     unsafe {
                         raw.cmd_bind_pipeline(slot.buf, info.bind_point, info.pipeline);
                     }
-                    if slot.bound_set0_compute != set0 {
-                        unsafe {
-                            raw.cmd_bind_descriptor_sets(
-                                slot.buf,
-                                vk::PipelineBindPoint::COMPUTE,
-                                info.layout,
-                                0,
-                                std::slice::from_ref(&set0),
-                                &[],
-                            );
-                        }
-                        slot.bound_set0_compute = set0;
-                    }
-                    if let Some(s1) = info.set1 {
-                        unsafe {
-                            raw.cmd_bind_descriptor_sets(
-                                slot.buf,
-                                vk::PipelineBindPoint::COMPUTE,
-                                info.layout,
-                                1,
-                                std::slice::from_ref(&s1),
-                                &[],
-                            );
-                        }
-                    }
+                    self.bind_set0(
+                        slot,
+                        vk::PipelineBindPoint::COMPUTE,
+                        info.layout,
+                        set0,
+                        false,
+                    );
+                    self.bind_static_samplers(slot, vk::PipelineBindPoint::COMPUTE, &info);
                     slot.bound_compute = Some(info);
                     slot.bound_compute_handle = Some(pipeline);
                     slot.compute_push_dirty = true;

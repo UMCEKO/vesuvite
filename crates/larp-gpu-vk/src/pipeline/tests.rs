@@ -1,6 +1,26 @@
+use ash::vk;
+
 use super::{
-    FxHashMap, PipelineId, load_initial_pipeline_cache, make_pipeline_id,
-    pipeline_cache_path, pipeline_id_parts, should_skip_cache_shrink, vk_cache_header_valid,
+    CacheMode, FxHashMap, PipelineId, desc_create_flags_for, load_initial_pipeline_cache,
+    make_pipeline_id, pipeline_cache_key, pipeline_cache_path, pipeline_id_parts,
+    should_skip_cache_shrink, vk_cache_header_valid,
+};
+
+const MODE_PLAIN: CacheMode = CacheMode {
+    maintenance8: false,
+    descriptor_buffer: false,
+};
+const MODE_MAINT8: CacheMode = CacheMode {
+    maintenance8: true,
+    descriptor_buffer: false,
+};
+const MODE_DESCBUF: CacheMode = CacheMode {
+    maintenance8: false,
+    descriptor_buffer: true,
+};
+const MODE_MAINT8_DESCBUF: CacheMode = CacheMode {
+    maintenance8: true,
+    descriptor_buffer: true,
 };
 
 fn make_cache_header(
@@ -36,6 +56,18 @@ fn pipeline_cache_header_validation() {
     let mut other_uuid = uuid;
     other_uuid[15] ^= 0xFF;
     assert!(!vk_cache_header_valid(&valid, 64, 0x10DE, 0x2684, &other_uuid));
+}
+
+#[test]
+fn desc_create_flags_follow_the_descriptor_buffer_decision() {
+    assert_eq!(
+        desc_create_flags_for(false),
+        vk::PipelineCreateFlags::empty()
+    );
+    assert_eq!(
+        desc_create_flags_for(true),
+        vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+    );
 }
 
 #[test]
@@ -88,8 +120,8 @@ fn pipeline_cache_maint8_isolates_filename_and_blocks_legacy_fallback() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let uuid = [0x10u8, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01];
-    let path_m0 = pipeline_cache_path(&dir, &uuid, false);
-    let path_m1 = pipeline_cache_path(&dir, &uuid, true);
+    let path_m0 = pipeline_cache_path(&dir, &uuid, MODE_PLAIN);
+    let path_m1 = pipeline_cache_path(&dir, &uuid, MODE_MAINT8);
     assert_ne!(path_m0, path_m1);
     assert!(path_m1.file_name().unwrap().to_str().unwrap().contains("maint8"));
     assert!(!path_m0.file_name().unwrap().to_str().unwrap().contains("maint8"));
@@ -99,12 +131,12 @@ fn pipeline_cache_maint8_isolates_filename_and_blocks_legacy_fallback() {
     std::fs::write(dir.join("vk-pipeline-cache.bin"), &legacy_blob).unwrap();
 
     let (got_path_m1, got_data_m1) =
-        load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, true);
+        load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, MODE_MAINT8);
     assert_eq!(got_path_m1, path_m1);
     assert!(got_data_m1.is_none());
 
     let (got_path_m0, got_data_m0) =
-        load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, false);
+        load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, MODE_PLAIN);
     assert_eq!(got_path_m0, path_m0);
     assert_eq!(got_data_m0.as_deref(), Some(legacy_blob.as_slice()));
 
@@ -112,8 +144,64 @@ fn pipeline_cache_maint8_isolates_filename_and_blocks_legacy_fallback() {
     maint8_blob.extend_from_slice(b"maint8-cache");
     std::fs::write(&path_m1, &maint8_blob).unwrap();
 
-    let (_, loaded_m1) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, true);
+    let (_, loaded_m1) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, MODE_MAINT8);
     assert_eq!(loaded_m1.as_deref(), Some(maint8_blob.as_slice()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pipeline_cache_key_appends_mode_suffixes_in_fixed_order() {
+    let uuid = [0xabu8; 16];
+    let hex = "ab".repeat(16);
+    assert_eq!(pipeline_cache_key(&uuid, MODE_PLAIN), hex);
+    assert_eq!(pipeline_cache_key(&uuid, MODE_MAINT8), format!("{hex}-maint8"));
+    assert_eq!(pipeline_cache_key(&uuid, MODE_DESCBUF), format!("{hex}-descbuf"));
+    assert_eq!(
+        pipeline_cache_key(&uuid, MODE_MAINT8_DESCBUF),
+        format!("{hex}-maint8-descbuf")
+    );
+}
+
+#[test]
+fn pipeline_cache_descbuf_isolates_path_and_refuses_legacy_fallback() {
+    let dir = std::env::temp_dir().join(format!(
+        "larp-vk-descbuf-cache-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let uuid = [0x11u8; 16];
+    let hex = "11".repeat(16);
+    let path_d = pipeline_cache_path(&dir, &uuid, MODE_DESCBUF);
+    let path_md = pipeline_cache_path(&dir, &uuid, MODE_MAINT8_DESCBUF);
+    assert_eq!(
+        path_d.file_name().unwrap().to_str().unwrap(),
+        format!("vk-pipeline-cache-{hex}-descbuf.bin")
+    );
+    assert_eq!(
+        path_md.file_name().unwrap().to_str().unwrap(),
+        format!("vk-pipeline-cache-{hex}-maint8-descbuf.bin")
+    );
+    assert_ne!(path_d, path_md);
+
+    let mut legacy_blob = make_cache_header(32, 1, 0x10DE, 0x2684, uuid).to_vec();
+    legacy_blob.extend_from_slice(b"legacy-plain");
+    std::fs::write(dir.join("vk-pipeline-cache.bin"), &legacy_blob).unwrap();
+
+    for mode in [MODE_DESCBUF, MODE_MAINT8_DESCBUF] {
+        let (_, data) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, mode);
+        assert!(data.is_none());
+    }
+    let (_, plain) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, MODE_PLAIN);
+    assert_eq!(plain.as_deref(), Some(legacy_blob.as_slice()));
+
+    let mut blob = make_cache_header(32, 1, 0x10DE, 0x2684, uuid).to_vec();
+    blob.extend_from_slice(b"descbuf-cache");
+    std::fs::write(&path_d, &blob).unwrap();
+    let (_, loaded) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, MODE_DESCBUF);
+    assert_eq!(loaded.as_deref(), Some(blob.as_slice()));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

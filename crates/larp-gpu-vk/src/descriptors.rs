@@ -16,20 +16,51 @@ use larp_gpu_abi::{
 use super::device::VkDevice;
 use super::resource::{ResourceStore, dxgi_to_vk_format, is_depth_dxgi, vk_format_aspect};
 
+mod copies;
+mod descbuf;
+mod geometry;
 mod helpers;
 mod layouts;
+mod nulls;
+mod raw;
 mod setup;
 mod writes;
+#[cfg(test)]
+mod descbuf_tests;
+#[cfg(test)]
+mod layout_tests;
 #[cfg(test)]
 mod tests;
 
 use helpers::*;
 pub use helpers::resolve_cbv_range;
+use descbuf::DescBufSet0;
+use raw::{Set0Copy, Set0Src, Set0Write, apply_classic};
 
 #[derive(Clone, Copy, Debug)]
 pub struct StaticSamplerSet {
     pub layout: vk::DescriptorSetLayout,
     pub set: vk::DescriptorSet,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Set0Bind {
+    #[default]
+    Unbound,
+    Set(vk::DescriptorSet),
+    Region(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SamplerSetBind {
+    Set(vk::DescriptorSet),
+    Embedded,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DescBufferBinding {
+    pub address: vk::DeviceAddress,
+    pub usage: vk::BufferUsageFlags,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -244,69 +275,68 @@ fn copy_range_has_tlas(
     tlas_needs_serial && (src_slot < tlas_slots || dst_slot < tlas_slots)
 }
 
+// Writes, then copies (vkUpdateDescriptorSets order), into one classic set or one descriptor-buffer region.
+fn write_set0(
+    device: &VkDevice,
+    descbuf: Option<&DescBufSet0>,
+    bind: Set0Bind,
+    writes: &[Set0Write],
+    copies: &[Set0Copy],
+) {
+    match (descbuf, bind) {
+        (Some(db), Set0Bind::Region(region)) => {
+            let region = u32::from(region);
+            for w in writes {
+                db.encode(device, w, region);
+            }
+            for c in copies {
+                db.copy(c, region);
+            }
+        }
+        (None, Set0Bind::Set(set)) => apply_classic(device, set, writes, copies),
+        (db, bind) => unreachable!(
+            "set0 target {bind:?} does not match descriptor-buffer mode {}",
+            db.is_some()
+        ),
+    }
+}
+
 enum Set0Target<'a> {
-    Direct {
-        set: vk::DescriptorSet,
-        direct_writes: &'a AtomicU64,
-    },
+    Direct(&'a AtomicU64),
     Buffered(&'a mut FrameSets),
 }
 
 struct Set0UpdateCtx<'a> {
     device: &'a VkDevice,
+    descbuf: Option<&'a DescBufSet0>,
+    binds: &'a [Set0Bind],
     target: Set0Target<'a>,
 }
 
 impl Set0UpdateCtx<'_> {
-    fn apply(
-        &mut self,
-        writes: &mut [vk::WriteDescriptorSet<'_>],
-        copies: &mut [vk::CopyDescriptorSet<'_>],
-    ) {
+    fn apply(&mut self, writes: &[Set0Write], copies: &[Set0Copy]) {
         if writes.is_empty() && copies.is_empty() {
             return;
         }
         match &mut self.target {
-            Set0Target::Direct { set, direct_writes } => {
-                let cur_set = *set;
-                let mut touched = 0u64;
-                for w in writes.iter_mut() {
-                    w.dst_set = cur_set;
-                    touched += u64::from(w.descriptor_count);
-                }
-                for c in copies.iter_mut() {
-                    c.src_set = cur_set;
-                    c.dst_set = cur_set;
-                    touched += u64::from(c.descriptor_count);
-                }
-                unsafe {
-                    self.device.raw.update_descriptor_sets(writes, copies);
-                }
+            Set0Target::Direct(direct_writes) => {
+                let touched = writes.len() as u64
+                    + copies.iter().map(|c| u64::from(c.count)).sum::<u64>();
+                write_set0(self.device, self.descbuf, self.binds[0], writes, copies);
                 direct_writes.fetch_add(touched, Ordering::Relaxed);
             }
             Set0Target::Buffered(state) => {
                 let cur_idx = state.current;
-                let cur_set = state.entries[cur_idx].set;
-                for w in writes.iter_mut() {
-                    w.dst_set = cur_set;
-                }
-                for c in copies.iter_mut() {
-                    c.src_set = cur_set;
-                    c.dst_set = cur_set;
-                }
-                unsafe {
-                    self.device.raw.update_descriptor_sets(writes, copies);
-                }
+                let cur = self.binds[cur_idx];
+                write_set0(self.device, self.descbuf, cur, writes, copies);
                 let mut touched = 0u64;
-                for w in writes.iter() {
-                    let count = w.descriptor_count;
-                    touched += u64::from(count);
-                    state.mark_dirty_others(cur_idx, w.dst_binding, w.dst_array_element, count);
+                for w in writes {
+                    touched += 1;
+                    state.mark_dirty_others(cur_idx, w.binding, w.elem, 1);
                 }
-                for c in copies.iter() {
-                    let count = c.descriptor_count;
-                    touched += u64::from(count);
-                    state.mark_dirty_others(cur_idx, c.dst_binding, c.dst_array_element, count);
+                for c in copies {
+                    touched += u64::from(c.count);
+                    state.mark_dirty_others(cur_idx, c.binding, c.dst_elem, c.count);
                 }
                 state.writes += touched;
             }
@@ -315,12 +345,11 @@ impl Set0UpdateCtx<'_> {
 }
 
 enum NullWriteTarget {
-    InitSet(vk::DescriptorSet),
+    Init(Set0Bind),
     HeapSlot(DescHeapHandle, SlotMask),
 }
 
 struct FrameSet {
-    set: vk::DescriptorSet,
     open_lists: u32,
     pending: Vec<(FenceHandle, u64)>,
     dirty_mask: Box<[u8]>,
@@ -330,6 +359,7 @@ struct FrameSet {
 struct FrameSets {
     current: usize,
     entries: Vec<FrameSet>,
+    scratch_runs: Vec<(u32, u32, u32)>,
     scratch_copies: Vec<vk::CopyDescriptorSet<'static>>,
     writes: u64,
     replayed: u64,
@@ -366,6 +396,7 @@ impl FrameSets {
 struct NullResources {
     buffer_id: BufferId,
     buffer: vk::Buffer,
+    buffer_va: u64,
     buffer_view: vk::BufferView,
     image_id: ImageId,
     image_view: vk::ImageView,
@@ -377,7 +408,8 @@ pub struct DescriptorManager {
     null_res: NullResources,
     set0_layout: vk::DescriptorSetLayout,
     set0_pool: vk::DescriptorPool,
-    set0_handles: Box<[vk::DescriptorSet]>,
+    set0_binds: Box<[Set0Bind]>,
+    descbuf: Option<DescBufSet0>,
     sets: Mutex<FrameSets>,
     slot_stripes: Box<[StripeLock; SLOT_STRIPE_COUNT]>,
     tlas_needs_serial: bool,
@@ -394,7 +426,27 @@ pub struct DescriptorManager {
     pipeline_layouts: RwLock<HashMap<(u64, u64), vk::PipelineLayout>>,
     heaps: RwLock<HashMap<DescHeapHandle, Arc<DescHeapEntry>>>,
     next_heap_id: AtomicU32,
-    tlas_by_va: RwLock<HashMap<u64, vk::AccelerationStructureKHR>>,
+    tlas_by_va: RwLock<HashMap<u64, (vk::AccelerationStructureKHR, u64)>>,
+}
+
+impl DescriptorManager {
+    pub fn uses_descriptor_buffer(&self) -> bool {
+        self.device.uses_descriptor_buffer()
+    }
+
+    pub fn descriptor_buffer_binding(&self) -> Option<DescBufferBinding> {
+        self.descbuf.as_ref().map(DescBufSet0::binding)
+    }
+
+    pub fn region_offset(&self, idx: u8) -> u64 {
+        self.descbuf
+            .as_ref()
+            .map_or(0, |db| db.geom().region_offset(u32::from(idx)))
+    }
+
+    fn tlas_lookup(&self, va: u64) -> Option<(vk::AccelerationStructureKHR, u64)> {
+        self.tlas_by_va.read().unwrap().get(&va).copied()
+    }
 }
 
 impl Drop for DescriptorManager {
@@ -417,6 +469,9 @@ impl Drop for DescriptorManager {
             self.device
                 .raw
                 .destroy_descriptor_set_layout(self.empty_set_layout, None);
+            if let Some(db) = self.descbuf.as_mut() {
+                db.destroy(&self.device);
+            }
             self.device
                 .raw
                 .destroy_descriptor_pool(self.set0_pool, None);

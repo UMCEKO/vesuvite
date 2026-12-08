@@ -1,3 +1,6 @@
+use super::raw::{
+    ClassicChunk, classic_copy, descbuf_buffer_range, descbuf_texel_parts, remap_texel_format,
+};
 use super::*;
 
 #[test]
@@ -129,8 +132,6 @@ fn frame_set_count_respects_env_and_pool_budget() {
 
 #[test]
 fn dirty_mask_coalesces_contiguous_runs_per_binding() {
-    let src = vk::DescriptorSet::from_raw(0x11);
-    let dst = vk::DescriptorSet::from_raw(0x22);
     let mut mask = vec![0u8; 32];
     mask[5] = (1 << 0) | (1 << 2);
     mask[6] = 1 << 0;
@@ -140,23 +141,18 @@ fn dirty_mask_coalesces_contiguous_runs_per_binding() {
     mask[12] = 1 << 0;
 
     let mut dirty = vec![12, 5, 7, 6, 10, 5, 11];
-    let mut copies = Vec::new();
-    let total = collect_dirty_copies(&mut dirty, &mut mask, src, dst, &mut copies);
+    let mut runs = vec![(9, 9, 9)];
+    let total = collect_dirty_runs(&mut dirty, &mut mask, &mut runs);
 
     assert_eq!(total, 11);
     assert!(dirty.is_empty());
     assert!(mask.iter().all(|&b| b == 0));
+    assert_eq!(
+        total,
+        runs.iter().map(|&(_, _, len)| u64::from(len)).sum::<u64>()
+    );
 
-    let mut got: Vec<(u32, u32, u32)> = copies
-        .iter()
-        .map(|c| {
-            assert_eq!(c.src_set, src);
-            assert_eq!(c.dst_set, dst);
-            assert_eq!(c.src_binding, c.dst_binding);
-            assert_eq!(c.src_array_element, c.dst_array_element);
-            (c.src_binding, c.src_array_element, c.descriptor_count)
-        })
-        .collect();
+    let mut got = runs.clone();
     got.sort_unstable();
     assert_eq!(
         got,
@@ -170,15 +166,105 @@ fn dirty_mask_coalesces_contiguous_runs_per_binding() {
         ]
     );
 
-    let zero = collect_dirty_copies(&mut dirty, &mut mask, src, dst, &mut copies);
+    let zero = collect_dirty_runs(&mut dirty, &mut mask, &mut runs);
     assert_eq!(zero, 0);
-    assert!(copies.is_empty());
+    assert!(runs.is_empty());
+}
+
+#[test]
+fn dirty_runs_split_at_gaps_and_ignore_out_of_range_elements() {
+    let mut mask = vec![0u8; 8];
+    for elem in [0usize, 1, 3, 4, 7] {
+        mask[elem] = 1 << BIND_STORAGE_BUFFER;
+    }
+    mask[2] = 1 << BIND_SAMPLER_HEAP;
+    let mut dirty = vec![7, 4, 3, 2, 1, 0, 42];
+    let mut runs = Vec::new();
+    let total = collect_dirty_runs(&mut dirty, &mut mask, &mut runs);
+    runs.sort_unstable();
+    assert_eq!(
+        runs,
+        vec![
+            (BIND_STORAGE_BUFFER, 0, 2),
+            (BIND_STORAGE_BUFFER, 3, 2),
+            (BIND_STORAGE_BUFFER, 7, 1),
+            (BIND_SAMPLER_HEAP, 2, 1),
+        ]
+    );
+    assert_eq!(total, 6);
+}
+
+#[test]
+fn run_copy_targets_the_same_binding_and_elements_in_both_sets() {
+    let src = vk::DescriptorSet::from_raw(0x11);
+    let dst = vk::DescriptorSet::from_raw(0x22);
+    let c = run_copy(src, dst, (BIND_STORAGE_TEXEL, 40, 7));
+    assert_eq!((c.src_set, c.dst_set), (src, dst));
+    assert_eq!(
+        (c.src_binding, c.dst_binding),
+        (BIND_STORAGE_TEXEL, BIND_STORAGE_TEXEL)
+    );
+    assert_eq!((c.src_array_element, c.dst_array_element), (40, 40));
+    assert_eq!(c.descriptor_count, 7);
+}
+
+#[test]
+fn set0_binding_counts_follow_abi_binding_numbers() {
+    let counts = set0_binding_counts(1000, 16, 3);
+    for b in [
+        BIND_SAMPLED_IMAGE,
+        BIND_STORAGE_IMAGE,
+        BIND_STORAGE_BUFFER,
+        BIND_UNIFORM_TEXEL,
+        BIND_STORAGE_TEXEL,
+    ] {
+        assert_eq!(counts[b as usize], 1000, "binding {b}");
+    }
+    assert_eq!(counts[BIND_SAMPLER_HEAP as usize], 16);
+    assert_eq!(counts[BIND_TLAS as usize], 3);
+}
+
+#[test]
+fn region_binds_map_frame_index_to_region() {
+    assert_eq!(&*region_binds(1), &[Set0Bind::Region(0)]);
+    assert_eq!(
+        &*region_binds(3),
+        &[
+            Set0Bind::Region(0),
+            Set0Bind::Region(1),
+            Set0Bind::Region(2)
+        ]
+    );
+}
+
+#[test]
+fn descbuf_memory_prefers_rebar_and_host_only_skips_device_local() {
+    use super::descbuf::descbuf_memory_type;
+    use vk::MemoryPropertyFlags as F;
+    let mut props = vk::PhysicalDeviceMemoryProperties {
+        memory_type_count: 5,
+        ..Default::default()
+    };
+    let types = [
+        F::DEVICE_LOCAL,
+        F::HOST_VISIBLE | F::HOST_COHERENT,
+        F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED,
+        F::empty(),
+        F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
+    ];
+    for (slot, flags) in props.memory_types.iter_mut().zip(types) {
+        slot.property_flags = flags;
+    }
+    assert_eq!(descbuf_memory_type(&props, 0b11111, false).unwrap(), 4);
+    assert_eq!(descbuf_memory_type(&props, 0b11111, true).unwrap(), 1);
+    assert_eq!(descbuf_memory_type(&props, 0b00110, false).unwrap(), 1);
+    assert_eq!(descbuf_memory_type(&props, 0b00100, true).unwrap(), 2);
+    assert!(descbuf_memory_type(&props, 0b10001, true).is_err());
 }
 
 #[test]
 fn frame_sets_mark_dirty_tracks_other_sets_without_duplicates() {
-    let make = |raw: u64| FrameSet {
-        set: vk::DescriptorSet::from_raw(raw),
+    let make = || FrameSet {
         open_lists: 0,
         pending: Vec::new(),
         dirty_mask: vec![0u8; 16].into_boxed_slice(),
@@ -186,7 +272,8 @@ fn frame_sets_mark_dirty_tracks_other_sets_without_duplicates() {
     };
     let mut fs = FrameSets {
         current: 0,
-        entries: vec![make(1), make(2), make(3)],
+        entries: vec![make(), make(), make()],
+        scratch_runs: Vec::new(),
         scratch_copies: Vec::new(),
         writes: 0,
         replayed: 0,
@@ -466,4 +553,208 @@ fn unified_set0_lock_keeps_descriptor_and_slot_mask_atomic() {
             );
         }
     }
+}
+
+fn set0_write(binding: u32, elem: u32, src: Set0Src) -> Set0Write {
+    Set0Write { binding, elem, src }
+}
+
+#[test]
+fn classic_chunk_preserves_whole_size_buffer_range_and_texel_view() {
+    let set = vk::DescriptorSet::from_raw(0x10);
+    let buffer = vk::Buffer::from_raw(0x20);
+    let view = vk::BufferView::from_raw(0x30);
+    let writes = [
+        set0_write(
+            BIND_STORAGE_BUFFER,
+            5,
+            Set0Src::Buffer {
+                buffer,
+                offset: 64,
+                range: vk::WHOLE_SIZE,
+                avail: 960,
+                addr: 0xdead_0040,
+            },
+        ),
+        set0_write(
+            BIND_UNIFORM_TEXEL,
+            6,
+            Set0Src::Texel {
+                view,
+                addr: 0xdead_0000,
+                range: 512,
+                format: vk::Format::R32_UINT,
+            },
+        ),
+        set0_write(
+            BIND_STORAGE_TEXEL,
+            7,
+            Set0Src::Texel {
+                view,
+                addr: 0,
+                range: 0,
+                format: vk::Format::R32_UINT,
+            },
+        ),
+    ];
+    let mut chunk = ClassicChunk::new();
+    let (built, len) = chunk.build(set, &writes);
+    assert_eq!(len, 3);
+    for (w, src) in built[..len].iter().zip(&writes) {
+        assert_eq!(w.dst_set, set);
+        assert_eq!(w.dst_binding, src.binding);
+        assert_eq!(w.dst_array_element, src.elem);
+        assert_eq!(w.descriptor_count, 1);
+    }
+    assert_eq!(built[0].descriptor_type, vk::DescriptorType::STORAGE_BUFFER);
+    let info = unsafe { *built[0].p_buffer_info };
+    assert_eq!(info.buffer, buffer);
+    assert_eq!(info.offset, 64);
+    assert_eq!(info.range, vk::WHOLE_SIZE);
+    assert_eq!(
+        built[1].descriptor_type,
+        vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+    );
+    assert_eq!(unsafe { *built[1].p_texel_buffer_view }, view);
+    assert_eq!(
+        built[2].descriptor_type,
+        vk::DescriptorType::STORAGE_TEXEL_BUFFER
+    );
+    assert_eq!(unsafe { *built[2].p_texel_buffer_view }, view);
+}
+
+#[test]
+fn classic_chunk_images_samplers_and_accel_structs_match_legacy_structs() {
+    let set = vk::DescriptorSet::from_raw(0x10);
+    let image_view = vk::ImageView::from_raw(0x40);
+    let sampler = vk::Sampler::from_raw(0x50);
+    let accel = vk::AccelerationStructureKHR::from_raw(0x60);
+    let writes = [
+        set0_write(BIND_SAMPLED_IMAGE, 1, Set0Src::Image { view: image_view }),
+        set0_write(BIND_STORAGE_IMAGE, 2, Set0Src::Image { view: image_view }),
+        set0_write(BIND_SAMPLER_HEAP, 3, Set0Src::Sampler(sampler)),
+        set0_write(
+            BIND_TLAS,
+            4,
+            Set0Src::Accel {
+                handle: accel,
+                addr: 0xabc,
+            },
+        ),
+    ];
+    let mut chunk = ClassicChunk::new();
+    let (built, len) = chunk.build(set, &writes);
+    assert_eq!(len, 4);
+    assert_eq!(built[0].descriptor_type, vk::DescriptorType::SAMPLED_IMAGE);
+    assert_eq!(built[1].descriptor_type, vk::DescriptorType::STORAGE_IMAGE);
+    for w in &built[..2] {
+        let info = unsafe { *w.p_image_info };
+        assert_eq!(info.image_view, image_view);
+        assert_eq!(info.image_layout, vk::ImageLayout::GENERAL);
+        assert_eq!(info.sampler, vk::Sampler::null());
+    }
+    assert_eq!(built[2].descriptor_type, vk::DescriptorType::SAMPLER);
+    let sampler_info = unsafe { *built[2].p_image_info };
+    assert_eq!(sampler_info.sampler, sampler);
+    assert_eq!(sampler_info.image_view, vk::ImageView::null());
+    assert_eq!(sampler_info.image_layout, vk::ImageLayout::UNDEFINED);
+    assert_eq!(
+        built[3].descriptor_type,
+        vk::DescriptorType::ACCELERATION_STRUCTURE_KHR
+    );
+    assert_eq!(built[3].descriptor_count, 1);
+    let as_write =
+        unsafe { *(built[3].p_next as *const vk::WriteDescriptorSetAccelerationStructureKHR) };
+    assert_eq!(
+        as_write.s_type,
+        vk::StructureType::WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+    );
+    assert_eq!(as_write.acceleration_structure_count, 1);
+    assert_eq!(unsafe { *as_write.p_acceleration_structures }, accel);
+}
+
+#[test]
+fn classic_copy_keeps_src_and_dst_in_one_set() {
+    let set = vk::DescriptorSet::from_raw(0x10);
+    let copy = classic_copy(
+        set,
+        &Set0Copy {
+            binding: BIND_UNIFORM_TEXEL,
+            src_elem: 3,
+            dst_elem: 9,
+            count: 1,
+        },
+    );
+    assert_eq!((copy.src_set, copy.dst_set), (set, set));
+    assert_eq!(
+        (copy.src_binding, copy.dst_binding),
+        (BIND_UNIFORM_TEXEL, BIND_UNIFORM_TEXEL)
+    );
+    assert_eq!((copy.src_array_element, copy.dst_array_element), (3, 9));
+    assert_eq!(copy.descriptor_count, 1);
+}
+
+#[test]
+fn descbuf_buffer_range_is_explicit_and_uses_vk_size_basis() {
+    assert_eq!(descbuf_buffer_range(vk::WHOLE_SIZE, 1000, 64, 0), 936);
+    assert_eq!(descbuf_buffer_range(0, 1000, 64, 0), 936);
+    assert_eq!(descbuf_buffer_range(256, 1000, 64, 0), 256);
+    assert_eq!(descbuf_buffer_range(2000, 1000, 64, 0), 936);
+    assert_eq!(descbuf_buffer_range(vk::WHOLE_SIZE, 1000, 64, 128), 128);
+    assert_eq!(descbuf_buffer_range(vk::WHOLE_SIZE, 1000, 2000, 0), 0);
+    assert_ne!(
+        descbuf_buffer_range(vk::WHOLE_SIZE, 1 << 40, 0, 0),
+        vk::WHOLE_SIZE
+    );
+}
+
+#[test]
+fn descbuf_texel_remaps_a8_to_r8_without_maintenance5() {
+    let (_, _, no_m5) =
+        descbuf_texel_parts(vk::Format::A8_UNORM_KHR, 0, 64, 1000, 16, 1 << 20, false);
+    assert_eq!(no_m5, vk::Format::R8_UNORM);
+    let (_, _, m5) = descbuf_texel_parts(vk::Format::A8_UNORM_KHR, 0, 64, 1000, 16, 1 << 20, true);
+    assert_eq!(m5, vk::Format::A8_UNORM_KHR);
+    assert_eq!(
+        remap_texel_format(vk::Format::R32_UINT, false),
+        vk::Format::R32_UINT
+    );
+}
+
+#[test]
+fn descbuf_texel_replaces_whole_size_with_vk_size_basis_range() {
+    let (offset, range, fmt) = descbuf_texel_parts(
+        vk::Format::R32_UINT,
+        70,
+        vk::WHOLE_SIZE,
+        1002,
+        16,
+        u32::MAX,
+        true,
+    );
+    assert_eq!((offset, fmt), (64, vk::Format::R32_UINT));
+    assert_eq!(range, 936);
+    assert_ne!(range, vk::WHOLE_SIZE);
+    let (offset, range, _) =
+        descbuf_texel_parts(vk::Format::R32_UINT, 0, 64, 1000, 16, u32::MAX, true);
+    assert_eq!((offset, range), (0, 64));
+    let (offset, range, _) =
+        descbuf_texel_parts(vk::Format::R32_UINT, 0, 2000, 1000, 16, u32::MAX, true);
+    assert_eq!((offset, range), (0, 1000));
+}
+
+#[test]
+fn descbuf_texel_range_is_capped_by_max_texel_buffer_elements() {
+    let (_, range, _) = descbuf_texel_parts(
+        vk::Format::R32_UINT,
+        0,
+        vk::WHOLE_SIZE,
+        1 << 20,
+        16,
+        100,
+        true,
+    );
+    assert_eq!(range, 400);
+    let (_, range, _) = descbuf_texel_parts(vk::Format::R8_UNORM, 0, 64, 1000, 16, 10, true);
+    assert_eq!(range, 10);
 }

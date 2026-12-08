@@ -151,15 +151,7 @@ impl CmdManager {
             0,
             stamp_arg,
         );
-        slot.bound_gfx = None;
-        slot.bound_gfx_handle = None;
-        slot.bound_set0_gfx = vk::DescriptorSet::null();
-        slot.last_dyn_state = None;
-        slot.primitive_restart_enabled = None;
-        slot.gfx_push_dirty = true;
-        slot.vp_dirty = true;
-        slot.scissor_dirty = true;
-        slot.dyn_defaults_dirty = true;
+        slot.invalidate_gfx_after_internal();
         if let Some((info, handle)) = prev_gfx {
             self.bind_pipeline_in_slot(slot, handle, info);
         }

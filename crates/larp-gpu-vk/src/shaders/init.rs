@@ -15,37 +15,37 @@ impl InternalShaders {
             .map_err(|e| vk_err("create_sampler", e))?;
 
         let indirect_clamp = create_bda_compute_pass(
-            raw,
+            &device,
             SPV_INDIRECT_CLAMP,
             size_of::<IndirectClampPush>() as u32,
         )?;
         let card_compare =
-            create_bda_compute_pass(raw, SPV_CARD_COMPARE, size_of::<CardComparePush>() as u32)?;
+            create_bda_compute_pass(&device,SPV_CARD_COMPARE, size_of::<CardComparePush>() as u32)?;
         let card_fetch =
-            create_bda_compute_pass(raw, SPV_CARD_FETCH, size_of::<CardFetchPush>() as u32)?;
+            create_bda_compute_pass(&device,SPV_CARD_FETCH, size_of::<CardFetchPush>() as u32)?;
         let rt_decode_indices = create_bda_compute_pass(
-            raw,
+            &device,
             SPV_RT_DECODE_INDICES,
             size_of::<RtDecodeIndicesPush>() as u32,
         )?;
         let rt_decode_positions = create_bda_compute_pass(
-            raw,
+            &device,
             SPV_RT_DECODE_POSITIONS,
             size_of::<RtDecodePositionsPush>() as u32,
         )?;
         let rt_build_instances = create_bda_compute_pass(
-            raw,
+            &device,
             SPV_RT_BUILD_INSTANCES,
             size_of::<RtBuildInstancesPush>() as u32,
         )?;
         let rt_copy_triangles = create_bda_compute_pass(
-            raw,
+            &device,
             SPV_RT_COPY_TRIANGLES,
             size_of::<RtCopyTrianglesPush>() as u32,
         )?;
         let rt_copy_pool =
-            create_bda_compute_pass(raw, SPV_RT_COPY_POOL, size_of::<RtCopyPoolPush>() as u32)?;
-        let retile = create_bda_compute_pass(raw, SPV_RETILE, size_of::<RetilePush>() as u32)?;
+            create_bda_compute_pass(&device,SPV_RT_COPY_POOL, size_of::<RtCopyPoolPush>() as u32)?;
+        let retile = create_bda_compute_pass(&device,SPV_RETILE, size_of::<RetilePush>() as u32)?;
 
         let nis_bindings = [
             vk::DescriptorSetLayoutBinding::default()

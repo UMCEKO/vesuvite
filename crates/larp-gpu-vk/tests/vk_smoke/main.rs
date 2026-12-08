@@ -112,6 +112,7 @@ mod subgroups;
 mod ray_query;
 mod mesh_bda;
 mod multipass_barriers;
+mod descbuf;
 
 fn minimal_frag_spv() -> Vec<u8> {
     let words: &[u32] = &[

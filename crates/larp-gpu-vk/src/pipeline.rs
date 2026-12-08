@@ -15,7 +15,7 @@ use larp_gpu_abi::{
     InputElement, PipelineId, PrimitiveTopologyType, RasterizerDesc, RtFormatArray, ShaderBytecode,
 };
 
-use super::descriptors::DescriptorManager;
+use super::descriptors::{DescriptorManager, SamplerSetBind};
 use super::device::VkDevice;
 use super::handles::HandleTable;
 use super::resource::{dxgi_to_vk_format, is_depth_dxgi, vk_format_aspect};
@@ -238,8 +238,8 @@ pub struct PipelineBindingInfo {
     pub pipeline: vk::Pipeline,
     pub layout: vk::PipelineLayout,
     pub bind_point: vk::PipelineBindPoint,
-    pub set1: Option<vk::DescriptorSet>,
-    pub set2: Option<vk::DescriptorSet>,
+    pub set1: Option<SamplerSetBind>,
+    pub set2: Option<SamplerSetBind>,
     pub is_mesh: bool,
     pub strip_cut: IndexStripCut,
     pub dyn_state: Option<DynamicGraphicsState>,
@@ -255,8 +255,8 @@ struct PipelineEntry {
     pipeline: AtomicU64,
     layout: vk::PipelineLayout,
     bind_point: vk::PipelineBindPoint,
-    set1: Option<vk::DescriptorSet>,
-    set2: Option<vk::DescriptorSet>,
+    set1: Option<SamplerSetBind>,
+    set2: Option<SamplerSetBind>,
     is_mesh: bool,
     strip_cut: IndexStripCut,
     dyn_state: Option<DynamicGraphicsState>,

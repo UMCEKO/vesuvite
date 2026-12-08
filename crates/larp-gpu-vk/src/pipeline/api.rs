@@ -159,6 +159,7 @@ impl PipelineManager {
             }
 
             let create_info = [vk::ComputePipelineCreateInfo::default()
+                .flags(desc_create_flags(&self.device))
                 .stage(stage)
                 .layout(layout)];
             let res = {
@@ -275,7 +276,7 @@ impl PipelineManager {
     pub fn pipeline_cache_uuid_hex(&self) -> String {
         pipeline_cache_key(
             &self.device.instance.pipeline_cache_uuid,
-            self.device.has_maintenance8,
+            CacheMode::of(&self.device),
         )
     }
 
@@ -286,7 +287,7 @@ impl PipelineManager {
         let path = pipeline_cache_path(
             dir,
             &self.device.instance.pipeline_cache_uuid,
-            self.device.has_maintenance8,
+            CacheMode::of(&self.device),
         );
         if !self.cache_load.begin_load(&path) {
             return;

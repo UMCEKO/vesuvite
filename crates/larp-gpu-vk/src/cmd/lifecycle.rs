@@ -103,7 +103,7 @@ impl CmdManager {
         forbidden
     }
 
-    pub(super) fn pin_set0(&self, slot: &mut CmdListSlot) -> vk::DescriptorSet {
+    pub(super) fn pin_set0(&self, slot: &mut CmdListSlot) -> Set0Bind {
         if let Some(idx) = slot.frame_set {
             self.descriptors.set_for_index(idx)
         } else {
@@ -318,8 +318,9 @@ impl CmdManager {
             bound_compute_handle: None,
             last_dyn_state: None,
             primitive_restart_enabled: None,
-            bound_set0_gfx: vk::DescriptorSet::null(),
-            bound_set0_compute: vk::DescriptorSet::null(),
+            bound_set0_gfx: Set0Bind::Unbound,
+            bound_set0_compute: Set0Bind::Unbound,
+            desc_buffers_bound: false,
             frame_set: None,
             gfx_push: PushConstantsGraphics::default(),
             compute_push: PushConstantsCompute::default(),

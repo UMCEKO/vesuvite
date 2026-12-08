@@ -544,17 +544,38 @@ pub(super) fn uuid_hex(uuid: &[u8; 16]) -> String {
     s
 }
 
-pub(super) fn pipeline_cache_key(uuid: &[u8; 16], has_maintenance8: bool) -> String {
-    let hex = uuid_hex(uuid);
-    if has_maintenance8 {
-        format!("{hex}-maint8")
-    } else {
-        hex
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CacheMode {
+    pub maintenance8: bool,
+    pub descriptor_buffer: bool,
+}
+
+impl CacheMode {
+    pub(super) fn of(device: &VkDevice) -> Self {
+        Self {
+            maintenance8: device.has_maintenance8,
+            descriptor_buffer: device.uses_descriptor_buffer(),
+        }
+    }
+
+    fn is_legacy(self) -> bool {
+        !self.maintenance8 && !self.descriptor_buffer
     }
 }
 
-pub(super) fn pipeline_cache_path(dir: &Path, uuid: &[u8; 16], has_maintenance8: bool) -> PathBuf {
-    let key = pipeline_cache_key(uuid, has_maintenance8);
+pub(super) fn pipeline_cache_key(uuid: &[u8; 16], mode: CacheMode) -> String {
+    let mut key = uuid_hex(uuid);
+    if mode.maintenance8 {
+        key.push_str("-maint8");
+    }
+    if mode.descriptor_buffer {
+        key.push_str("-descbuf");
+    }
+    key
+}
+
+pub(super) fn pipeline_cache_path(dir: &Path, uuid: &[u8; 16], mode: CacheMode) -> PathBuf {
+    let key = pipeline_cache_key(uuid, mode);
     dir.join(format!("vk-pipeline-cache-{key}.bin"))
 }
 
@@ -563,12 +584,12 @@ pub(super) fn load_initial_pipeline_cache(
     vendor_id: u32,
     device_id: u32,
     uuid: &[u8; 16],
-    has_maintenance8: bool,
+    mode: CacheMode,
 ) -> (PathBuf, Option<MappedCacheFile>) {
-    let path = pipeline_cache_path(dir, uuid, has_maintenance8);
+    let path = pipeline_cache_path(dir, uuid, mode);
     let legacy_path = dir.join("vk-pipeline-cache.bin");
     let initial = read_valid_pipeline_cache(&path, vendor_id, device_id, uuid).or_else(|| {
-        if has_maintenance8 {
+        if !mode.is_legacy() {
             return None;
         }
         read_valid_pipeline_cache(&legacy_path, vendor_id, device_id, uuid)
@@ -585,4 +606,17 @@ pub(super) fn vk_err(op: &str, err: vk::Result) -> BackendError {
         code: err.as_raw() as i64,
         message: format!("{op}: {err:?}"),
     }
+}
+
+// Every GPL library and the link must carry this flag when descriptor buffers are used (VUID 12355/12356).
+pub(super) fn desc_create_flags_for(descbuf: bool) -> vk::PipelineCreateFlags {
+    if descbuf {
+        vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+    } else {
+        vk::PipelineCreateFlags::empty()
+    }
+}
+
+pub(super) fn desc_create_flags(device: &VkDevice) -> vk::PipelineCreateFlags {
+    desc_create_flags_for(device.uses_descriptor_buffer())
 }

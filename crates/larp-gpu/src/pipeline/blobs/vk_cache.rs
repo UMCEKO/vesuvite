@@ -8,7 +8,8 @@ pub(super) const VK_CACHE_FILE: &str = "vk-pipeline-cache.bin";
 #[cfg(target_os = "linux")]
 pub(super) const VK_WARMED_FILE: &str = "vk-warmed-names.txt";
 #[cfg(target_os = "linux")]
-const MAINT8_SUFFIX: &str = "-maint8";
+// Outermost suffix first; stripped repeatedly until none matches.
+const MODE_SUFFIXES: [&str; 2] = ["-descbuf", "-maint8"];
 #[cfg(target_os = "linux")]
 pub(super) static LINUX_WARMED: OnceLock<RwLock<WarmedNames>> = OnceLock::new();
 #[cfg(target_os = "linux")]
@@ -143,6 +144,14 @@ pub(super) fn vk_warmed_path(dir: &Path, uuid_hex: Option<&str>) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
+fn strip_mode_suffixes(mut u: &str) -> &str {
+    while let Some(stripped) = MODE_SUFFIXES.iter().find_map(|s| u.strip_suffix(s)) {
+        u = stripped;
+    }
+    u
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn vk_cache_file_matches(path: &Path, uuid_hex: Option<&str>) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -158,7 +167,7 @@ pub(super) fn vk_cache_file_matches(path: &Path, uuid_hex: Option<&str>) -> bool
     if u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) != 1 {
         return false;
     }
-    let expected = uuid_hex.map(|u| u.strip_suffix(MAINT8_SUFFIX).unwrap_or(u));
+    let expected = uuid_hex.map(strip_mode_suffixes);
     if let Some(expected) = expected.filter(|s| s.len() == 32) {
         let mut got = String::with_capacity(32);
         for &b in &hdr[16..32] {
@@ -176,7 +185,7 @@ pub(super) fn vk_cache_valid_for(dir: &Path, uuid_hex: Option<&str>) -> bool {
     if vk_cache_file_matches(&primary, uuid_hex) {
         return true;
     }
-    let legacy_allowed = uuid_hex.is_some_and(|u| !u.ends_with(MAINT8_SUFFIX));
+    let legacy_allowed = uuid_hex.is_some_and(|u| u == strip_mode_suffixes(u));
     legacy_allowed && vk_cache_file_matches(&dir.join(VK_CACHE_FILE), uuid_hex)
 }
 

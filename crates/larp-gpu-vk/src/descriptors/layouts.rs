@@ -1,4 +1,159 @@
 use super::*;
+use std::collections::HashSet;
+
+pub(super) fn static_sampler_layout_flags(descbuf: bool) -> vk::DescriptorSetLayoutCreateFlags {
+    if descbuf {
+        vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT
+            | vk::DescriptorSetLayoutCreateFlags::EMBEDDED_IMMUTABLE_SAMPLERS_EXT
+    } else {
+        vk::DescriptorSetLayoutCreateFlags::empty()
+    }
+}
+
+pub(super) fn set0_layout_flags(descbuf: bool) -> vk::DescriptorSetLayoutCreateFlags {
+    if descbuf {
+        vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT
+    } else {
+        vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL
+    }
+}
+
+// `update_unused_ok` is the device's updateUnusedWhilePending support; descbuf layouts forbid both (VUID 08002).
+pub(super) fn set0_binding_flags(
+    descbuf: bool,
+    update_unused_ok: bool,
+) -> vk::DescriptorBindingFlags {
+    if descbuf {
+        return vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+    }
+    let mut flags =
+        vk::DescriptorBindingFlags::UPDATE_AFTER_BIND | vk::DescriptorBindingFlags::PARTIALLY_BOUND;
+    if update_unused_ok {
+        flags |= vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+    }
+    flags
+}
+
+pub(super) fn unique_sampler_count<'a>(
+    existing: impl IntoIterator<Item = &'a Vec<(u32, SamplerKey)>>,
+    new: &[(u32, SamplerKey)],
+) -> usize {
+    existing
+        .into_iter()
+        .flat_map(|k| k.iter())
+        .chain(new.iter())
+        .map(|&(_, s)| s)
+        .collect::<HashSet<SamplerKey>>()
+        .len()
+}
+
+pub(super) fn check_embedded_sampler_limits(
+    unique_samplers: usize,
+    layout_bindings: usize,
+    max_samplers: u32,
+    max_bindings: u32,
+) -> Result<(), String> {
+    if unique_samplers > max_samplers as usize {
+        return Err(format!(
+            "embedded immutable samplers: {unique_samplers} unique samplers exceed maxEmbeddedImmutableSamplers {max_samplers}"
+        ));
+    }
+    if layout_bindings > max_bindings as usize {
+        return Err(format!(
+            "embedded immutable samplers: {layout_bindings} bindings exceed maxEmbeddedImmutableSamplerBindings {max_bindings}"
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn build_set0_layout(
+    device: &VkDevice,
+    descbuf: bool,
+    view_slots: u32,
+    sampler_slots: u32,
+    tlas_count: u32,
+    tlas_type: vk::DescriptorType,
+    tlas_needs_serial: bool,
+) -> BackendResult<vk::DescriptorSetLayout> {
+    let bind_flags = set0_binding_flags(descbuf, device.has_update_unused_while_pending);
+    let tlas_flags = if tlas_needs_serial {
+        bind_flags & !vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+    } else {
+        bind_flags
+    };
+
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BIND_SAMPLED_IMAGE)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(view_slots)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BIND_STORAGE_IMAGE)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(view_slots)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BIND_STORAGE_BUFFER)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(view_slots)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BIND_UNIFORM_TEXEL)
+            .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+            .descriptor_count(view_slots)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BIND_SAMPLER_HEAP)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(sampler_slots)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BIND_TLAS)
+            .descriptor_type(tlas_type)
+            .descriptor_count(tlas_count)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BIND_STORAGE_TEXEL)
+            .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+            .descriptor_count(view_slots)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+    ];
+    let binding_flags = [
+        bind_flags, bind_flags, bind_flags, bind_flags, bind_flags, tlas_flags, bind_flags,
+    ];
+    let mut flags_info =
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
+    let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+        .flags(set0_layout_flags(descbuf))
+        .bindings(&bindings)
+        .push_next(&mut flags_info);
+
+    unsafe {
+        device
+            .raw
+            .create_descriptor_set_layout(&layout_info, None)
+            .map_err(|e| vk_err("create set0 descriptor set layout", e))
+    }
+}
+
+pub(super) fn build_empty_set_layout(
+    device: &VkDevice,
+    descbuf: bool,
+) -> BackendResult<vk::DescriptorSetLayout> {
+    let flags = if descbuf {
+        vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT
+    } else {
+        vk::DescriptorSetLayoutCreateFlags::empty()
+    };
+    let info = vk::DescriptorSetLayoutCreateInfo::default().flags(flags);
+    unsafe {
+        device
+            .raw
+            .create_descriptor_set_layout(&info, None)
+            .map_err(|e| vk_err("create empty descriptor set layout", e))
+    }
+}
 
 impl DescriptorManager {
     pub fn get_or_create_sampler(&self, desc: &SamplerDesc) -> BackendResult<vk::Sampler> {
@@ -125,6 +280,18 @@ impl DescriptorManager {
             return Ok(existing);
         }
 
+        let descbuf = self.device.uses_descriptor_buffer();
+        if let Some(caps) = self.device.desc_buffer.as_ref() {
+            let unique = unique_sampler_count(cache.keys(), &key);
+            check_embedded_sampler_limits(
+                unique,
+                resolved.len(),
+                caps.max_embedded_samplers,
+                caps.max_embedded_sampler_bindings,
+            )
+            .map_err(BackendError::Unsupported)?;
+        }
+
         let sampler_handles: Vec<[vk::Sampler; 1]> = resolved.iter().map(|&(_, s)| [s]).collect();
         let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = resolved
             .iter()
@@ -138,7 +305,9 @@ impl DescriptorManager {
             })
             .collect();
 
-        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(static_sampler_layout_flags(descbuf))
+            .bindings(&bindings);
         let layout = unsafe {
             self.device
                 .raw
@@ -146,13 +315,18 @@ impl DescriptorManager {
                 .map_err(|e| vk_err("create static sampler set layout", e))?
         };
 
-        let set = match self.alloc_static_sampler_set(layout) {
-            Ok(s) => s,
-            Err(err) => {
-                unsafe {
-                    self.device.raw.destroy_descriptor_set_layout(layout, None);
+        // Embedded samplers live in the layout itself, so descbuf mode allocates no set.
+        let set = if descbuf {
+            vk::DescriptorSet::null()
+        } else {
+            match self.alloc_static_sampler_set(layout) {
+                Ok(s) => s,
+                Err(err) => {
+                    unsafe {
+                        self.device.raw.destroy_descriptor_set_layout(layout, None);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
@@ -167,8 +341,8 @@ impl DescriptorManager {
         ps_samplers: &[StaticSamplerDesc],
     ) -> BackendResult<(
         vk::PipelineLayout,
-        Option<vk::DescriptorSet>,
-        Option<vk::DescriptorSet>,
+        Option<SamplerSetBind>,
+        Option<SamplerSetBind>,
     )> {
         let s1 = if stage0_samplers.is_empty() {
             None
@@ -184,7 +358,14 @@ impl DescriptorManager {
         let l1 = s1.map_or(self.empty_set_layout, |s| s.layout);
         let l2 = s2.map_or(self.empty_set_layout, |s| s.layout);
         let layout = self.get_or_create_pipeline_layout_raw(l1, l2)?;
-        Ok((layout, s1.map(|s| s.set), s2.map(|s| s.set)))
+        let bind = |s: StaticSamplerSet| {
+            if self.device.uses_descriptor_buffer() {
+                SamplerSetBind::Embedded
+            } else {
+                SamplerSetBind::Set(s.set)
+            }
+        };
+        Ok((layout, s1.map(bind), s2.map(bind)))
     }
 
     pub fn create_pre_rast_pipeline_layout(
@@ -290,14 +471,28 @@ impl DescriptorManager {
     }
 
     pub fn register_tlas_handle(&self, gpu_va: u64, accel: vk::AccelerationStructureKHR) {
-        if gpu_va != 0 {
-            self.tlas_by_va.write().unwrap().insert(gpu_va, accel);
+        if gpu_va == 0 {
+            return;
         }
+        // Descriptor-buffer TLAS descriptors take the AS device address, not the D3D12 VA.
+        let addr = match self.device.ext_accel_struct.as_ref() {
+            Some(ext) if self.device.uses_descriptor_buffer() => unsafe {
+                ext.get_acceleration_structure_device_address(
+                    &vk::AccelerationStructureDeviceAddressInfoKHR::default()
+                        .acceleration_structure(accel),
+                )
+            },
+            _ => 0,
+        };
+        self.tlas_by_va
+            .write()
+            .unwrap()
+            .insert(gpu_va, (accel, addr));
     }
 
     pub fn unregister_tlas_handle(&self, gpu_va: u64, accel: vk::AccelerationStructureKHR) {
         let mut map = self.tlas_by_va.write().unwrap();
-        if map.get(&gpu_va) == Some(&accel) {
+        if map.get(&gpu_va).map(|e| e.0) == Some(accel) {
             map.remove(&gpu_va);
         }
     }
