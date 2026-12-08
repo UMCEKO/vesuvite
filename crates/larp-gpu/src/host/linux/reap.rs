@@ -87,9 +87,13 @@ pub(super) fn land_back_rows<F: FnMut(usize, usize, usize)>(dst: usize, layout: 
     if span == 0 {
         return 0;
     }
-    let src_pitch = (row + 255) & !255;
+    let src_pitch = row.saturating_add(255) & !255;
     for r in 0..rows {
-        copy_row(r * src_pitch, dst.saturating_add(r * pitch), row);
+        copy_row(
+            r.saturating_mul(src_pitch),
+            dst.saturating_add(r.saturating_mul(pitch)),
+            row,
+        );
     }
     span
 }

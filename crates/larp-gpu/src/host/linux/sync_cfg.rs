@@ -176,7 +176,9 @@ pub(crate) fn settle_for_fence_value(fence: usize, value: u64, fence_addr: usize
             FenceSettleTarget::WaitReaping => drop(h.reap_lock.lock().unwrap_or_else(|e| e.into_inner())),
         }
     }
-    h.wait_idle();
+    if crate::fence::value(fence as crate::object::This) < value {
+        h.wait_idle();
+    }
 }
 
 pub(crate) fn settle_for_suspend() {

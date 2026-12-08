@@ -101,7 +101,7 @@ pub(super) fn scan_range_hazard(
     if from >= to {
         return acc;
     }
-    let overlaps = |c: usize, d: usize| from < d && c < to;
+    let overlaps = |c: usize, d: usize| c < d && from < d && c < to;
     if q.reaping && !need_reaping {
         need_reaping = q.reaping_ranges.iter().any(|&(ro, ra, re)| owner != Some(ro) && overlaps(ra, re))
             || q.reaping_writes.iter().any(|&(at, _, n)| overlaps(at, at.saturating_add(n)));

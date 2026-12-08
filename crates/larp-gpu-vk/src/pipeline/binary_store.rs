@@ -1,6 +1,5 @@
 // Per-stage/compute VK_KHR_pipeline_binary disk store; ported from lobomfz/PengVIn#1370 (GPL-3).
 use std::ffi::c_void;
-use std::io::Write as _;
 
 use super::*;
 use crate::device::pipeline_binary::{
