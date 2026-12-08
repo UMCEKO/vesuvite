@@ -124,6 +124,8 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        #[cfg(target_os = "linux")]
+        let _code = CodeHold::begin();
         if self.made.get().is_some() {
             return;
         }
@@ -328,6 +330,43 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static HELD_CODE: std::cell::RefCell<Option<Vec<Arc<[u8]>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The SPIR-V a [`Pending::make`] on this thread reads, held strongly until its pipeline is made.
+#[cfg(target_os = "linux")]
+pub(super) struct CodeHold(Option<Vec<Arc<[u8]>>>);
+
+#[cfg(target_os = "linux")]
+impl CodeHold {
+    pub(super) fn begin() -> CodeHold {
+        CodeHold(HELD_CODE.replace(Some(Vec::new())))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CodeHold {
+    fn drop(&mut self) {
+        HELD_CODE.set(self.0.take());
+    }
+}
+
+/// Holds `bytes` until this thread's [`CodeHold`] ends; false when there is none.
+#[cfg(target_os = "linux")]
+pub(super) fn hold_code(bytes: &Arc<[u8]>) -> bool {
+    HELD_CODE.with_borrow_mut(|held| match held {
+        Some(held) => {
+            if !held.iter().any(|b| Arc::ptr_eq(b, bytes)) {
+                held.push(bytes.clone());
+            }
+            true
+        }
+        None => false,
+    })
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and

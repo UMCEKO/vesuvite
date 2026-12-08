@@ -288,10 +288,9 @@ pub(super) fn spirv_bytecode(
         let heap_limit = larp_shader::emit::view_heap_limit();
         let title_limit = larp_shader::emit::view_title_limit();
         let heap_view_slot = larp_shader::emit::heap_view_slot();
-        let raw = translated.spirv_bytes.as_deref().unwrap_or(translated.host.dxil.as_slice());
+        let raw = translated.code(&shader.container)?;
         let bytes = if heap_limit != 0 && heap_limit != 999_999 && raw.len() >= 20 && raw.len() % 4 == 0 {
-            let words: Vec<u32> =
-                raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let words = spirv_words(&raw);
             let patched = crate::shader_replace::patch_replaced_spirv_heap_limits(
                 &words,
                 heap_view_slot,
@@ -312,7 +311,7 @@ pub(super) fn spirv_bytecode(
             let out: Vec<u8> = patched.into_iter().flat_map(u32::to_le_bytes).collect();
             Arc::from(out)
         } else {
-            translated.spirv_bytes.clone().unwrap_or_else(|| Arc::from(translated.host.dxil.as_slice()))
+            raw
         };
         return Some((
             larp_gpu_abi::ShaderBytecode {
@@ -326,10 +325,7 @@ pub(super) fn spirv_bytecode(
         ));
     }
     let spv = translated.spirv.as_ref()?.clone();
-    let bytes = translated
-        .spirv_bytes
-        .clone()
-        .unwrap_or_else(|| Arc::from(spv.spirv_bytes()));
+    let bytes = translated.code(&shader.container)?;
     Some((
         larp_gpu_abi::ShaderBytecode {
             target: larp_gpu_abi::ShaderTarget::Spirv,
@@ -340,6 +336,12 @@ pub(super) fn spirv_bytecode(
         },
         Some(spv),
     ))
+}
+
+/// SPIR-V words of little-endian `bytes`.
+#[cfg(target_os = "linux")]
+pub(super) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
+    bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -526,8 +528,9 @@ pub(super) fn build_stage_meta(
             .or_else(|| translated.threads.filter(|&w| w[0] > 0 && w[1] > 0 && w[2] > 0))
             .or_else(|| {
                 compute
-                    .then(|| translated.spirv_bytes.as_deref().unwrap_or(translated.host.dxil.as_slice()))
-                    .and_then(parse_spirv_local_size)
+                    .then(|| translated.code(&shader.container))
+                    .flatten()
+                    .and_then(|bytes| parse_spirv_local_size(&bytes))
             }),
     };
     Stage {

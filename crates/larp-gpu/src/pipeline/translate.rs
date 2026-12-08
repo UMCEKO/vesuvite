@@ -22,7 +22,101 @@ pub(crate) struct Translated {
     #[cfg(target_os = "linux")]
     pub(crate) spirv: Option<Arc<larp_shader::emit_spirv::SpirvShader>>,
     #[cfg(target_os = "linux")]
-    pub(crate) spirv_bytes: Option<Arc<[u8]>>,
+    pub(crate) spirv_bytes: Option<SpirvBytes>,
+}
+
+/// A translation's SPIR-V: kept for good when it cannot be read again, else let go once a pipeline is made from it.
+#[cfg(target_os = "linux")]
+pub(crate) struct SpirvBytes {
+    held: Mutex<Held>,
+    /// Read again from the quad mask variant's cache entry.
+    quad: bool,
+}
+
+#[cfg(target_os = "linux")]
+enum Held {
+    /// A replacement's, or with no shader cache: never let go.
+    Resident(Arc<[u8]>),
+    /// In the shader cache, no pipeline made from it yet.
+    Fresh(Arc<[u8]>),
+    /// In the shader cache, held by whoever reads it ([`super::make::hold_code`]).
+    Released(std::sync::Weak<[u8]>),
+}
+
+#[cfg(target_os = "linux")]
+impl SpirvBytes {
+    pub(crate) fn resident(bytes: Arc<[u8]>) -> SpirvBytes {
+        SpirvBytes::new(Held::Resident(bytes), false)
+    }
+
+    pub(crate) fn cached(bytes: Arc<[u8]>, quad: bool) -> SpirvBytes {
+        SpirvBytes::new(Held::Fresh(bytes), quad)
+    }
+
+    fn new(held: Held, quad: bool) -> SpirvBytes {
+        if let Held::Resident(b) | Held::Fresh(b) = &held {
+            KEPT[3].fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        SpirvBytes { held: Mutex::new(held), quad }
+    }
+
+    /// The code, read again by `reload` (given [`Self::quad`]) once let go; in a pipeline's making it is held there.
+    pub(crate) fn get(&self, reload: impl FnOnce(bool) -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = match &*held {
+            Held::Resident(b) => return Some(b.clone()),
+            Held::Fresh(b) => b.clone(),
+            Held::Released(weak) => match weak.upgrade() {
+                Some(b) => b,
+                None => {
+                    let b = reload(self.quad)?;
+                    *held = Held::Released(Arc::downgrade(&b));
+                    b
+                }
+            },
+        };
+        if super::make::hold_code(&bytes)
+            && let Held::Fresh(b) = &*held
+        {
+            KEPT[3].fetch_sub(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            *held = Held::Released(Arc::downgrade(b));
+        }
+        Some(bytes)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SpirvBytes {
+    fn drop(&mut self) {
+        if let Held::Resident(b) | Held::Fresh(b) = &*self.held.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            KEPT[3].fetch_sub(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Translated {
+    /// Its SPIR-V (`container` is its shader's, read again from the shader cache once let go).
+    pub(crate) fn code(&self, container: &[u8]) -> Option<Arc<[u8]>> {
+        self.spirv_bytes.as_ref()?.get(|quad| reload_spirv(container, quad))
+    }
+}
+
+/// The SPIR-V of `container` from the shader cache, as [`translate`] made it.
+#[cfg(target_os = "linux")]
+fn reload_spirv(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
+    let spv = if quad {
+        crate::shader_cache::spirv_shader_quad_masked(container)
+    } else {
+        crate::shader_cache::spirv_shader(container)
+    };
+    match spv {
+        Ok(spv) => Some(Arc::from(spv.spirv_bytes())),
+        Err(e) => {
+            tracing::warn!(error = %e, "shader: its SPIR-V, let go, does not read again from the shader cache");
+            None
+        }
+    }
 }
 
 impl Shader {
@@ -41,7 +135,7 @@ impl Shader {
                     #[cfg(target_os = "linux")]
                     {
                         t.spirv = None;
-                        t.spirv_bytes = Some(Arc::from(t.host.dxil.as_slice()));
+                        t.spirv_bytes = Some(SpirvBytes::resident(Arc::from(std::mem::take(&mut t.host.dxil))));
                     }
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     return Some(t);
@@ -85,7 +179,7 @@ impl Shader {
                         #[cfg(target_os = "linux")]
                         if t.replaced {
                             t.spirv = None;
-                            t.spirv_bytes = Some(Arc::from(t.host.dxil.as_slice()));
+                            t.spirv_bytes = Some(SpirvBytes::resident(Arc::from(std::mem::take(&mut t.host.dxil))));
                         }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -112,6 +206,7 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(windows)]
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
@@ -329,16 +424,20 @@ pub(super) fn translate(container: &[u8], quad_masked: bool) -> Result<Translate
     }
     #[cfg(target_os = "linux")]
     {
-        let spv = if quad_masked {
+        let mut spv = if quad_masked {
             crate::shader_cache::spirv_shader_quad_masked(container)?
         } else {
             crate::shader_cache::spirv_shader(container)?
         };
         let host = spv.to_host_shader();
         let bytes: Arc<[u8]> = Arc::from(spv.spirv_bytes());
+        spv.spirv = Vec::new();
+        // A cached translation always counts a hit or a miss, so none means there is no shader cache.
+        let cached = crate::shader_cache::counts() != (0, 0);
         let mut t = native_half(host, programs);
         t.spirv = Some(Arc::new(spv));
-        t.spirv_bytes = Some(bytes);
+        t.spirv_bytes =
+            Some(if cached { SpirvBytes::cached(bytes, quad_masked) } else { SpirvBytes::resident(bytes) });
         Ok(t)
     }
 }
@@ -464,4 +563,104 @@ pub(super) fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
             _ => false,
         }
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod spirv_bytes_tests {
+    use super::super::make::CodeHold;
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// The tests read the shared `KEPT[3]`, so they run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn code(n: u8) -> Arc<[u8]> {
+        (0..64).map(|i| i ^ n).collect::<Vec<u8>>().into()
+    }
+
+    fn weak_of(bytes: &SpirvBytes) -> std::sync::Weak<[u8]> {
+        match &*bytes.held.lock().unwrap() {
+            Held::Released(weak) => weak.clone(),
+            Held::Resident(b) | Held::Fresh(b) => Arc::downgrade(b),
+        }
+    }
+
+    #[test]
+    fn cached_code_is_counted_once_and_let_go_after_the_making() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = KEPT[3].load(Relaxed);
+        let original = code(1);
+        let bytes = SpirvBytes::cached(original.clone(), false);
+        assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        assert_eq!(bytes.get(|_| unreachable!()).as_deref(), Some(&original[..]));
+        assert_eq!(KEPT[3].load(Relaxed), before + 64, "read outside a making: still kept");
+        drop(original);
+        let hold = CodeHold::begin();
+        let held = bytes.get(|_| unreachable!()).unwrap();
+        assert_eq!(KEPT[3].load(Relaxed), before, "the making holds it, the table no longer counts it");
+        let weak = weak_of(&bytes);
+        drop(held);
+        assert!(weak.upgrade().is_some(), "held by the making until it ends");
+        drop(hold);
+        assert!(weak.upgrade().is_none(), "let go once the making ends");
+        drop(bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before);
+    }
+
+    #[test]
+    fn let_go_code_reads_again_identically() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = SpirvBytes::cached(code(2), true);
+        {
+            let _hold = CodeHold::begin();
+            bytes.get(|_| unreachable!()).unwrap();
+        }
+        assert!(weak_of(&bytes).upgrade().is_none());
+        let mut reloads = Vec::new();
+        let hold = CodeHold::begin();
+        let again = bytes.get(|quad| {
+            reloads.push(quad);
+            Some(code(2))
+        });
+        assert_eq!(again.as_deref(), Some(&code(2)[..]));
+        assert_eq!(reloads, [true], "read again once, from the quad mask variant's entry");
+        assert_eq!(bytes.get(|_| unreachable!()).as_deref(), Some(&code(2)[..]), "held: not read again");
+        drop(again);
+        drop(hold);
+        assert!(weak_of(&bytes).upgrade().is_none());
+        assert!(bytes.get(|_| None).is_none(), "a failed read gives no code");
+    }
+
+    #[test]
+    fn resident_code_is_never_let_go() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = KEPT[3].load(Relaxed);
+        let bytes = SpirvBytes::resident(code(3));
+        {
+            let _hold = CodeHold::begin();
+            assert_eq!(bytes.get(|_| unreachable!()).as_deref(), Some(&code(3)[..]));
+        }
+        assert!(weak_of(&bytes).upgrade().is_some());
+        assert_eq!(KEPT[3].load(Relaxed), before + 64);
+        drop(bytes);
+        assert_eq!(KEPT[3].load(Relaxed), before);
+    }
+
+    #[test]
+    fn nested_holds_keep_the_outer_making_s_code() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = SpirvBytes::cached(code(4), false);
+        let outer = CodeHold::begin();
+        bytes.get(|_| unreachable!()).unwrap();
+        drop(CodeHold::begin());
+        assert!(weak_of(&bytes).upgrade().is_some());
+        drop(outer);
+        assert!(weak_of(&bytes).upgrade().is_none());
+    }
+
+    #[test]
+    fn without_a_shader_cache_a_reload_fails_gracefully() {
+        assert!(reload_spirv(b"not a shader container", false).is_none());
+        assert!(reload_spirv(b"not a shader container", true).is_none());
+    }
 }
