@@ -10,10 +10,17 @@ pub(super) fn emit_spirv_with_retries(
     opts: &SpirvOptions,
 ) -> Result<SpirvShader, ShaderError> {
     use crate::emit::lower as dxil_lower;
+    let wave64_cs_on_wave32 =
+        native.stage == HwStage::Cs && native.wave64 && crate::emit::host_uses_wave32();
+    // the rule's form comes before the original, which can translate with the host waves exchanging
+    if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) && wave64_cs_on_wave32 {
+        let paired = lane_pairs_spirv(c, native, p, opts);
+        if matches!(&paired, Ok(s) if s.required_subgroup_size != Some(64)) {
+            return paired;
+        }
+    }
     if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && crate::emit::host_uses_wave32()
+        && wave64_cs_on_wave32
         && dxil_lower::wave_local(p, st).is_ok()
     {
         let local =
@@ -29,16 +36,10 @@ pub(super) fn emit_spirv_with_retries(
         Err(_) => false,
     };
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == dxil_lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && crate::emit::host_uses_wave32() {
+    if stuck && wave64_cs_on_wave32 {
         let done = |r: &Result<SpirvShader, ShaderError>| {
             matches!(r, Ok(s) if s.required_subgroup_size != Some(64))
         };
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs_spirv(c, native, p, opts);
-            if done(&paired) {
-                return paired;
-            }
-        }
         let idiom = |p: &Program, st: &Structured| dxil_lower::wave_local(p, st).is_ok();
         let form = |p: Option<Program>| {
             p.and_then(|p| {

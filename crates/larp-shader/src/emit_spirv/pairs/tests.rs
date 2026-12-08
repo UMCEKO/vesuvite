@@ -5,6 +5,7 @@ use super::{IN_REGION, JOINED, LEAVES, LOOPS, MEMORY, NOT_KNOWN, Why, pair_lanes
 
 const REAL_SHADER: &str = "/projects/.hz-tmp/larp-vk/spv_test/rdna/f133e35efed2a48a.dxbc";
 const RDNA_DIR: &str = "/projects/.hz-tmp/larp-vk/spv_test/rdna";
+const SHADOW_DIR: &str = "/projects/.hz-tmp/larp-vk/shadow7";
 
 struct Kit {
     b: SpvBuilder,
@@ -673,6 +674,27 @@ fn real_rdna_sweep() {
             let bytes = std::fs::read(&path).expect("read dxbc");
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             real_shader(&bytes, &name, false);
+        }
+    });
+}
+
+#[test]
+fn real_lane_pairs_rule_takes_the_paired_form() {
+    let Ok(dir) = std::fs::read_dir(SHADOW_DIR) else { return };
+    let mut paths: Vec<_> = dir.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    paths.sort();
+    with_host_wave32(true, || {
+        for path in paths {
+            let bytes = std::fs::read(&path).expect("read dxbc");
+            let c = Container::parse(&bytes).expect("parse dxbc");
+            let h = format!("{:016x}", by_hash::hash(&c));
+            assert_eq!(by_hash::rule(&c), Some(by_hash::Rule::LanePairs), "{h}");
+            let paired = paired_directly(&bytes).unwrap_or_else(|e| panic!("{h}: lane pairs: {e:?}"));
+            let full = translate_spirv(&bytes).unwrap_or_else(|e| panic!("{h}: translate_spirv: {e:?}"));
+            assert_eq!(full.required_subgroup_size, Some(32), "{h}");
+            assert_eq!(full.workgroup_size, paired.workgroup_size, "{h}");
+            assert!(full.spirv == paired.spirv, "{h}: translate_spirv did not take the lane-pairs form");
+            check_valid(&full.spirv);
         }
     });
 }
