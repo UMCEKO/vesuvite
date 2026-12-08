@@ -21,5 +21,9 @@ thiserror.workspace = true
 libc.workspace = true
 libloading.workspace = true
 
+[dev-dependencies]
+larp-formats.workspace = true
+larp-shader.workspace = true
+
 [lints]
 workspace = true

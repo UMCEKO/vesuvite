@@ -45,6 +45,7 @@ impl InternalShaders {
         )?;
         let rt_copy_pool =
             create_bda_compute_pass(raw, SPV_RT_COPY_POOL, size_of::<RtCopyPoolPush>() as u32)?;
+        let retile = create_bda_compute_pass(raw, SPV_RETILE, size_of::<RetilePush>() as u32)?;
 
         let nis_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -136,6 +137,7 @@ impl InternalShaders {
             rt_build_instances,
             rt_copy_triangles,
             rt_copy_pool,
+            retile,
             nis_ring,
             nis_layout,
             nis_sdr,

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 use larp_gpu_abi::{
     BackendError, BackendResult, CardComparePassDesc, CardFetchPassDesc, DxgiFormat, ImageId,
-    IndirectClampParams, RtInstancesPassDesc, RtTrianglesPassDesc,
+    IndirectClampParams, RetilePassDesc, RtInstancesPassDesc, RtTrianglesPassDesc,
 };
 
 use super::device::VkDevice;
@@ -32,6 +32,7 @@ const SPV_RT_DECODE_POSITIONS: &[u8] = include_bytes!("shaders/rt_decode_positio
 const SPV_RT_BUILD_INSTANCES: &[u8] = include_bytes!("shaders/rt_build_instances.comp.spv");
 const SPV_RT_COPY_TRIANGLES: &[u8] = include_bytes!("shaders/rt_copy_triangles.comp.spv");
 const SPV_RT_COPY_POOL: &[u8] = include_bytes!("shaders/rt_copy_pool.comp.spv");
+pub(super) const SPV_RETILE: &[u8] = include_bytes!("shaders/retile.comp.spv");
 
 const ENTRY_MAIN: &CStr = c"main";
 const RING_SETS: u32 = 4096;
@@ -161,6 +162,34 @@ struct RtCopyPoolPush {
     threads: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct RetilePush {
+    src_va: u64,
+    dst_va: u64,
+    lut_va: u64,
+    element_bytes: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_pitch: u32,
+    depth_pitch: u32,
+    base: u32,
+    slab_bytes: u32,
+    pitch_blocks: u32,
+    align_log2: u32,
+    bl0: u32,
+    bl1: u32,
+    bl2: u32,
+    tail0: u32,
+    tail1: u32,
+    tail2: u32,
+    thick: u32,
+    linear: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RetilePush>() == 96);
+
 struct ComputePass {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
@@ -191,6 +220,7 @@ pub struct InternalShaders {
     rt_build_instances: ComputePass,
     rt_copy_triangles: ComputePass,
     rt_copy_pool: ComputePass,
+    retile: ComputePass,
     nis_ring: DescriptorRing,
     nis_layout: vk::PipelineLayout,
     nis_sdr: vk::Pipeline,
@@ -348,6 +378,7 @@ impl Drop for InternalShaders {
                 &self.rt_build_instances,
                 &self.rt_copy_triangles,
                 &self.rt_copy_pool,
+                &self.retile,
             ] {
                 raw.destroy_pipeline(pass.pipeline, None);
                 raw.destroy_pipeline_layout(pass.layout, None);

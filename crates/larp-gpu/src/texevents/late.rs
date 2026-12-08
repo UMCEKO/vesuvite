@@ -104,33 +104,63 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
-    let memory = footprints.and_then(|f| {
+    let cut = |total: u64| {
         upload_then(
-            f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            total,
+            |q| by_drain || q.bytes == 0 || q.bytes + total <= BOUND,
             |q, cut| {
                 if !by_drain {
-                    q.bytes += f.total;
+                    q.bytes += total;
                 }
                 cut
             },
         )
+    };
+    #[cfg(target_os = "linux")]
+    let gpu = footprints.is_some_and(|f| {
+        crate::retile::wanted(f.total) && with_queue(|q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND)
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    #[cfg(not(target_os = "linux"))]
+    let gpu = false;
+    let memory = if gpu { None } else { footprints.and_then(|f| cut(f.total)) };
+    let Some(f) = footprints.filter(|_| gpu || memory.is_some()) else {
         // No upload memory: the drain's turn, which goes without the copy.
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
     };
     let mut hash = None;
+    let mut memory = memory;
+    let mut placed: Option<(HostBuffer, u64)> = None;
+    let mut cut_failed = false;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
+        #[cfg(target_os = "linux")]
+        if gpu {
+            placed = crate::retile::retile_parts(&late.shape.layout, tiled, f.total, &f.parts);
+            if placed.is_some() {
+                if !by_drain {
+                    with_queue(|q| q.bytes += f.total);
+                }
+                return true;
+            }
+            memory = cut(f.total);
+        }
+        let Some((buffer, offset, at)) = memory.take() else {
+            cut_failed = true;
+            return false;
+        };
+        placed = Some((buffer, offset));
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
+    if cut_failed {
+        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        return;
+    }
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !settle(Bytes::Read(placed.filter(|_| detiled), counted)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;

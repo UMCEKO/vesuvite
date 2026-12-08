@@ -30,10 +30,12 @@
 //! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 //! EXPRESS OR IMPLIED.
 
+mod gpu;
 mod layout;
 mod macro_tile;
 mod swizzle;
 
+pub use gpu::RetileParams;
 use swizzle::TableRef;
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).

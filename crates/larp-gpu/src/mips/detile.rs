@@ -240,37 +240,59 @@ pub(super) fn detile(
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
-        add(NO_UPLOAD, 1);
-        return d;
+    // (The title's slice in the layout as it is; the one slice of a relocated one. Whole reads use the full layout, borrowed.)
+    let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+    let sliced: Vec<Sliced> = slices
+        .into_iter()
+        .map(|slice| {
+            let relocated_layout = (!whole).then(|| relocated(layout, slice, offset, len, &pieces, shift));
+            let in_layout = if whole { slice } else { 0 };
+            let detile_parts = parts
+                .iter()
+                .filter(|p| p.1 == slice)
+                .map(|&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
+                .collect();
+            Sliced { slice, relocated: relocated_layout, in_layout, parts: detile_parts }
+        })
+        .collect();
+    // The CPU reads `Detiled::base` for the hashes and for the loaded bytes: those detile on the CPU.
+    #[cfg(target_os = "linux")]
+    let on_card = if !hashes && count != LOADED_BYTES && crate::retile::wanted(total) {
+        let groups: Vec<crate::retile::RetileGroup> = sliced
+            .iter()
+            .map(|s| crate::retile::RetileGroup { layout: s.relocated.as_ref().unwrap_or(layout), parts: &s.parts })
+            .collect();
+        crate::retile::retile_groups(bytes, total, &groups)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let on_card: Option<(HostBuffer, u64)> = None;
+    let (buffer, at, data) = match on_card {
+        Some((buffer, at)) => (buffer, at, None),
+        None => {
+            let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+                add(NO_UPLOAD, 1);
+                return d;
+            };
+            (buffer, at, Some(data))
+        }
     };
     let mut copies = Vec::with_capacity(parts.len());
-    let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
-    for slice in slices {
-        // (The title's slice in the layout as it is; the one slice of a
-        // relocated one.)
-        // Whole reads already use the full layout. Borrow it instead of
-        // cloning its mip metadata once per array/cube slice.
-        let relocated_layout;
-        let (r, in_layout) = if whole {
-            (layout, slice)
-        } else {
-            relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
-            (&relocated_layout, 0)
-        };
+    for s in &sliced {
+        let (slice, in_layout) = (s.slice, s.in_layout);
+        let r = s.relocated.as_ref().unwrap_or(layout);
         let these: Vec<&(u32, u32, u32, HostFootprint, u32, u64)> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        if let Some(data) = data
+            && !crate::texture::detile_into(r, bytes, data, &s.parts)
+        {
             add(NOT_DETILED, 1);
             continue;
         }
         for &&(level, slice, sub, f, rows, row_bytes) in &these {
             d.done.push((level, slice));
-            if hashes {
+            if hashes && let Some(data) = data {
                 // SAFETY: the upload memory holds the footprint, written by
                 // the detiling just now.
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
@@ -303,9 +325,19 @@ pub(super) fn detile(
     }
     if !copies.is_empty() {
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
-        d.base = data.wrapping_sub(at as usize).cast_const();
+        if let Some(data) = data {
+            d.base = data.wrapping_sub(at as usize).cast_const();
+        }
     }
     d
+}
+
+/// One array slice's pieces: its layout where that is not the full one, its slice in the layout used, and the parts to detile.
+struct Sliced {
+    slice: u32,
+    relocated: Option<larp_formats::texture::Layout>,
+    in_layout: u32,
+    parts: Vec<crate::texture::Part>,
 }
 
 /// The plain image of level 0 of `r` (of `shape`'s layout), once each of its
