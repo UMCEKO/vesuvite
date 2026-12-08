@@ -1,5 +1,11 @@
 use super::*;
 
+mod mix;
+use mix::*;
+
+#[cfg(test)]
+mod tests;
+
 pub(super) static SPATIAL_AUDIO_STREAM_VTBL: SpatialAudioStreamVtbl = SpatialAudioStreamVtbl {
     query_interface: sas_qi,
     add_ref: sas_add_ref,
@@ -261,36 +267,21 @@ pub(super) unsafe extern "win64" fn sas_end_updating_audio_objects(this: *mut c_
         if !d.written {
             continue;
         }
-        let (base_l, base_r) = match d.obj_type {
-            AUDIO_OBJECT_TYPE_FRONT_LEFT => (1.0f32, 0.0f32),
-            AUDIO_OBJECT_TYPE_FRONT_RIGHT => (0.0f32, 1.0f32),
-            AUDIO_OBJECT_TYPE_SIDE_LEFT
-            | AUDIO_OBJECT_TYPE_BACK_LEFT
-            | AUDIO_OBJECT_TYPE_TOP_FRONT_LEFT
-            | AUDIO_OBJECT_TYPE_TOP_BACK_LEFT => (0.85f32, 0.15f32),
-            AUDIO_OBJECT_TYPE_SIDE_RIGHT
-            | AUDIO_OBJECT_TYPE_BACK_RIGHT
-            | AUDIO_OBJECT_TYPE_TOP_FRONT_RIGHT
-            | AUDIO_OBJECT_TYPE_TOP_BACK_RIGHT => (0.15f32, 0.85f32),
-            _ => (0.707_106_77f32, 0.707_106_77f32),
-        };
-        let gain_l = base_l * d.volume;
-        let gain_r = base_r * d.volume;
+        let (base_l, base_r) = bed_gains(d.obj_type);
         let count = d
             .eos_frames
             .map(|f| (f as usize).min(frames))
             .unwrap_or(frames)
             .min(d.samples.len());
-        for i in 0..count {
-            let s = d.samples[i];
-            inner.mix_buf[i * 2] += s * gain_l;
-            inner.mix_buf[i * 2 + 1] += s * gain_r;
-        }
+        accumulate(&mut inner.mix_buf, &d.samples[..count], base_l * d.volume, base_r * d.volume);
+        d.samples.fill(0.0);
         d.written = false;
     }
     inner
         .objects
         .retain(|o| o.lock().map(|d| !d.end_of_stream).unwrap_or(false));
+    let stats = finalize(&mut inner.mix_buf);
+    report(&inner.mix_buf, stats);
     if inner.stream != 0 {
         if let Some(api) = load_sdl_audio() {
             let byte_len = (frames * 2 * std::mem::size_of::<f32>()) as c_int;
