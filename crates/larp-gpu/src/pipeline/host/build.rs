@@ -99,17 +99,9 @@ impl HostPipeline {
                         std::borrow::Cow::Owned(all)
                     };
                 let ps_inputs = spv.as_deref().map_or(&[][..], |s| &s.input_semantics[..]);
-                let ps_words: std::borrow::Cow<'_, [u32]> = match spv.as_deref() {
-                    Some(s) if !s.spirv.is_empty() => std::borrow::Cow::Borrowed(&s.spirv),
-                    _ => std::borrow::Cow::Owned(
-                        bc.bytes
-                            .chunks_exact(4)
-                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .collect(),
-                    ),
-                };
+                let ps_words = spirv_words(&bc.bytes);
                 match larp_shader::emit_spirv::link_stage_io(
-                    &prod.spirv,
+                    &spirv_words(&first_bc.bytes),
                     &prod_outs,
                     &ps_words,
                     ps_inputs,
