@@ -38,6 +38,7 @@ pub(super) struct WavePlan {
     pub exchange_pairs: u32,
     pub all_lanes: Vec<bool>,
     pub split_facts: SplitFacts,
+    pub local: bool,
 }
 mod plan;
 mod cross_lane;

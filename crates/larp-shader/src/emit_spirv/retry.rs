@@ -10,6 +10,7 @@ pub(super) fn emit_spirv_with_retries(
     opts: &SpirvOptions,
 ) -> Result<SpirvShader, ShaderError> {
     use crate::emit::lower as dxil_lower;
+    dxil_lower::take_needs();
     let wave64_cs_on_wave32 =
         native.stage == HwStage::Cs && native.wave64 && crate::emit::host_uses_wave32();
     // the rule's form comes before the original, which can translate with the host waves exchanging
@@ -142,6 +143,18 @@ pub(super) fn emit_spirv_with_retries(
             let again = widen_spirv(c, native, base, cached, false, opts);
             if done(&again) {
                 return again;
+            }
+        }
+        if matches!(&original, Ok(s) if s.required_subgroup_size == Some(64)) {
+            if crate::ir::stall_guard_off() {
+                crate::ir::note_still_wide();
+            } else {
+                let (again, wide) = crate::ir::without_stall_guard(|| {
+                    emit_spirv_with_retries(c, native, p, st, io, res, opts)
+                });
+                if again.is_ok() && !wide {
+                    return again;
+                }
             }
         }
     }

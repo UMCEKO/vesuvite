@@ -617,3 +617,326 @@ use super::*;
         assert_eq!(found_targets, 2, "both target shaders must be found");
         assert!(sweep_val_errs.is_empty(), "zero spirv-val regressions expected");
     }
+
+    const F2_VCC: u32 = 106;
+    const F2_EXEC_LO: u32 = 126;
+    const F2_EXEC_HI: u32 = 127;
+    const F2_WAITCNT: u32 = 0xbf8c_0000;
+    const F2_BARRIER: u32 = 0xbf8a_0000;
+    const F2_ENDPGM: u32 = 0xbf81_0000;
+    const F2_LDS_512: u32 = 1 << 15;
+    const F2_T0_SKIP_AT: usize = 24 * 4;
+
+    const fn f2_int(n: u32) -> u32 {
+        128 + n
+    }
+    const fn f2_v(n: u32) -> u32 {
+        256 + n
+    }
+    const fn f2_sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | (sdst << 16) | (op << 8) | ssrc0
+    }
+    const fn f2_sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0
+    }
+    const fn f2_sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | (op << 16) | (ssrc1 << 8) | ssrc0
+    }
+    const fn f2_branch(op: u32, at_word: i32, to_word: i32) -> u32 {
+        0xBF80_0000 | (op << 16) | ((to_word - at_word - 1) as i16 as u16 as u32)
+    }
+    const fn f2_vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst << 17) | (op << 9) | src0
+    }
+    const fn f2_vop2(op: u32, vdst: u32, src0: u32, vsrc1: u32) -> u32 {
+        (op << 25) | (vdst << 17) | (vsrc1 << 9) | src0
+    }
+    const fn f2_vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0
+    }
+    const fn f2_vop3(op: u32, vdst: u32, src0: u32, src1: u32) -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | vdst, src0 | (src1 << 9)]
+    }
+    const fn f2_ds(op: u32, addr: u32, data0: u32, vdst: u32) -> [u32; 2] {
+        [(0x36 << 26) | (op << 18), (vdst << 24) | (data0 << 8) | addr]
+    }
+
+    fn f2_container(code: &[u32], threads: [u32; 3], rsrc2: u32) -> Vec<u8> {
+        const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+        const REC: usize = 0x80;
+        const CODE: usize = 0x200;
+        let put32 = |v: &mut [u8], at: usize, x: u32| v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        let put64 = |v: &mut [u8], at: usize, x: u64| v[at..at + 8].copy_from_slice(&x.to_le_bytes());
+        let code_bytes = words_to_bytes(code);
+        let mut p = vec![0u8; CODE + code_bytes.len()];
+        put64(&mut p, 0, 6);
+        for off in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
+            put64(&mut p, off, ABSENT);
+        }
+        put64(&mut p, 0x60, REC as u64);
+        put64(&mut p, REC, CODE as u64);
+        put64(&mut p, REC + 0x08, code_bytes.len() as u64);
+        put32(&mut p, REC + 0x50, 16);
+        let stage = REC + 0x54;
+        put32(&mut p, stage + 0x24, rsrc2);
+        for (i, t) in threads.iter().enumerate() {
+            put32(&mut p, stage + 0x28 + 4 * i, *t);
+        }
+        p[CODE..].copy_from_slice(&code_bytes);
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&0x101u32.to_le_bytes());
+        fssm.extend_from_slice(&(p.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&p);
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &fssm {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        let n = u16::try_from(fssm.len()).expect("stored deflate block holds at most 64 KiB");
+        let mut z = vec![0x78, 0x01, 0x01];
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(!n).to_le_bytes());
+        z.extend_from_slice(&fssm);
+        z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        let mut blob = b"XBCH".to_vec();
+        blob.extend_from_slice(&3u32.to_le_bytes());
+        blob.extend_from_slice(&(z.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&(fssm.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&z);
+        let mut dxil = vec![0u8; 0x30];
+        dxil[0x18..0x1c].copy_from_slice(b"XDAT");
+        put32(&mut dxil, 0x1c, 1);
+        put32(&mut dxil, 0x20, 0x24);
+        put32(&mut dxil, 0x24, 0x0d);
+        put32(&mut dxil, 0x28, 0x30);
+        put32(&mut dxil, 0x2c, blob.len() as u32);
+        dxil.extend_from_slice(&blob);
+        let mut c = b"DXBC".to_vec();
+        c.extend_from_slice(&[0u8; 16]);
+        c.extend_from_slice(&1u16.to_le_bytes());
+        c.extend_from_slice(&0u16.to_le_bytes());
+        c.extend_from_slice(&((0x24 + 8 + dxil.len()) as u32).to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&0x24u32.to_le_bytes());
+        c.extend_from_slice(b"DXIL");
+        c.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+        c.extend_from_slice(&dxil);
+        c
+    }
+
+    fn f2_raster_counts_code() -> Vec<u32> {
+        // ((tid + 17) & 63) < 22 selects tid & 63 < 5 or >= 47: 22 lanes per console wave
+        let parts: &[&[u32]] = &[
+            &[f2_vop2(0x25, 1, f2_int(17), 0)],
+            &[f2_vop2(0x1b, 1, f2_int(63), 1)],
+            &[f2_vopc(0xc4, f2_int(22), 1)],
+            &[f2_sop1(0x24, 2, F2_VCC)],
+            &[f2_branch(0x08, 4, 19)],
+            &[f2_sop1(0x10, 6, F2_EXEC_LO)],
+            &f2_vop3(0x365, 7, F2_EXEC_LO, f2_int(0)),
+            &f2_vop3(0x366, 7, F2_EXEC_HI, f2_v(7)),
+            &[f2_vopc(0xc2, f2_int(0), 7)],
+            &[f2_sop1(0x24, 12, F2_VCC)],
+            &[f2_branch(0x08, 12, 18)],
+            &[f2_vop2(0x16, 2, f2_int(6), 0)],
+            &[f2_vop2(0x1a, 2, f2_int(2), 2)],
+            &[f2_vop1(0x01, 3, 6)],
+            &f2_ds(0x0d, 2, 3, 0),
+            &[f2_sop2(0x11, F2_EXEC_LO, F2_EXEC_LO, 12)],
+            &[f2_sop2(0x11, F2_EXEC_LO, F2_EXEC_LO, 2)],
+            &[F2_WAITCNT],
+            &[F2_BARRIER],
+            &[f2_vopc(0xc2, f2_int(0), 0)],
+            &[f2_sop1(0x24, 4, F2_VCC)],
+            &[f2_branch(0x08, 24, 40)],
+            &[f2_sop1(0x03, 8, f2_int(0))],
+            &[f2_sop1(0x03, 9, f2_int(0))],
+            &[f2_vop1(0x01, 4, 8)],
+            &[f2_vop2(0x1a, 4, f2_int(2), 4)],
+            &f2_ds(0x36, 4, 0, 5),
+            &[F2_WAITCNT],
+            &[f2_vop1(0x02, 10, f2_v(5))],
+            &[f2_sop2(0x00, 9, 9, 10)],
+            &[f2_vop1(0x01, 6, 9)],
+            &f2_ds(0x0d, 4, 6, 0),
+            &[f2_sop2(0x00, 8, 8, f2_int(1))],
+            &[f2_sopc(0x0a, 8, f2_int(4))],
+            &[f2_branch(0x05, 39, 27)],
+            &[f2_sop2(0x11, F2_EXEC_LO, F2_EXEC_LO, 4)],
+            &[F2_ENDPGM],
+        ];
+        let code = parts.concat();
+        assert_eq!(code.len(), 42, "branch targets are word indices into this program");
+        code
+    }
+
+    fn f2_raster_counts() -> Vec<u8> {
+        f2_container(&f2_raster_counts_code(), [256, 1, 1], F2_LDS_512)
+    }
+
+    fn f2_whole_lds() -> Vec<u8> {
+        let code = [
+            f2_ds(0x0d, 0, 1, 0).as_slice(),
+            &[F2_WAITCNT],
+            &f2_ds(0x36, 0, 0, 2),
+            &[F2_WAITCNT],
+            &f2_ds(0x0d, 0, 3, 0),
+            &[F2_WAITCNT],
+            &f2_ds(0x36, 0, 0, 4),
+            &[F2_WAITCNT],
+            &[F2_ENDPGM],
+        ]
+        .concat();
+        f2_container(&code, [64, 1, 1], F2_LDS_512)
+    }
+
+    fn f2_readlane() -> Vec<u8> {
+        let code = [
+            f2_vop3(0x360, 4, f2_v(0), f2_int(3)).as_slice(),
+            &[f2_vop2(0x25, 1, 4, 0)],
+            &[f2_vop1(0x01, 2, f2_int(0))],
+            &f2_ds(0x0d, 2, 1, 0),
+            &[F2_WAITCNT],
+            &[F2_ENDPGM],
+        ]
+        .concat();
+        f2_container(&code, [64, 1, 1], F2_LDS_512)
+    }
+
+    struct F2Form {
+        p: Program,
+        st: Structured,
+        io: crate::io::Io,
+        res: crate::resource::Resources,
+    }
+
+    fn f2_form(native: &NativeProgram, p: Program) -> F2Form {
+        let st = crate::structure::structure(&p).expect("structure program");
+        let io = crate::io::raise(&p, native).expect("raise io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track resources");
+        F2Form { p, st, io, res }
+    }
+
+    fn f2_emit(c: &Container, native: &NativeProgram, f: &F2Form) -> Result<SpirvShader, ShaderError> {
+        emit_spirv_program(c, native, &f.p, &f.st, &f.io, &f.res, &SpirvOptions::default())
+    }
+
+    fn f2_skip_kept(p: &Program, at: usize) -> bool {
+        p.blocks.iter().any(|b| {
+            matches!(b.exit, crate::ir::Exit::Branch { .. })
+                && b.insts
+                    .last()
+                    .is_some_and(|i| i.name() == "s_cbranch_execz" && i.machine.offset == at)
+        })
+    }
+
+    fn f2_validated(sh: &SpirvShader, label: &str) {
+        validate_spirv(&sh.spirv).unwrap_or_else(|e| panic!("self-validate {label}: {e}"));
+        run_spirv_val(&sh.spirv);
+    }
+
+    #[test]
+    fn f2_local_waves_refuses_unbarriered_lds_and_stall_guard_splits() {
+        let bytes = f2_raster_counts();
+        with_host_wave32(true, || {
+            let c = Container::parse(&bytes).expect("parse raster counts container");
+            let native = crate::emit::translated_program(&c).expect("native raster counts program");
+            assert!(native.wave64);
+            let p = crate::spill::build(&native).expect("build raster counts ir");
+            assert!(f2_skip_kept(&p, F2_T0_SKIP_AT), "the program has the thread-0 skip");
+
+            let guarded = crate::ir::without_skips(&p, true).expect("stripped form with the stall guard");
+            assert!(f2_skip_kept(&guarded, F2_T0_SKIP_AT), "stall guard keeps the thread-0 skip");
+            let (open, _) = crate::ir::without_stall_guard(|| crate::ir::without_skips(&p, true));
+            let open = open.expect("stripped form without the stall guard");
+            assert!(!f2_skip_kept(&open, F2_T0_SKIP_AT), "without the stall guard the thread-0 skip goes");
+
+            let form = f2_form(&native, guarded);
+            let refused = crate::emit::lower::with_local_waves(|| f2_emit(&c, &native, &form))
+                .expect("local waves emit of the pre-stall-guard form");
+            assert_eq!(
+                refused.required_subgroup_size,
+                Some(64),
+                "local waves must refuse unbarriered LDS, not lower it to 32 lanes"
+            );
+        });
+
+        with_host_wave32(true, || {
+            let spv = translate_spirv(&bytes).expect("translate raster counts to spirv");
+            assert_eq!(spv.required_subgroup_size, Some(32));
+            assert!(spv.lds_meetings[0] > 0, "split LDS meetings: {:?}", spv.lds_meetings);
+            let barriers = count_spv_op(&spv.spirv, op::CONTROL_BARRIER);
+            assert!(barriers >= spv.lds_meetings[0] as usize, "{barriers} barriers for {:?}", spv.lds_meetings);
+            f2_validated(&spv, "raster counts wave32");
+            let dxil = crate::emit::translate(&bytes).expect("translate raster counts to dxil");
+            assert_eq!(spv.lds_meetings, dxil.lds_meetings);
+        });
+    }
+
+    #[test]
+    fn f2_local_waves_with_whole_lds_keeps_split_lds() {
+        let bytes = f2_whole_lds();
+        with_host_wave32(true, || {
+            let c = Container::parse(&bytes).expect("parse whole lds container");
+            let native = crate::emit::translated_program(&c).expect("native whole lds program");
+            let p = crate::spill::build(&native).expect("build whole lds ir");
+            let form = f2_form(&native, p);
+            let own = by_hash::Lowering {
+                own_barriers: Some(1),
+                ..Default::default()
+            };
+
+            let local = crate::emit::lower::with_local_waves(|| f2_emit(&c, &native, &form)).expect("local whole lds");
+            assert_eq!(local.required_subgroup_size, Some(32));
+            assert!(local.lds_meetings[0] > 0, "split_lds stays active: {:?}", local.lds_meetings);
+            f2_validated(&local, "whole lds local waves");
+
+            let inside = {
+                let _entered = by_hash::enter_lowering(own);
+                crate::emit::lower::with_local_waves(|| f2_emit(&c, &native, &form))
+            }
+            .expect("own barriers inside local waves");
+            assert_eq!(inside.lds_meetings, [0, 0]);
+            f2_validated(&inside, "own barriers inside local waves");
+
+            let outside = {
+                let _entered = by_hash::enter_lowering(own);
+                f2_emit(&c, &native, &form)
+            }
+            .expect("own barriers outside local waves");
+            assert!(outside.lds_meetings[0] > 0, "own barriers need local waves: {:?}", outside.lds_meetings);
+        });
+    }
+
+    #[test]
+    fn f2_local_waves_refusals_match_dxil() {
+        let bytes = f2_readlane();
+        with_host_wave32(true, || {
+            let c = Container::parse(&bytes).expect("parse readlane container");
+            let native = crate::emit::translated_program(&c).expect("native readlane program");
+            let p = crate::spill::build(&native).expect("build readlane ir");
+            let form = f2_form(&native, p);
+
+            match crate::emit::lower::with_local_waves(|| f2_emit(&c, &native, &form)) {
+                Err(ShaderError::Unsupported { what, .. }) => assert_eq!(what, "a lane read in a half-wave"),
+                Err(e) => panic!("wrong refusal: {e:?}"),
+                Ok(_) => panic!("local waves lowered a lane read in a half-wave"),
+            }
+
+            let any = crate::emit::lower::with_local_waves_any(|| f2_emit(&c, &native, &form))
+                .expect("local waves any lowers the lane read");
+            assert_eq!(any.required_subgroup_size, Some(32));
+            f2_validated(&any, "readlane local waves any");
+        });
+    }
+
+    #[test]
+    fn f2_wave64_host_untouched() {
+        let bytes = f2_raster_counts();
+        with_host_wave32(false, || {
+            let spv = translate_spirv(&bytes).expect("translate raster counts on a wave64 host");
+            assert_eq!(spv.required_subgroup_size, Some(64));
+            assert_eq!(spv.lds_meetings, [0, 0]);
+            f2_validated(&spv, "raster counts wave64");
+        });
+    }

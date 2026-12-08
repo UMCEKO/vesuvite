@@ -83,6 +83,8 @@ pub(super) fn emit_spirv_program(
     ctx.wave_size = wave_plan.required_subgroup_size;
     ctx.console_lanes = wave_plan.required_subgroup_size.is_some();
     ctx.split_lds = wave_plan.split_lds;
+    ctx.local = wave_plan.local;
+    ctx.local_any = ctx.local && crate::emit::lower::local_waves_any();
     ctx.lds_meet = wave_plan.lds_meet;
     ctx.split_facts = wave_plan.split_facts;
     if wave_plan.split_wave64 && wave_plan.lds_exchange_bytes > 0 {
@@ -315,7 +317,13 @@ pub(super) fn emit_spirv_program(
                     continue;
                 }
             }
-            lower_instruction(&mut ctx, ir_b, i)?;
+            let inst_name = p.blocks[ir_b].insts[i].name();
+            ctx.local_mask_ok = inst_name.starts_with("s_bcnt1_i32_")
+                || inst_name.starts_with("s_ff1_i32_")
+                || inst_name.starts_with("v_mbcnt_");
+            let lowered = lower_instruction(&mut ctx, ir_b, i);
+            ctx.local_mask_ok = false;
+            lowered?;
             ctx.mode16 = crate::emit::lower::round16_after(&p.blocks[ir_b].insts[i], ctx.mode16);
             i += 1;
         }
@@ -361,6 +369,9 @@ pub(super) fn emit_spirv_program(
             &mask_phi_list,
             &made_phi_list,
         )?;
+    }
+    if let Some(what) = ctx.local_fail {
+        return Err(unsup(0, what));
     }
 
     let rpo = lower_cfg::linearize_rpo(&ctx.b, ctx.entry);

@@ -376,6 +376,9 @@ pub(in crate::emit_spirv) fn lower_wide_branch_cond(
     bit: SpvId,
     any: bool,
 ) -> SpvId {
+    if ctx.local && ctx.local_fail.is_none() {
+        ctx.local_fail = Some("a wave-wide branch where not every lane runs");
+    }
     ctx.b.require_cap(cap::GROUP_NON_UNIFORM);
     ctx.b.require_cap(cap::GROUP_NON_UNIFORM_VOTE);
     let bool_ty = ctx.b.ty_bool();

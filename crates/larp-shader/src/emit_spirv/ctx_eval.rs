@@ -151,6 +151,9 @@ impl<'a> LowerCtx<'a> {
                 acc
             }
             Atom::Opaque(lo, hi) => {
+                if self.local && self.local_fail.is_none() {
+                    self.local_fail = Some("a constant lane mask in a half-wave");
+                }
                 let lane = self.subgroup_lane_id();
                 let u32_ty = self.b.ty_u32();
                 let bool_ty = self.b.ty_bool();
@@ -182,6 +185,9 @@ impl<'a> LowerCtx<'a> {
                     .emit_res(self.cur, op::I_NOT_EQUAL, bool_ty, &[masked, zero])
             }
             Atom::Constant(mask) => {
+                if self.local && self.local_fail.is_none() {
+                    self.local_fail = Some("a constant lane mask in a half-wave");
+                }
                 let lane = self.subgroup_lane_id();
                 let u32_ty = self.b.ty_u32();
                 let bool_ty = self.b.ty_bool();

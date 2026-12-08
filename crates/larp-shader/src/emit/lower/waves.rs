@@ -759,6 +759,10 @@ pub(crate) fn local_waves() -> bool {
     LOCAL_WAVES.get()
 }
 
+pub(crate) fn local_waves_any() -> bool {
+    LOCAL_ANY.get()
+}
+
 /// Runs `f` with eight-dword descriptor loads no instruction uses taken for 2D images
 /// whose size the program reads (Trexies/VIwork c62ce6f6, 5b18c7ed: the title's
 /// PS_PuddleDetect programs). Only for programs refused otherwise: a refused load is

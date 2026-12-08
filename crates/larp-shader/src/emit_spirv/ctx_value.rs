@@ -177,6 +177,10 @@ impl<'a> LowerCtx<'a> {
             wave_size: None,
             console_lanes: false,
             split_lds: false,
+            local: false,
+            local_any: false,
+            local_mask_ok: false,
+            local_fail: None,
             lds_meet: None,
             split_facts: lower_wave::SplitFacts::default(),
             made: HashMap::new(),
@@ -284,6 +288,9 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn mask_scc_bool(&mut self, v: Value) -> Result<SpvId, &'static str> {
         let &cond = self.mask_scc.get(&v).ok_or("SCC of a mask op")?;
+        if self.local {
+            return Err("a lane mask read as data");
+        }
         let made = self.def_block.get(&v).copied();
         if lower_wave::is_split_exchange(self)
             && !made.is_none_or(|b| lower_wave::all_lanes(self, b))
@@ -426,6 +433,9 @@ impl<'a> LowerCtx<'a> {
                 crate::emit::lower::need(made.unwrap_or(0));
             }
             return Err(crate::emit::lower::MASK_ELSEWHERE);
+        }
+        if self.local && !self.local_any && !self.local_mask_ok {
+            return Err("a lane mask read as data in a half-wave");
         }
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,

@@ -291,16 +291,16 @@ pub(super) fn half_sum_local(ctx: &mut LowerCtx<'_>, x: SpvId) -> Result<(SpvId,
     if threads.iter().product::<u32>() % 64 != 0 {
         return Err("a wave sum of 16-bit floats in a wave that is not full");
     }
+    if ctx.local {
+        return Err("a wave sum of 16-bit floats in a half-wave");
+    }
     let (halves, steps) = match (&ctx.exchange, ctx.wave_size) {
         (Some((_, false, _)), _) => (true, 5u32),
         (None, Some(64)) if ctx.p.wave64 => (false, 6u32),
-        (None, Some(32)) if ctx.p.wave64 && dxil_lower::local_waves() => (false, 5u32),
         _ => return Err("a wave sum of 16-bit floats on these waves"),
     };
     let every = if halves {
         all_lanes(ctx, ctx.cur_ir)
-    } else if dxil_lower::local_waves() {
-        true
     } else {
         dxil_lower::all_lane_blocks(ctx.st)
             .is_some_and(|all| all.get(ctx.cur_ir).copied().unwrap_or(false))
