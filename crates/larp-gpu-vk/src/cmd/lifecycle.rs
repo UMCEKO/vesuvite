@@ -1,5 +1,27 @@
 use super::*;
 
+pub(super) fn eds3_updates(
+    prev: Option<&DynamicGraphicsState>,
+    next: &DynamicGraphicsState,
+    caps: crate::device::Eds3Caps,
+) -> (Option<bool>, Option<vk::PolygonMode>) {
+    let depth_clip = if caps.depth_clip
+        && prev.is_none_or(|p| p.depth_clip_enable != next.depth_clip_enable)
+    {
+        Some(next.depth_clip_enable)
+    } else {
+        None
+    };
+    let polygon_mode = if caps.polygon_mode
+        && prev.is_none_or(|p| p.polygon_mode != next.polygon_mode)
+    {
+        Some(next.polygon_mode)
+    } else {
+        None
+    };
+    (depth_clip, polygon_mode)
+}
+
 impl CmdManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -373,7 +395,16 @@ impl CmdManager {
         }
         let raw = &self.device.raw;
         let prev = slot.last_dyn_state;
+        let (depth_clip, polygon_mode) = eds3_updates(prev.as_ref(), &state, self.device.eds3);
         unsafe {
+            if let Some(ext) = self.device.ext_eds3.as_ref() {
+                if let Some(enable) = depth_clip {
+                    ext.cmd_set_depth_clip_enable(slot.buf, enable);
+                }
+                if let Some(mode) = polygon_mode {
+                    ext.cmd_set_polygon_mode(slot.buf, mode);
+                }
+            }
             if prev.is_none_or(|p| p.cull_mode != state.cull_mode) {
                 raw.cmd_set_cull_mode(slot.buf, state.cull_mode);
             }

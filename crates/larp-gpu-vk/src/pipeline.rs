@@ -3,7 +3,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -12,7 +12,7 @@ use ash::vk::Handle as _;
 use larp_gpu_abi::{
     BackendError, BackendResult, BlendDesc, CmdSigHandle, ComputePipelineDesc, DepthStencilDesc1,
     DepthStencilOpDesc, DxgiFormat, GraphicsPipelineDesc, IndexStripCut, IndirectKind,
-    InputElement, PipelineId, PrimitiveTopologyType, RasterizerDesc, RtFormatArray, ShaderBytecode,
+    InputElement, PipelineId, PrimitiveTopologyType, RasterizerDesc, ShaderBytecode,
 };
 
 use super::descriptors::{DescriptorManager, SamplerSetBind};
@@ -24,7 +24,9 @@ mod api;
 mod compile;
 mod helpers;
 mod load;
+mod lto;
 mod private_cache;
+mod smi;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +35,12 @@ use larp_gpu_abi::pipeline::CompileScope;
 use load::{CacheLoadLatch, LoadGuard, LoadJob, MappedCacheFile};
 pub(crate) use private_cache::{current_compile_scope, set_compile_scope};
 use private_cache::{CacheLease, PrivateCachePool, VkCacheOps};
+
+pub(super) const LTO_INELIGIBLE: u8 = 0;
+pub(super) const LTO_PENDING: u8 = 1;
+pub(super) const LTO_QUEUED: u8 = 2;
+pub(super) const LTO_DONE: u8 = 3;
+pub(super) const LTO_FAILED: u8 = 4;
 
 type VkCacheLease<'a> = CacheLease<'a, VkCacheOps, Arc<OwnedPipelineCache>>;
 
@@ -161,6 +169,8 @@ pub struct DynamicGraphicsState {
     pub stencil_back: DynamicStencilOp,
     pub stencil_compare_mask: u32,
     pub stencil_write_mask: u32,
+    pub depth_clip_enable: bool,
+    pub polygon_mode: vk::PolygonMode,
 }
 
 impl Default for DynamicGraphicsState {
@@ -187,12 +197,18 @@ impl Default for DynamicGraphicsState {
             stencil_back: keep,
             stencil_compare_mask: 0xFF,
             stencil_write_mask: 0xFF,
+            depth_clip_enable: true,
+            polygon_mode: vk::PolygonMode::FILL,
         }
     }
 }
 
 impl DynamicGraphicsState {
-    fn from_desc(desc: &GraphicsPipelineDesc, device_depth_bounds: bool) -> Self {
+    fn from_desc(
+        desc: &GraphicsPipelineDesc,
+        device_depth_bounds: bool,
+        eds3: crate::device::Eds3Caps,
+    ) -> Self {
         let r = &desc.rasterizer;
         let ds = &desc.depth_stencil;
         let base = &ds.base;
@@ -229,6 +245,12 @@ impl DynamicGraphicsState {
             stencil_back: map_stencil(&base.back_face),
             stencil_compare_mask: u32::from(base.stencil_read_mask),
             stencil_write_mask: u32::from(base.stencil_write_mask),
+            depth_clip_enable: !eds3.depth_clip || r.depth_clip_enable != 0,
+            polygon_mode: if eds3.polygon_mode {
+                d3d12_polygon_mode(r.fill_mode)
+            } else {
+                vk::PolygonMode::FILL
+            },
         }
     }
 }
@@ -251,18 +273,19 @@ pub struct CmdSigInfo {
     pub byte_stride: u32,
 }
 
-struct PipelineEntry {
-    pipeline: AtomicU64,
-    layout: vk::PipelineLayout,
-    bind_point: vk::PipelineBindPoint,
-    set1: Option<SamplerSetBind>,
-    set2: Option<SamplerSetBind>,
-    is_mesh: bool,
-    strip_cut: IndexStripCut,
-    dyn_state: Option<DynamicGraphicsState>,
-    owned: Option<Arc<GplLib>>,
-    retired: Mutex<Vec<vk::Pipeline>>,
-    _gpl_libs: Vec<Arc<GplLib>>,
+pub(super) struct PipelineEntry {
+    pub(super) pipeline: AtomicU64,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) bind_point: vk::PipelineBindPoint,
+    pub(super) set1: Option<SamplerSetBind>,
+    pub(super) set2: Option<SamplerSetBind>,
+    pub(super) is_mesh: bool,
+    pub(super) strip_cut: IndexStripCut,
+    pub(super) dyn_state: Option<DynamicGraphicsState>,
+    pub(super) owned: Option<Arc<GplLib>>,
+    pub(super) retired: Mutex<Vec<vk::Pipeline>>,
+    pub(super) gpl_libs: Vec<Arc<GplLib>>,
+    pub(super) lto: AtomicU8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -279,40 +302,55 @@ struct VertexInputKey {
     strip_cut: IndexStripCut,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct RasterizerKey {
-    fill_mode: u32,
-    depth_clip_enable: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RasterizerKey {
+    pub(super) fill_mode: u32,
+    pub(super) depth_clip_enable: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PreRastKey {
-    stage0_hash: u64,
-    stage0_subgroup: Option<u32>,
-    is_mesh: bool,
-    gs_hash: Option<u64>,
-    rasterizer: RasterizerKey,
-    layout_raw: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PreRastKey {
+    pub(super) stage0_hash: u64,
+    pub(super) stage0_subgroup: Option<u32>,
+    pub(super) is_mesh: bool,
+    pub(super) gs_hash: Option<u64>,
+    pub(super) rasterizer: RasterizerKey,
+    pub(super) layout_raw: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct FragShaderKey {
-    ps_hash: Option<u64>,
-    ps_subgroup: Option<u32>,
-    dsv_format: DxgiFormat,
-    sample_count: u32,
-    sample_mask: u32,
-    alpha_to_coverage: bool,
-    layout_raw: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct MsKey {
+    pub(super) sample_count: u32,
+    pub(super) sample_mask: u32,
+    pub(super) alpha_to_coverage: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct FragOutputKey {
-    rt_formats: RtFormatArray,
-    dsv_format: DxgiFormat,
-    blend: BlendDesc,
-    sample_count: u32,
-    sample_mask: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct FragShaderKey {
+    pub(super) ps_hash: Option<u64>,
+    pub(super) ps_subgroup: Option<u32>,
+    pub(super) ms: Option<MsKey>,
+    pub(super) layout_raw: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct FragOutputKey {
+    pub(super) color_formats: [DxgiFormat; 8],
+    pub(super) num_rts: u32,
+    pub(super) dsv_format: DxgiFormat,
+    pub(super) blend: BlendDesc,
+    pub(super) ms: MsKey,
+}
+
+#[derive(Default)]
+pub(super) struct PipelineStats {
+    pub(super) linked_gfx: AtomicU64,
+    pub(super) lto_queued: AtomicU64,
+    pub(super) lto_swapped: AtomicU64,
+    pub(super) lto_failed: AtomicU64,
+    pub(super) lto_dropped_full: AtomicU64,
+    pub(super) smi_probe_hits: AtomicU64,
+    pub(super) smi_probe_misses: AtomicU64,
 }
 
 struct ComputeCompileGuard {
@@ -343,12 +381,7 @@ fn acquire_compute_compile_slot() -> ComputeCompileGuard {
         let cpus = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4);
-        let default_limit = (cpus * 3 / 4).clamp(4, 18);
-        let limit = std::env::var("LARP_VK_COMPUTE_COMPILE_LIMIT")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(default_limit);
+        let limit = compile_limit(std::env::var("LARP_VK_COMPUTE_COMPILE_LIMIT").ok().as_deref(), cpus);
         (Arc::new((Mutex::new(0), Condvar::new())), limit)
     });
     let mut active = gate.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,12 +401,7 @@ fn acquire_gfx_compile_slot() -> ComputeCompileGuard {
         let cpus = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4);
-        let default_limit = (cpus * 3 / 4).clamp(4, 18);
-        let limit = std::env::var("LARP_VK_GFX_COMPILE_LIMIT")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(default_limit);
+        let limit = compile_limit(std::env::var("LARP_VK_GFX_COMPILE_LIMIT").ok().as_deref(), cpus);
         (Arc::new((Mutex::new(0), Condvar::new())), limit)
     });
     let mut active = gate.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,9 +529,9 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> SingleFlightCache<K, V> {
     }
 }
 
-struct GplLib {
-    device: Arc<VkDevice>,
-    pipeline: vk::Pipeline,
+pub(super) struct GplLib {
+    pub(super) device: Arc<VkDevice>,
+    pub(super) pipeline: vk::Pipeline,
 }
 
 impl Drop for GplLib {
@@ -528,7 +556,10 @@ pub struct PipelineManager {
     cache_dirty: AtomicBool,
     flush_lock: Mutex<()>,
     flush_seq: AtomicU64,
-    pipelines: HandleTable<PipelineEntry>,
+    pipelines: Arc<HandleTable<PipelineEntry>>,
+    stats: Arc<PipelineStats>,
+    lto: lto::LtoWorker,
+    smi: smi::SmiCache,
     debug_names: RwLock<FxHashMap<u32, String>>,
     cmd_sigs: HandleTable<CmdSigInfo>,
     compute_libs: SingleFlightCache<ComputePipelineKey, Arc<GplLib>>,
@@ -605,6 +636,41 @@ impl PipelineManager {
         apply_probe_flag(desc_create_flags(&self.device), probe_active())
     }
 
+    pub(super) fn lib_create_flags(&self) -> vk::PipelineCreateFlags {
+        gpl_lib_flags(
+            self.device.uses_descriptor_buffer(),
+            probe_active(),
+            self.device.gpl_lto,
+        )
+    }
+
+    pub(super) fn log_pipeline_stats(&self, reason: &'static str) {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        tracing::info!(
+            reason,
+            vi_libs = self.vi_libs.len(),
+            pre_raster_libs = self.pre_rast_libs.len(),
+            ps_libs = self.frag_libs.len(),
+            frag_out_libs = self.frag_out_libs.len(),
+            compute_pipelines = self.compute_libs.len(),
+            linked_gfx = n(&self.stats.linked_gfx),
+            lto_queued = n(&self.stats.lto_queued),
+            lto_swapped = n(&self.stats.lto_swapped),
+            lto_failed = n(&self.stats.lto_failed),
+            lto_dropped_full = n(&self.stats.lto_dropped_full),
+            smi_probe_hits = n(&self.stats.smi_probe_hits),
+            smi_probe_misses = n(&self.stats.smi_probe_misses),
+            smi_ids = self.smi.len(),
+            eds3_enabled = self.device.eds3.any(),
+            eds3_depth_clip = self.device.eds3.depth_clip,
+            eds3_polygon_mode = self.device.eds3.polygon_mode,
+            smi_enabled = self.device.ext_smi.is_some(),
+            fast_linking = self.device.gpl_fast_linking,
+            gpl_lto = self.device.gpl_lto,
+            "Vulkan pipeline stats"
+        );
+    }
+
     pub(super) fn mark_dirty(&self) {
         if should_mark_dirty(self.in_memory_cache, current_compile_scope(), probe_active()) {
             self.cache_dirty.store(true, Ordering::Release);
@@ -614,6 +680,8 @@ impl PipelineManager {
 
 impl Drop for PipelineManager {
     fn drop(&mut self) {
+        self.lto.shutdown();
+        self.log_pipeline_stats("shutdown");
         self.cache_load.join();
         self.pipeline_cache_flush();
         self.private.destroy_all();

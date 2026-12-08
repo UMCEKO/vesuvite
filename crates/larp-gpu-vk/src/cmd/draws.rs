@@ -140,7 +140,7 @@ impl CmdManager {
         ud1: Option<&[u32]>,
     ) {
         let pipeline_info =
-            pipeline.and_then(|p| self.pipelines.get_pipeline(p).map(|info| (p, info)));
+            pipeline.and_then(|p| self.pipelines.get_pipeline_for_bind(p).map(|info| (p, info)));
         let Some(slot_arc) = self.get_slot(cmd) else {
             return;
         };

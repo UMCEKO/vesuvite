@@ -1,10 +1,72 @@
 use ash::vk;
 
 use super::{
-    DescSizes, allow_dedicated_copy_queue, desc_buffer_status, desc_sizes_from_props,
-    min_nonzero_limit, non_uab_view_limits, parse_desc_buffer_env, parse_maint8_env,
-    pick_copy_queue,
+    DescSizes, Eds3Caps, allow_dedicated_copy_queue, desc_buffer_status, desc_sizes_from_props,
+    eds3_caps, gpl_lto_enabled, min_nonzero_limit, non_uab_view_limits, parse_default_on_env,
+    parse_desc_buffer_env, parse_maint8_env, pick_copy_queue, smi_enabled,
 };
+
+fn eds3_feats(
+    depth_clip: bool,
+    polygon_mode: bool,
+) -> vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static> {
+    vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
+        .extended_dynamic_state3_depth_clip_enable(depth_clip)
+        .extended_dynamic_state3_polygon_mode(polygon_mode)
+}
+
+#[test]
+fn default_on_env_truth_table() {
+    for on in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+        assert!(parse_default_on_env(on), "{on:?}");
+    }
+    for off in [Some("0"), Some("false"), Some("FALSE"), Some(" off "), Some("No")] {
+        assert!(!parse_default_on_env(off), "{off:?}");
+    }
+}
+
+#[test]
+fn eds3_caps_truth_table() {
+    let both = Eds3Caps { depth_clip: true, polygon_mode: true };
+    let poly = Eds3Caps { depth_clip: false, polygon_mode: true };
+    assert_eq!(eds3_caps(true, &eds3_feats(true, true), true, true), both);
+    assert_eq!(eds3_caps(true, &eds3_feats(false, true), true, true), poly);
+    assert_eq!(
+        eds3_caps(true, &eds3_feats(true, false), true, true),
+        Eds3Caps { depth_clip: true, polygon_mode: false }
+    );
+    assert_eq!(eds3_caps(true, &eds3_feats(true, true), false, true), poly);
+    assert_eq!(
+        eds3_caps(false, &eds3_feats(true, true), true, true),
+        Eds3Caps::default()
+    );
+    assert_eq!(
+        eds3_caps(true, &eds3_feats(true, true), true, false),
+        Eds3Caps::default()
+    );
+    assert_eq!(
+        eds3_caps(true, &eds3_feats(false, false), true, true),
+        Eds3Caps::default()
+    );
+    assert!(both.any() && poly.any() && !Eds3Caps::default().any());
+}
+
+#[test]
+fn smi_enabled_requires_every_condition() {
+    assert!(smi_enabled(true, true, true, true));
+    assert!(!smi_enabled(false, true, true, true));
+    assert!(!smi_enabled(true, false, true, true));
+    assert!(!smi_enabled(true, true, false, true));
+    assert!(!smi_enabled(true, true, true, false));
+}
+
+#[test]
+fn gpl_lto_requires_gpl_feature_and_env() {
+    assert!(gpl_lto_enabled(true, true));
+    assert!(!gpl_lto_enabled(false, true));
+    assert!(!gpl_lto_enabled(true, false));
+    assert!(!gpl_lto_enabled(false, false));
+}
 
 fn make_family(flags: vk::QueueFlags, queue_count: u32) -> vk::QueueFamilyProperties {
     vk::QueueFamilyProperties::default()

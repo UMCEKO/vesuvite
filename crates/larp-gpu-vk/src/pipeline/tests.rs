@@ -1,28 +1,44 @@
 use ash::vk;
+use larp_gpu_abi::{
+    BlendDesc, DxgiFormat, GraphicsPipelineDesc, IndexStripCut, PrimitiveTopologyType,
+    RasterizerDesc, RenderTargetBlendDesc, ShaderBytecode, ShaderStage,
+};
 
+use super::lto::{install_lto, lto_worker_count, try_claim};
 use super::{
-    CacheMode, CompileScope, FxHashMap, PipelineId, SingleFlightCache, create_flags_for,
-    desc_create_flags_for, in_memory_cache_policy, load_initial_pipeline_cache, make_pipeline_id,
-    pipeline_cache_key, pipeline_cache_path, pipeline_id_parts, should_mark_dirty,
-    should_skip_cache_shrink, vk_cache_header_valid, vk_err,
+    CacheMode, CompileScope, DynamicGraphicsState, FxHashMap, LTO_DONE, LTO_INELIGIBLE,
+    LTO_PENDING, LTO_QUEUED, PipelineEntry, PipelineId, SingleFlightCache, compile_limit,
+    create_flags_for, d3d12_polygon_mode, default_compile_limit, desc_create_flags_for,
+    frag_out_key, frag_shader_key, gpl_lib_flags, in_memory_cache_policy,
+    load_initial_pipeline_cache, lto_link_flags, make_pipeline_id, pipeline_cache_key,
+    pipeline_cache_path, pipeline_id_parts, pre_rast_key, should_mark_dirty,
+    should_skip_cache_shrink, spirv_requires_sample_shading, vk_cache_header_valid, vk_err,
 };
+use crate::device::Eds3Caps;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-const MODE_PLAIN: CacheMode = CacheMode {
-    maintenance8: false,
-    descriptor_buffer: false,
-};
-const MODE_MAINT8: CacheMode = CacheMode {
-    maintenance8: true,
-    descriptor_buffer: false,
-};
-const MODE_DESCBUF: CacheMode = CacheMode {
-    maintenance8: false,
-    descriptor_buffer: true,
-};
-const MODE_MAINT8_DESCBUF: CacheMode = CacheMode {
-    maintenance8: true,
-    descriptor_buffer: true,
-};
+const fn mode(
+    maintenance8: bool,
+    descriptor_buffer: bool,
+    eds3_depth_clip: bool,
+    eds3_polygon_mode: bool,
+    gpl_lto: bool,
+) -> CacheMode {
+    CacheMode {
+        maintenance8,
+        descriptor_buffer,
+        eds3_depth_clip,
+        eds3_polygon_mode,
+        gpl_lto,
+    }
+}
+
+const MODE_PLAIN: CacheMode = mode(false, false, false, false, false);
+const MODE_MAINT8: CacheMode = mode(true, false, false, false, false);
+const MODE_DESCBUF: CacheMode = mode(false, true, false, false, false);
+const MODE_MAINT8_DESCBUF: CacheMode = mode(true, true, false, false, false);
+const MODE_ALL: CacheMode = mode(true, true, true, true, true);
 
 fn make_cache_header(
     header_size: u32,
@@ -291,4 +307,483 @@ fn probe_miss_latches_only_compile_required_until_reset() {
     PROBE.with(|p| p.set(ProbeState::Off));
     assert!(!probe_active());
     assert!(!probe_missed());
+}
+
+#[test]
+fn compile_limit_defaults_clamp_to_4_32() {
+    assert_eq!(default_compile_limit(1), 4);
+    assert_eq!(default_compile_limit(2), 4);
+    assert_eq!(default_compile_limit(24), 24);
+    assert_eq!(default_compile_limit(32), 32);
+    assert_eq!(default_compile_limit(64), 32);
+    assert_eq!(compile_limit(None, 2), 4);
+    assert_eq!(compile_limit(None, 24), 24);
+    assert_eq!(compile_limit(None, 64), 32);
+}
+
+#[test]
+fn compile_limit_env_override_rules() {
+    assert_eq!(compile_limit(Some("6"), 24), 6);
+    assert_eq!(compile_limit(Some(" 48 "), 24), 48);
+    assert_eq!(compile_limit(Some("1"), 24), 1);
+    assert_eq!(compile_limit(Some("0"), 24), 24);
+    assert_eq!(compile_limit(Some("-3"), 24), 24);
+    assert_eq!(compile_limit(Some("abc"), 24), 24);
+    assert_eq!(compile_limit(Some(""), 2), 4);
+}
+
+#[test]
+fn pipeline_cache_key_suffix_order_covers_eds3_and_lto() {
+    let uuid = [0xabu8; 16];
+    let hex = "ab".repeat(16);
+    assert_eq!(
+        pipeline_cache_key(&uuid, MODE_ALL),
+        format!("{hex}-maint8-descbuf-eds3dc-eds3pm-lto")
+    );
+    assert_eq!(
+        pipeline_cache_key(&uuid, mode(false, false, true, false, false)),
+        format!("{hex}-eds3dc")
+    );
+    assert_eq!(
+        pipeline_cache_key(&uuid, mode(false, false, false, true, true)),
+        format!("{hex}-eds3pm-lto")
+    );
+}
+
+#[test]
+fn every_new_cache_flag_blocks_legacy_fallback() {
+    let dir = std::env::temp_dir().join(format!("larp-vk-flags-cache-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let uuid = [0x22u8; 16];
+    let mut legacy = make_cache_header(32, 1, 0x10DE, 0x2684, uuid).to_vec();
+    legacy.extend_from_slice(b"legacy");
+    std::fs::write(dir.join("vk-pipeline-cache.bin"), &legacy).unwrap();
+
+    let (_, plain) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, MODE_PLAIN);
+    assert_eq!(plain.as_deref(), Some(legacy.as_slice()));
+    for m in [
+        mode(false, false, true, false, false),
+        mode(false, false, false, true, false),
+        mode(false, false, false, false, true),
+        MODE_ALL,
+    ] {
+        let (path, data) = load_initial_pipeline_cache(&dir, 0x10DE, 0x2684, &uuid, m);
+        assert!(data.is_none());
+        assert_eq!(path, pipeline_cache_path(&dir, &uuid, m));
+        assert_ne!(path, pipeline_cache_path(&dir, &uuid, MODE_PLAIN));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn base_desc() -> GraphicsPipelineDesc {
+    GraphicsPipelineDesc {
+        vs: None,
+        ms: None,
+        ps: None,
+        gs: None,
+        stage0_schema: Default::default(),
+        ps_schema: Default::default(),
+        blend: BlendDesc::default(),
+        sample_mask: u32::MAX,
+        rasterizer: RasterizerDesc::default(),
+        depth_stencil: Default::default(),
+        input_layout: Vec::new(),
+        strip_cut: IndexStripCut::Disabled,
+        topology_type: PrimitiveTopologyType::Triangle,
+        rt_formats: Default::default(),
+        dsv_format: DxgiFormat::UNKNOWN,
+        sample_desc: Default::default(),
+        quad_mask: None,
+        cache_key: 0,
+    }
+}
+
+fn spirv_stream(instrs: &[&[u32]]) -> Vec<u8> {
+    let mut words = vec![0x0723_0203, 0x0001_0600, 0, 64, 0];
+    for ins in instrs {
+        let op = ins[0];
+        words.push(((ins.len() as u32) << 16) | op);
+        words.extend_from_slice(&ins[1..]);
+    }
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+const OP_CAPABILITY: u32 = 17;
+const OP_DECORATE: u32 = 71;
+const OP_MEMBER_DECORATE: u32 = 72;
+const OP_FUNCTION: u32 = 54;
+
+fn plain_ps_bytes() -> Vec<u8> {
+    spirv_stream(&[&[OP_CAPABILITY, 1], &[OP_DECORATE, 5, 30, 0]])
+}
+
+fn shader(bytes: Vec<u8>, hash: u64, sg: Option<u32>) -> ShaderBytecode {
+    ShaderBytecode {
+        target: Default::default(),
+        stage: ShaderStage::Pixel,
+        bytes: bytes.into(),
+        hash,
+        required_subgroup_size: sg,
+    }
+}
+
+fn ps_desc(bytes: Vec<u8>) -> GraphicsPipelineDesc {
+    let mut d = base_desc();
+    d.ps = Some(shader(bytes, 0xABCD, None));
+    d
+}
+
+const EDS3_NONE: Eds3Caps = Eds3Caps {
+    depth_clip: false,
+    polygon_mode: false,
+};
+const EDS3_ALL: Eds3Caps = Eds3Caps {
+    depth_clip: true,
+    polygon_mode: true,
+};
+
+#[test]
+fn spirv_sample_shading_detection() {
+    assert!(!spirv_requires_sample_shading(&plain_ps_bytes()));
+    assert!(spirv_requires_sample_shading(&spirv_stream(&[&[OP_CAPABILITY, 35]])));
+    assert!(spirv_requires_sample_shading(&spirv_stream(&[&[OP_DECORATE, 7, 11, 40]])));
+    assert!(spirv_requires_sample_shading(&spirv_stream(&[&[OP_DECORATE, 7, 11, 41]])));
+    assert!(!spirv_requires_sample_shading(&spirv_stream(&[&[OP_DECORATE, 7, 11, 15]])));
+    assert!(spirv_requires_sample_shading(&spirv_stream(&[&[OP_DECORATE, 7, 17]])));
+    assert!(spirv_requires_sample_shading(&spirv_stream(&[&[OP_MEMBER_DECORATE, 7, 0, 17]])));
+    assert!(spirv_requires_sample_shading(&spirv_stream(&[&[OP_MEMBER_DECORATE, 7, 0, 11, 40]])));
+    assert!(!spirv_requires_sample_shading(&spirv_stream(&[&[OP_MEMBER_DECORATE, 7, 0, 11, 0]])));
+}
+
+#[test]
+fn spirv_sample_shading_stops_at_first_function_and_rejects_malformed() {
+    let after_fn = spirv_stream(&[&[OP_FUNCTION, 1, 2, 0, 3], &[OP_CAPABILITY, 35]]);
+    assert!(!spirv_requires_sample_shading(&after_fn));
+
+    let good = spirv_stream(&[&[OP_CAPABILITY, 35]]);
+    assert!(spirv_requires_sample_shading(&good));
+    assert!(!spirv_requires_sample_shading(&good[..good.len() - 1]));
+    assert!(!spirv_requires_sample_shading(&good[..16]));
+    assert!(!spirv_requires_sample_shading(&[]));
+
+    let mut bad_magic = good.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(!spirv_requires_sample_shading(&bad_magic));
+
+    let mut zero_wc = good.clone();
+    zero_wc[20..24].copy_from_slice(&0u32.to_le_bytes());
+    assert!(!spirv_requires_sample_shading(&zero_wc));
+
+    let mut oob = good.clone();
+    oob[20..24].copy_from_slice(&((9u32 << 16) | OP_CAPABILITY).to_le_bytes());
+    assert!(!spirv_requires_sample_shading(&oob));
+
+    let short_cap = spirv_stream(&[&[OP_CAPABILITY, 35]]);
+    let mut truncated_wc = short_cap.clone();
+    truncated_wc[20..24].copy_from_slice(&((1u32 << 16) | OP_CAPABILITY).to_le_bytes());
+    assert!(!spirv_requires_sample_shading(&truncated_wc));
+}
+
+#[test]
+fn pre_rast_key_normalizes_zero_subgroup() {
+    let r = RasterizerDesc::default();
+    let a = pre_rast_key(1, Some(0), false, None, &r, EDS3_NONE, 9);
+    let b = pre_rast_key(1, None, false, None, &r, EDS3_NONE, 9);
+    let c = pre_rast_key(1, Some(32), false, None, &r, EDS3_NONE, 9);
+    assert_eq!(a, b);
+    assert_eq!(c.stage0_subgroup, Some(32));
+    assert_ne!(b, c);
+}
+
+#[test]
+fn pre_rast_key_eds3_strips_dynamic_rasterizer_state() {
+    let solid = RasterizerDesc { fill_mode: 3, depth_clip_enable: 1, ..Default::default() };
+    let wire = RasterizerDesc { fill_mode: 2, depth_clip_enable: 0, ..Default::default() };
+    let key = |r: &RasterizerDesc, e| pre_rast_key(1, None, false, None, r, e, 9);
+
+    assert_ne!(key(&solid, EDS3_NONE), key(&wire, EDS3_NONE));
+    assert_eq!(key(&solid, EDS3_ALL), key(&wire, EDS3_ALL));
+
+    let pm = Eds3Caps { depth_clip: false, polygon_mode: true };
+    let dc = Eds3Caps { depth_clip: true, polygon_mode: false };
+    let wire_clip = RasterizerDesc { fill_mode: 2, depth_clip_enable: 1, ..Default::default() };
+    assert_eq!(key(&solid, pm), key(&wire_clip, pm));
+    assert_ne!(key(&solid, pm), key(&wire, pm));
+    let solid_noclip = RasterizerDesc { fill_mode: 3, depth_clip_enable: 0, ..Default::default() };
+    assert_eq!(key(&solid, dc), key(&solid_noclip, dc));
+    assert_ne!(key(&solid, dc), key(&wire, dc));
+}
+
+#[test]
+fn frag_shader_key_without_sample_shading_ignores_ms_and_dsv() {
+    let a = ps_desc(plain_ps_bytes());
+    let mut b = ps_desc(plain_ps_bytes());
+    b.dsv_format = DxgiFormat::D32_FLOAT;
+    b.sample_desc.count = 4;
+    b.sample_mask = 0x5;
+    b.blend.alpha_to_coverage_enable = 1;
+    let ka = frag_shader_key(&a, 7);
+    assert_eq!(ka, frag_shader_key(&b, 7));
+    assert_eq!(ka.ms, None);
+    assert_ne!(ka, frag_shader_key(&a, 8));
+}
+
+#[test]
+fn frag_shader_key_with_sample_shading_keys_ms_but_not_dsv() {
+    let variants = [
+        spirv_stream(&[&[OP_CAPABILITY, 35]]),
+        spirv_stream(&[&[OP_DECORATE, 7, 11, 40]]),
+        spirv_stream(&[&[OP_DECORATE, 7, 17]]),
+    ];
+    for bytes in variants {
+        let a = ps_desc(bytes.clone());
+        let mut dsv = a.clone();
+        dsv.dsv_format = DxgiFormat::D32_FLOAT;
+        assert_eq!(frag_shader_key(&a, 7), frag_shader_key(&dsv, 7));
+        assert!(frag_shader_key(&a, 7).ms.is_some());
+
+        let mut count = a.clone();
+        count.sample_desc.count = 4;
+        assert_ne!(frag_shader_key(&a, 7), frag_shader_key(&count, 7));
+
+        let mut mask = count.clone();
+        mask.sample_mask = 0x3;
+        assert_ne!(frag_shader_key(&count, 7), frag_shader_key(&mask, 7));
+
+        let mut a2c = a.clone();
+        a2c.blend.alpha_to_coverage_enable = 1;
+        assert_ne!(frag_shader_key(&a, 7), frag_shader_key(&a2c, 7));
+    }
+}
+
+#[test]
+fn frag_shader_key_normalizes_subgroup_and_no_ps() {
+    let mut d = ps_desc(plain_ps_bytes());
+    d.ps.as_mut().unwrap().required_subgroup_size = Some(0);
+    assert_eq!(frag_shader_key(&d, 1).ps_subgroup, None);
+    d.ps.as_mut().unwrap().required_subgroup_size = Some(64);
+    assert_eq!(frag_shader_key(&d, 1).ps_subgroup, Some(64));
+    let none = frag_shader_key(&base_desc(), 1);
+    assert_eq!((none.ps_hash, none.ps_subgroup, none.ms), (None, None, None));
+}
+
+fn rt_blend() -> RenderTargetBlendDesc {
+    RenderTargetBlendDesc {
+        blend_enable: 1,
+        src_blend: 5,
+        dest_blend: 6,
+        blend_op: 1,
+        src_blend_alpha: 2,
+        dest_blend_alpha: 1,
+        blend_op_alpha: 1,
+        render_target_write_mask: 0xF,
+        ..Default::default()
+    }
+}
+
+fn out_desc(num_rts: u32) -> GraphicsPipelineDesc {
+    let mut d = base_desc();
+    d.rt_formats.num_render_targets = num_rts;
+    for i in 0..num_rts as usize {
+        d.rt_formats.rt_formats[i] = DxgiFormat::R8G8B8A8_UNORM;
+    }
+    d.blend.render_target[0] = rt_blend();
+    d
+}
+
+#[test]
+fn frag_out_key_ignores_state_above_num_rts() {
+    let a = out_desc(2);
+    let mut b = a.clone();
+    b.rt_formats.rt_formats[2] = DxgiFormat::R16G16B16A16_FLOAT;
+    b.rt_formats.rt_formats[7] = DxgiFormat::R32_FLOAT;
+    b.blend.independent_blend_enable = 1;
+    b.blend.render_target[1] = rt_blend();
+    b.blend.render_target[2] = rt_blend();
+    b.blend.render_target[7].blend_enable = 1;
+    let mut a_indep = a.clone();
+    a_indep.blend.independent_blend_enable = 1;
+    a_indep.blend.render_target[1] = rt_blend();
+    assert_eq!(frag_out_key(&a_indep), frag_out_key(&b));
+    let k = frag_out_key(&b);
+    assert_eq!(k.num_rts, 2);
+    assert_eq!(k.color_formats[2], DxgiFormat::UNKNOWN);
+    assert_eq!(k.blend.render_target[2], RenderTargetBlendDesc::default());
+}
+
+#[test]
+fn frag_out_key_non_independent_blend_expands_rt0() {
+    let a = out_desc(3);
+    let mut garbage = a.clone();
+    garbage.blend.render_target[1].src_blend = 9;
+    garbage.blend.render_target[2].blend_enable = 0;
+    assert_eq!(frag_out_key(&a), frag_out_key(&garbage));
+
+    let mut indep = a.clone();
+    indep.blend.independent_blend_enable = 1;
+    indep.blend.render_target[1] = rt_blend();
+    indep.blend.render_target[2] = rt_blend();
+    assert_eq!(frag_out_key(&a), frag_out_key(&indep));
+
+    indep.blend.render_target[2].dest_blend = 2;
+    assert_ne!(frag_out_key(&a), frag_out_key(&indep));
+}
+
+#[test]
+fn frag_out_key_blend_factors_ignored_when_disabled_and_write_mask_masked() {
+    let mut a = out_desc(1);
+    a.blend.render_target[0].blend_enable = 0;
+    let mut b = a.clone();
+    b.blend.render_target[0].src_blend = 11;
+    b.blend.render_target[0].dest_blend = 3;
+    b.blend.render_target[0].blend_op = 5;
+    b.blend.render_target[0].src_blend_alpha = 4;
+    b.blend.render_target[0].dest_blend_alpha = 7;
+    b.blend.render_target[0].blend_op_alpha = 3;
+    assert_eq!(frag_out_key(&a), frag_out_key(&b));
+
+    let mut enabled = a.clone();
+    enabled.blend.render_target[0].blend_enable = 7;
+    assert_eq!(frag_out_key(&enabled).blend.render_target[0].blend_enable, 1);
+    assert_ne!(frag_out_key(&a), frag_out_key(&enabled));
+
+    let mut hi = out_desc(1);
+    hi.blend.render_target[0].render_target_write_mask = 0xFF;
+    assert_eq!(frag_out_key(&hi), frag_out_key(&out_desc(1)));
+    hi.blend.render_target[0].render_target_write_mask = 0xA;
+    assert_ne!(frag_out_key(&hi), frag_out_key(&out_desc(1)));
+}
+
+#[test]
+fn frag_out_key_logic_op_only_counts_when_enabled_on_rt0() {
+    let a = out_desc(2);
+    let mut disabled = a.clone();
+    disabled.blend.render_target[0].logic_op = 6;
+    disabled.blend.render_target[1].logic_op_enable = 1;
+    disabled.blend.render_target[1].logic_op = 3;
+    assert_eq!(frag_out_key(&a), frag_out_key(&disabled));
+
+    let mut on = a.clone();
+    on.blend.render_target[0].logic_op_enable = 1;
+    on.blend.render_target[0].logic_op = 6;
+    assert_ne!(frag_out_key(&a), frag_out_key(&on));
+    let mut on_other = on.clone();
+    on_other.blend.render_target[0].logic_op = 7;
+    assert_ne!(frag_out_key(&on), frag_out_key(&on_other));
+}
+
+#[test]
+fn frag_out_key_dsv_ms_and_a2c() {
+    let a = out_desc(1);
+    let mut invalid_dsv = a.clone();
+    invalid_dsv.dsv_format = DxgiFormat::R8G8B8A8_UNORM;
+    assert_eq!(frag_out_key(&a), frag_out_key(&invalid_dsv));
+    let mut dsv = a.clone();
+    dsv.dsv_format = DxgiFormat::D32_FLOAT;
+    assert_eq!(frag_out_key(&dsv).dsv_format, DxgiFormat::D32_FLOAT);
+    assert_ne!(frag_out_key(&a), frag_out_key(&dsv));
+
+    let mut a2c = a.clone();
+    a2c.blend.alpha_to_coverage_enable = 1;
+    assert!(frag_out_key(&a2c).ms.alpha_to_coverage);
+    assert_eq!(frag_out_key(&a2c).blend.alpha_to_coverage_enable, 0);
+    assert_ne!(frag_out_key(&a), frag_out_key(&a2c));
+
+    let mut ms = a.clone();
+    ms.sample_desc.count = 4;
+    ms.sample_mask = 0xFFFF_FFF3;
+    assert_eq!(frag_out_key(&ms).ms.sample_mask, 0x3);
+    assert_ne!(frag_out_key(&a), frag_out_key(&ms));
+}
+
+#[test]
+fn dynamic_state_from_desc_gates_eds3_fields() {
+    let mut d = base_desc();
+    d.rasterizer.fill_mode = 2;
+    d.rasterizer.depth_clip_enable = 0;
+    let off = DynamicGraphicsState::from_desc(&d, false, EDS3_NONE);
+    assert!(off.depth_clip_enable);
+    assert_eq!(off.polygon_mode, vk::PolygonMode::FILL);
+    let on = DynamicGraphicsState::from_desc(&d, false, EDS3_ALL);
+    assert!(!on.depth_clip_enable);
+    assert_eq!(on.polygon_mode, vk::PolygonMode::LINE);
+    d.rasterizer.depth_clip_enable = 1;
+    d.rasterizer.fill_mode = 3;
+    let on = DynamicGraphicsState::from_desc(&d, false, EDS3_ALL);
+    assert!(on.depth_clip_enable);
+    assert_eq!(on.polygon_mode, vk::PolygonMode::FILL);
+    let default = DynamicGraphicsState::default();
+    assert!(default.depth_clip_enable);
+    assert_eq!(default.polygon_mode, vk::PolygonMode::FILL);
+    assert_eq!(d3d12_polygon_mode(2), vk::PolygonMode::LINE);
+    assert_eq!(d3d12_polygon_mode(3), vk::PolygonMode::FILL);
+}
+
+#[test]
+fn gpl_lib_and_lto_link_flags() {
+    use vk::PipelineCreateFlags as F;
+    for descbuf in [false, true] {
+        for probe in [false, true] {
+            for retain in [false, true] {
+                let f = gpl_lib_flags(descbuf, probe, retain);
+                assert!(f.contains(F::LIBRARY_KHR));
+                assert_eq!(f.contains(F::DESCRIPTOR_BUFFER_EXT), descbuf);
+                assert_eq!(f.contains(F::FAIL_ON_PIPELINE_COMPILE_REQUIRED), probe);
+                assert_eq!(f.contains(F::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT), retain);
+                assert!(!f.contains(F::LINK_TIME_OPTIMIZATION_EXT));
+            }
+        }
+        let link = lto_link_flags(descbuf);
+        assert!(link.contains(F::LINK_TIME_OPTIMIZATION_EXT));
+        assert_eq!(link.contains(F::DESCRIPTOR_BUFFER_EXT), descbuf);
+        assert!(!link.contains(F::FAIL_ON_PIPELINE_COMPILE_REQUIRED));
+        assert!(!link.contains(F::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT));
+        assert!(!link.contains(F::LIBRARY_KHR));
+    }
+}
+
+#[test]
+fn lto_claim_is_single_winner_from_pending_only() {
+    let state = AtomicU8::new(LTO_PENDING);
+    assert!(try_claim(&state));
+    assert_eq!(state.load(Ordering::Acquire), LTO_QUEUED);
+    assert!(!try_claim(&state));
+    let ineligible = AtomicU8::new(LTO_INELIGIBLE);
+    assert!(!try_claim(&ineligible));
+    assert_eq!(ineligible.load(Ordering::Acquire), LTO_INELIGIBLE);
+    assert_eq!(lto_worker_count(4), 1);
+    assert_eq!(lto_worker_count(15), 1);
+    assert_eq!(lto_worker_count(16), 2);
+}
+
+#[test]
+fn install_lto_swaps_pipeline_and_retires_old() {
+    let table = super::HandleTable::<PipelineEntry>::new();
+    let entry = PipelineEntry {
+        pipeline: AtomicU64::new(0x11),
+        layout: vk::PipelineLayout::null(),
+        bind_point: vk::PipelineBindPoint::GRAPHICS,
+        set1: None,
+        set2: None,
+        is_mesh: false,
+        strip_cut: IndexStripCut::Disabled,
+        dyn_state: None,
+        owned: None,
+        retired: Mutex::new(Vec::new()),
+        gpl_libs: Vec::<Arc<super::GplLib>>::new(),
+        lto: AtomicU8::new(LTO_QUEUED),
+    };
+    let id = table.insert(make_pipeline_id, entry);
+    assert_eq!(install_lto(&table, id, 0x22), Ok(()));
+    table.with(id, pipeline_id_parts, |e| {
+        assert_eq!(e.pipeline.load(Ordering::Acquire), 0x22);
+        assert_eq!(e.lto.load(Ordering::Acquire), LTO_DONE);
+        let retired = e.retired.lock().unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(ash::vk::Handle::as_raw(retired[0]), 0x11);
+    })
+    .expect("entry present");
+    let stale = PipelineId::from_parts(id.index(), id.generation() + 1);
+    assert_eq!(install_lto(&table, stale, 0x33), Err(0x33));
 }

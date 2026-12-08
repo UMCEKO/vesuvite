@@ -75,6 +75,32 @@ pub(super) fn spirv_workgroup_size_x(words: &[u32]) -> Option<u32> {
     None
 }
 
+pub(super) fn spirv_words(shader: &ShaderBytecode) -> BackendResult<Vec<u32>> {
+    let bytes = &shader.bytes;
+    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+        return Err(BackendError::InvalidArgument(format!(
+            "invalid SPIR-V byte length: {} (hash={:#018x})",
+            bytes.len(),
+            shader.hash,
+        )));
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic != SPIRV_MAGIC {
+        return Err(BackendError::InvalidArgument(format!(
+            "invalid SPIR-V magic: {magic:#010x} (expected {SPIRV_MAGIC:#010x}, len={}, hash={:#018x})",
+            bytes.len(),
+            shader.hash,
+        )));
+    }
+    if should_validate_spirv() {
+        validate_spirv_with_tool(bytes, shader.hash)?;
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
 pub(super) fn create_shader_module(
     device: &VkDevice,
     bytecode: &ShaderBytecode,
@@ -86,34 +112,7 @@ pub(super) fn create_shader_module_with_wg_x(
     device: &VkDevice,
     bytecode: &ShaderBytecode,
 ) -> BackendResult<(vk::ShaderModule, Option<u32>)> {
-    if bytecode.bytes.len() < 20 || bytecode.bytes.len() % 4 != 0 {
-        return Err(BackendError::InvalidArgument(format!(
-            "invalid SPIR-V byte length: {} (hash={:#018x})",
-            bytecode.bytes.len(),
-            bytecode.hash,
-        )));
-    }
-    let magic = u32::from_le_bytes([
-        bytecode.bytes[0],
-        bytecode.bytes[1],
-        bytecode.bytes[2],
-        bytecode.bytes[3],
-    ]);
-    if magic != SPIRV_MAGIC {
-        return Err(BackendError::InvalidArgument(format!(
-            "invalid SPIR-V magic: {magic:#010x} (expected {SPIRV_MAGIC:#010x}, len={}, hash={:#018x})",
-            bytecode.bytes.len(),
-            bytecode.hash,
-        )));
-    }
-    if should_validate_spirv() {
-        validate_spirv_with_tool(&bytecode.bytes, bytecode.hash)?;
-    }
-    let words: Vec<u32> = bytecode
-        .bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    let words = spirv_words(bytecode)?;
     let wg_x = spirv_workgroup_size_x(&words);
     let info = vk::ShaderModuleCreateInfo::default().code(&words);
     let module = unsafe {
@@ -208,11 +207,6 @@ pub(super) fn build_rasterizer<'a>(
     r: &RasterizerDesc,
     has_depth_clip: bool,
 ) -> vk::PipelineRasterizationStateCreateInfo<'a> {
-    let polygon_mode = if r.fill_mode == 2 {
-        vk::PolygonMode::LINE
-    } else {
-        vk::PolygonMode::FILL
-    };
     let cull_mode = match r.cull_mode {
         2 => vk::CullModeFlags::FRONT,
         3 => vk::CullModeFlags::BACK,
@@ -231,7 +225,7 @@ pub(super) fn build_rasterizer<'a>(
             r.depth_clip_enable == 0
         })
         .rasterizer_discard_enable(false)
-        .polygon_mode(polygon_mode)
+        .polygon_mode(d3d12_polygon_mode(r.fill_mode))
         .cull_mode(cull_mode)
         .front_face(front_face)
         .depth_bias_enable(depth_bias_enable)
@@ -241,10 +235,37 @@ pub(super) fn build_rasterizer<'a>(
         .line_width(1.0)
 }
 
-pub(super) fn rasterizer_key(r: &RasterizerDesc) -> RasterizerKey {
+pub(super) fn d3d12_polygon_mode(fill_mode: u32) -> vk::PolygonMode {
+    if fill_mode == 2 {
+        vk::PolygonMode::LINE
+    } else {
+        vk::PolygonMode::FILL
+    }
+}
+
+pub(super) fn rasterizer_key(r: &RasterizerDesc, eds3: crate::device::Eds3Caps) -> RasterizerKey {
     RasterizerKey {
-        fill_mode: r.fill_mode,
-        depth_clip_enable: r.depth_clip_enable != 0,
+        fill_mode: if eds3.polygon_mode { 0 } else { r.fill_mode },
+        depth_clip_enable: !eds3.depth_clip && r.depth_clip_enable != 0,
+    }
+}
+
+pub(super) fn pre_rast_key(
+    stage0_hash: u64,
+    stage0_subgroup: Option<u32>,
+    is_mesh: bool,
+    gs_hash: Option<u64>,
+    r: &RasterizerDesc,
+    eds3: crate::device::Eds3Caps,
+    layout_raw: u64,
+) -> PreRastKey {
+    PreRastKey {
+        stage0_hash,
+        stage0_subgroup: stage0_subgroup.filter(|&s| s > 0),
+        is_mesh,
+        gs_hash,
+        rasterizer: rasterizer_key(r, eds3),
+        layout_raw,
     }
 }
 
@@ -344,6 +365,131 @@ pub(super) fn normalize_sample_mask(sample_mask: u32, sample_count: u32) -> u32 
         (1u32 << sample_count) - 1
     };
     sample_mask & mask_bits
+}
+
+pub(super) fn ms_key(desc: &GraphicsPipelineDesc) -> MsKey {
+    let sample_count = desc.sample_desc.count.max(1);
+    MsKey {
+        sample_count,
+        sample_mask: normalize_sample_mask(desc.sample_mask, sample_count),
+        alpha_to_coverage: desc.blend.alpha_to_coverage_enable != 0,
+    }
+}
+
+pub(super) fn frag_shader_key(desc: &GraphicsPipelineDesc, layout_raw: u64) -> FragShaderKey {
+    FragShaderKey {
+        ps_hash: desc.ps.as_ref().map(|s| s.hash),
+        ps_subgroup: desc
+            .ps
+            .as_ref()
+            .and_then(|s| s.required_subgroup_size)
+            .filter(|&s| s > 0),
+        ms: desc
+            .ps
+            .as_ref()
+            .is_some_and(|ps| spirv_requires_sample_shading(&ps.bytes))
+            .then(|| ms_key(desc)),
+        layout_raw,
+    }
+}
+
+pub(super) fn normalize_blend(blend: &BlendDesc, num_rts: u32) -> BlendDesc {
+    let n = (num_rts as usize).min(8);
+    let mut out = BlendDesc::default();
+    out.independent_blend_enable = i32::from(n > 0);
+    for i in 0..n {
+        let src = if blend.independent_blend_enable != 0 {
+            &blend.render_target[i]
+        } else {
+            &blend.render_target[0]
+        };
+        let dst = &mut out.render_target[i];
+        dst.render_target_write_mask = src.render_target_write_mask & 0xF;
+        if src.blend_enable != 0 {
+            dst.blend_enable = 1;
+            dst.src_blend = src.src_blend;
+            dst.dest_blend = src.dest_blend;
+            dst.blend_op = src.blend_op;
+            dst.src_blend_alpha = src.src_blend_alpha;
+            dst.dest_blend_alpha = src.dest_blend_alpha;
+            dst.blend_op_alpha = src.blend_op_alpha;
+        }
+        if i == 0 && src.logic_op_enable != 0 {
+            dst.logic_op_enable = 1;
+            dst.logic_op = src.logic_op;
+        }
+    }
+    out
+}
+
+pub(super) fn frag_out_key(desc: &GraphicsPipelineDesc) -> FragOutputKey {
+    let num_rts = desc.rt_formats.num_render_targets.min(8);
+    let mut color_formats = [DxgiFormat::UNKNOWN; 8];
+    let n = num_rts as usize;
+    color_formats[..n].copy_from_slice(&desc.rt_formats.rt_formats[..n]);
+    let dsv_format = if is_depth_dxgi(desc.dsv_format) {
+        desc.dsv_format
+    } else {
+        DxgiFormat::UNKNOWN
+    };
+    FragOutputKey {
+        color_formats,
+        num_rts,
+        dsv_format,
+        blend: normalize_blend(&desc.blend, num_rts),
+        ms: ms_key(desc),
+    }
+}
+
+fn spirv_word(bytes: &[u8], i: usize) -> Option<u32> {
+    let b = bytes.get(i * 4..i * 4 + 4)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+pub(super) fn spirv_requires_sample_shading(bytes: &[u8]) -> bool {
+    const OP_CAPABILITY: u32 = 17;
+    const OP_FUNCTION: u32 = 54;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const CAP_SAMPLE_RATE_SHADING: u32 = 35;
+    const DECORATION_BUILTIN: u32 = 11;
+    const DECORATION_SAMPLE: u32 = 17;
+    const BUILTIN_SAMPLE_ID: u32 = 40;
+    const BUILTIN_SAMPLE_POSITION: u32 = 41;
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || spirv_word(bytes, 0) != Some(SPIRV_MAGIC) {
+        return false;
+    }
+    let total = bytes.len() / 4;
+    let is_sample_builtin = |w: Option<u32>| matches!(w, Some(BUILTIN_SAMPLE_ID | BUILTIN_SAMPLE_POSITION));
+    let mut i = 5;
+    while i < total {
+        let Some(head) = spirv_word(bytes, i) else {
+            return false;
+        };
+        let op = head & 0xFFFF;
+        let wc = (head >> 16) as usize;
+        if op == OP_FUNCTION || wc == 0 || i + wc > total {
+            return false;
+        }
+        let w = |k: usize| spirv_word(bytes, i + k);
+        let hit = match op {
+            OP_CAPABILITY => wc >= 2 && w(1) == Some(CAP_SAMPLE_RATE_SHADING),
+            OP_DECORATE => {
+                (wc >= 3 && w(2) == Some(DECORATION_SAMPLE))
+                    || (wc >= 4 && w(2) == Some(DECORATION_BUILTIN) && is_sample_builtin(w(3)))
+            }
+            OP_MEMBER_DECORATE => {
+                (wc >= 4 && w(3) == Some(DECORATION_SAMPLE))
+                    || (wc >= 5 && w(3) == Some(DECORATION_BUILTIN) && is_sample_builtin(w(4)))
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+        i += wc;
+    }
+    false
 }
 
 pub(super) fn sample_count_flags(count: u32) -> vk::SampleCountFlags {
@@ -548,6 +694,9 @@ pub(super) fn uuid_hex(uuid: &[u8; 16]) -> String {
 pub(super) struct CacheMode {
     pub maintenance8: bool,
     pub descriptor_buffer: bool,
+    pub eds3_depth_clip: bool,
+    pub eds3_polygon_mode: bool,
+    pub gpl_lto: bool,
 }
 
 impl CacheMode {
@@ -555,21 +704,33 @@ impl CacheMode {
         Self {
             maintenance8: device.has_maintenance8,
             descriptor_buffer: device.uses_descriptor_buffer(),
+            eds3_depth_clip: device.eds3.depth_clip,
+            eds3_polygon_mode: device.eds3.polygon_mode,
+            gpl_lto: device.gpl_lto,
         }
     }
 
     fn is_legacy(self) -> bool {
-        !self.maintenance8 && !self.descriptor_buffer
+        !(self.maintenance8
+            || self.descriptor_buffer
+            || self.eds3_depth_clip
+            || self.eds3_polygon_mode
+            || self.gpl_lto)
     }
 }
 
 pub(super) fn pipeline_cache_key(uuid: &[u8; 16], mode: CacheMode) -> String {
     let mut key = uuid_hex(uuid);
-    if mode.maintenance8 {
-        key.push_str("-maint8");
-    }
-    if mode.descriptor_buffer {
-        key.push_str("-descbuf");
+    for (on, suffix) in [
+        (mode.maintenance8, "-maint8"),
+        (mode.descriptor_buffer, "-descbuf"),
+        (mode.eds3_depth_clip, "-eds3dc"),
+        (mode.eds3_polygon_mode, "-eds3pm"),
+        (mode.gpl_lto, "-lto"),
+    ] {
+        if on {
+            key.push_str(suffix);
+        }
     }
     key
 }
@@ -601,6 +762,16 @@ pub(super) fn should_skip_cache_shrink(loaded_bytes: u64, disk_bytes: u64, new_b
     loaded_bytes > 0 && disk_bytes > 0 && new_bytes < loaded_bytes.max(disk_bytes)
 }
 
+pub(super) fn default_compile_limit(cpus: usize) -> usize {
+    cpus.clamp(4, 32)
+}
+
+pub(super) fn compile_limit(env: Option<&str>, cpus: usize) -> usize {
+    env.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| default_compile_limit(cpus))
+}
+
 pub(super) fn vk_err(op: &str, err: vk::Result) -> BackendError {
     BackendError::Driver {
         code: err.as_raw() as i64,
@@ -619,4 +790,19 @@ pub(super) fn desc_create_flags_for(descbuf: bool) -> vk::PipelineCreateFlags {
 
 pub(super) fn desc_create_flags(device: &VkDevice) -> vk::PipelineCreateFlags {
     desc_create_flags_for(device.uses_descriptor_buffer())
+}
+
+pub(super) fn gpl_lib_flags(descbuf: bool, probe: bool, retain: bool) -> vk::PipelineCreateFlags {
+    let mut flags = vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags_for(descbuf);
+    if probe {
+        flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+    }
+    if retain {
+        flags |= vk::PipelineCreateFlags::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT;
+    }
+    flags
+}
+
+pub(super) fn lto_link_flags(descbuf: bool) -> vk::PipelineCreateFlags {
+    vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT | desc_create_flags_for(descbuf)
 }

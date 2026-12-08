@@ -114,7 +114,7 @@ pub(super) fn has_ext(exts: &[vk::ExtensionProperties], name: &CStr) -> bool {
         .any(|e| e.extension_name_as_c_str().ok() == Some(name))
 }
 
-pub(super) fn parse_maint8_env(val: Option<&str>) -> bool {
+pub(crate) fn parse_default_on_env(val: Option<&str>) -> bool {
     let Some(v) = val else {
         return true;
     };
@@ -123,6 +123,35 @@ pub(super) fn parse_maint8_env(val: Option<&str>) -> bool {
         || t.eq_ignore_ascii_case("false")
         || t.eq_ignore_ascii_case("off")
         || t.eq_ignore_ascii_case("no"))
+}
+
+pub(super) fn parse_maint8_env(val: Option<&str>) -> bool {
+    parse_default_on_env(val)
+}
+
+// Both the EDS3 bit and VK_EXT_depth_clip_enable's depth_clip_enable are required (vkCmdSetDepthClipEnableEXT-09423).
+pub(crate) fn eds3_caps(
+    ext: bool,
+    queried: &vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'_>,
+    depth_clip_feature: bool,
+    env_on: bool,
+) -> Eds3Caps {
+    let active = ext && env_on;
+    Eds3Caps {
+        depth_clip: active
+            && depth_clip_feature
+            && queried.extended_dynamic_state3_depth_clip_enable == vk::TRUE,
+        polygon_mode: active && queried.extended_dynamic_state3_polygon_mode == vk::TRUE,
+    }
+}
+
+// FAIL_ON_PIPELINE_COMPILE_REQUIRED needs pipelineCreationCacheControl (GPCI-02878).
+pub(crate) fn smi_enabled(ext: bool, feature: bool, pcc: bool, env_on: bool) -> bool {
+    ext && feature && pcc && env_on
+}
+
+pub(crate) fn gpl_lto_enabled(gpl_enabled: bool, env_on: bool) -> bool {
+    gpl_enabled && env_on
 }
 
 pub fn parse_desc_buffer_env(val: Option<&str>) -> bool {
