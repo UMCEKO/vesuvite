@@ -1,4 +1,8 @@
 use super::*;
+use crate::shaders::{
+    DepthExtractRegion, depth_extract_eligible, inc_staged_depth_extract_fallbacks,
+    is_depth_extract_pair,
+};
 
 impl CmdManager {
     pub fn cmd_copy_buffer_region(
@@ -103,6 +107,63 @@ impl CmdManager {
             0,
             total_bytes.min(u64::from(u32::MAX)) as u32,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_depth_extract(
+        &self,
+        slot: &mut CmdListSlot,
+        src: ImageId,
+        s: &VkImageEntry,
+        s_aspect: vk::ImageAspectFlags,
+        dst: ImageId,
+        d: &VkImageEntry,
+        d_aspect: vk::ImageAspectFlags,
+        regions: &[DepthExtractRegion],
+        stamp_arg: u32,
+    ) -> bool {
+        if !self.shaders.has_depth_extract_pipeline(d.vk_format) {
+            return false;
+        }
+        let max_fb = [self.max_framebuffer_width, self.max_framebuffer_height];
+        let graphics_queue = slot.queue == QueueKind::Graphics;
+        if !depth_extract_eligible(s, d, s_aspect, d_aspect, graphics_queue, max_fb, regions) {
+            return false;
+        }
+        let Some(plan) = self
+            .shaders
+            .prepare_depth_extract(&self.resources, src, dst, regions)
+        else {
+            return false;
+        };
+        crate::prof::inc_img_copies();
+        let q_start = self
+            .prof
+            .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+        let prev_gfx = slot.bound_gfx.zip(slot.bound_gfx_handle);
+        self.shaders.record_depth_extract(slot.buf, &plan);
+        self.prof.end_scope(
+            slot.buf,
+            slot.queue,
+            slot.rendering_active,
+            q_start,
+            StampKind::CopyImg,
+            0,
+            stamp_arg,
+        );
+        slot.bound_gfx = None;
+        slot.bound_gfx_handle = None;
+        slot.bound_set0_gfx = vk::DescriptorSet::null();
+        slot.last_dyn_state = None;
+        slot.primitive_restart_enabled = None;
+        slot.gfx_push_dirty = true;
+        slot.vp_dirty = true;
+        slot.scissor_dirty = true;
+        slot.dyn_defaults_dirty = true;
+        if let Some((info, handle)) = prev_gfx {
+            self.bind_pipeline_in_slot(slot, handle, info);
+        }
+        true
     }
 
     pub(super) fn copy_image_via_staging(
@@ -293,6 +354,18 @@ impl CmdManager {
                 );
                 return;
             }
+            if dims_valid
+                && self.shaders.has_depth_extract_pipeline(d.vk_format)
+                && is_depth_extract_pair(s.vk_format, d.vk_format)
+            {
+                let regions =
+                    DepthExtractRegion::whole_mips(s.desc.width, s.desc.height, mips, layers);
+                if self.try_depth_extract(
+                    &mut slot, src, &s, src_aspect, dst, &d, dst_aspect, &regions, mips,
+                ) {
+                    return;
+                }
+            }
             let bpp = depth_color_copy_bpp(s.vk_format, d.vk_format, src_aspect, dst_aspect);
             let mut src_regions = Vec::with_capacity(mips as usize);
             let mut dst_regions = Vec::with_capacity(mips as usize);
@@ -356,6 +429,12 @@ impl CmdManager {
             let q_start = self
                 .prof
                 .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+            if is_depth_extract_pair(s.vk_format, d.vk_format)
+                && src_aspect == vk::ImageAspectFlags::DEPTH
+                && dst_aspect == vk::ImageAspectFlags::DEPTH
+            {
+                inc_staged_depth_extract_fallbacks();
+            }
             self.copy_image_via_staging(
                 &mut slot,
                 s.image,
@@ -550,6 +629,31 @@ impl CmdManager {
                             d_aspect,
                         );
                     if !can_maint8_direct {
+                        let depth_region = DepthExtractRegion {
+                            src_mip: s_mip,
+                            src_layer: s_layer,
+                            src_offset: [src_off.x as u32, src_off.y as u32],
+                            dst_mip: d_mip,
+                            dst_layer: d_layer,
+                            dst_offset: [dst_off.x as u32, dst_off.y as u32],
+                            extent: [extent.width, extent.height],
+                            layer_count: 1,
+                        };
+                        if dims_valid
+                            && self.try_depth_extract(
+                                &mut slot,
+                                src_id,
+                                &s,
+                                s_aspect,
+                                dst_id,
+                                &d,
+                                d_aspect,
+                                std::slice::from_ref(&depth_region),
+                                0,
+                            )
+                        {
+                            return;
+                        }
                         let bpp =
                             depth_color_copy_bpp(s.vk_format, d.vk_format, s_aspect, d_aspect);
                         let bytes = u64::from(extent.width)
@@ -598,6 +702,12 @@ impl CmdManager {
                         let q_start = self
                             .prof
                             .begin_scope(slot.buf, slot.queue, slot.rendering_active);
+                        if is_depth_extract_pair(s.vk_format, d.vk_format)
+                            && s_aspect == vk::ImageAspectFlags::DEPTH
+                            && d_aspect == vk::ImageAspectFlags::DEPTH
+                        {
+                            inc_staged_depth_extract_fallbacks();
+                        }
                         self.copy_image_via_staging(
                             &mut slot,
                             s.image,

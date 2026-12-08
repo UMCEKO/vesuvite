@@ -126,6 +126,40 @@ impl InternalShaders {
         let depth_steps_frag = create_shader_module(raw, SPV_DEPTH_PLANE_STEPS)?;
         let depth_floats_frag = create_shader_module(raw, SPV_DEPTH_PLANE_FLOATS)?;
 
+        let extract_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let extract_pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(RING_SETS)];
+        let extract_ring = create_descriptor_ring(&device, &extract_bindings, &extract_pool_sizes)?;
+        let extract_push = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(size_of::<depth_extract::DepthExtractPush>() as u32);
+        let extract_layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&extract_ring.set_layout))
+            .push_constant_ranges(std::slice::from_ref(&extract_push));
+        let extract_layout = unsafe { raw.create_pipeline_layout(&extract_layout_info, None) }
+            .map_err(|e| vk_err("create_extract_layout", e))?;
+        let extract_frag = depth_extract::create_extract_frag(raw)?;
+        let extract_d32 = depth_extract::build_extract_pipeline(
+            &device,
+            depth_vert,
+            extract_frag,
+            extract_layout,
+            vk::Format::D32_SFLOAT,
+        );
+        let extract_d32s8 = depth_extract::build_extract_pipeline(
+            &device,
+            depth_vert,
+            extract_frag,
+            extract_layout,
+            vk::Format::D32_SFLOAT_S8_UINT,
+        );
+
         Ok(Self {
             device,
             linear_sampler,
@@ -153,6 +187,11 @@ impl InternalShaders {
             depth_steps_frag,
             depth_floats_frag,
             depth_pipelines: Mutex::new(HashMap::new()),
+            extract_ring,
+            extract_layout,
+            extract_frag,
+            extract_d32,
+            extract_d32s8,
         })
     }
 }

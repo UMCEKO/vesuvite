@@ -12,10 +12,17 @@ use larp_gpu_abi::{
 use super::device::VkDevice;
 use super::resource::{ResourceStore, dxgi_to_vk_format, is_depth_dxgi, vk_format_aspect};
 
+mod depth_extract;
 mod dispatch;
 mod draw;
 mod init;
 mod pipelines;
+
+pub use depth_extract::{depth_extract_dispatches, staged_depth_extract_fallbacks};
+pub(crate) use depth_extract::{
+    DepthExtractRegion, depth_extract_eligible, inc_staged_depth_extract_fallbacks,
+    is_depth_extract_pair,
+};
 
 const SPV_INDIRECT_CLAMP: &[u8] = include_bytes!("shaders/indirect_clamp.comp.spv");
 const SPV_CARD_COMPARE: &[u8] = include_bytes!("shaders/card_compare.comp.spv");
@@ -23,6 +30,7 @@ const SPV_CARD_FETCH: &[u8] = include_bytes!("shaders/card_fetch.comp.spv");
 const SPV_DEPTH_PLANE_VERT: &[u8] = include_bytes!("shaders/depth_plane.vert.spv");
 const SPV_DEPTH_PLANE_STEPS: &[u8] = include_bytes!("shaders/depth_plane_steps.frag.spv");
 const SPV_DEPTH_PLANE_FLOATS: &[u8] = include_bytes!("shaders/depth_plane_floats.frag.spv");
+const SPV_DEPTH_EXTRACT_FRAG: &[u8] = include_bytes!("shaders/depth_extract.frag.spv");
 const SPV_PRESENT_PLANE_VERT: &[u8] = include_bytes!("shaders/present_plane.vert.spv");
 const SPV_PRESENT_PLANE_FRAG: &[u8] = include_bytes!("shaders/present_plane.frag.spv");
 const SPV_NIS_SDR: &[u8] = include_bytes!("shaders/nis_sharpen_sdr.comp.spv");
@@ -236,6 +244,11 @@ pub struct InternalShaders {
     depth_steps_frag: vk::ShaderModule,
     depth_floats_frag: vk::ShaderModule,
     depth_pipelines: Mutex<HashMap<(vk::Format, bool), vk::Pipeline>>,
+    extract_ring: DescriptorRing,
+    extract_layout: vk::PipelineLayout,
+    extract_frag: vk::ShaderModule,
+    extract_d32: Option<vk::Pipeline>,
+    extract_d32s8: Option<vk::Pipeline>,
 }
 
 unsafe impl Send for InternalShaders {}
@@ -409,6 +422,13 @@ impl Drop for InternalShaders {
             raw.destroy_pipeline_layout(self.depth_layout, None);
             raw.destroy_descriptor_pool(self.depth_ring.pool, None);
             raw.destroy_descriptor_set_layout(self.depth_ring.set_layout, None);
+            for pipe in [self.extract_d32, self.extract_d32s8].into_iter().flatten() {
+                raw.destroy_pipeline(pipe, None);
+            }
+            raw.destroy_shader_module(self.extract_frag, None);
+            raw.destroy_pipeline_layout(self.extract_layout, None);
+            raw.destroy_descriptor_pool(self.extract_ring.pool, None);
+            raw.destroy_descriptor_set_layout(self.extract_ring.set_layout, None);
             raw.destroy_sampler(self.linear_sampler, None);
         }
     }
