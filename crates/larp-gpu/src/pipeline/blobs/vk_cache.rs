@@ -9,7 +9,7 @@ pub(super) const VK_CACHE_FILE: &str = "vk-pipeline-cache.bin";
 pub(super) const VK_WARMED_FILE: &str = "vk-warmed-names.txt";
 #[cfg(target_os = "linux")]
 // Outermost suffix first; stripped repeatedly until none matches.
-const MODE_SUFFIXES: [&str; 3] = ["-descbuf", "-maint8", "-drv"];
+const MODE_SUFFIXES: [&str; 4] = ["-descbuf", "-maint8", "-drv", "-pbin"];
 #[cfg(target_os = "linux")]
 pub(super) static LINUX_WARMED: OnceLock<RwLock<WarmedNames>> = OnceLock::new();
 #[cfg(target_os = "linux")]
@@ -181,7 +181,7 @@ pub(super) fn vk_cache_file_matches(path: &Path, uuid_hex: Option<&str>) -> bool
 
 #[cfg(target_os = "linux")]
 pub(super) fn vk_cache_valid_for(dir: &Path, uuid_hex: Option<&str>) -> bool {
-    if uuid_hex.is_some_and(|u| u.ends_with("-drv")) {
+    if uuid_hex.is_some_and(|u| u.ends_with("-drv") || u.ends_with("-pbin")) {
         return true;
     }
     let primary = vk_cache_path(dir, uuid_hex);

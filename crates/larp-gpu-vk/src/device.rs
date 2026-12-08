@@ -15,10 +15,16 @@ use super::instance::VkInstance;
 mod accessors;
 mod creation;
 mod helpers;
+pub(crate) mod pipeline_binary;
 #[cfg(test)]
 mod tests;
 
 use helpers::*;
+use pipeline_binary::{
+    DevicePipelineBinaryInternalCacheControlKHR, KHR_PIPELINE_BINARY_NAME,
+    PhysicalDevicePipelineBinaryFeaturesKHR, PhysicalDevicePipelineBinaryPropertiesKHR,
+    PipelineBinaryCaps, PipelineBinaryDevice,
+};
 
 const KHR_MAINTENANCE8_NAME: &CStr = c"VK_KHR_maintenance8";
 const STYPE_MAINTENANCE8_FEATURES_KHR: vk::StructureType = vk::StructureType::from_raw(1000574000);
@@ -233,6 +239,7 @@ pub struct VkDevice {
     pub max_sampler_descriptors: u32,
     pub max_update_after_bind_descriptors_in_all_pools: u32,
     pub desc_buffer: Option<DescBufferCaps>,
+    pub(crate) pipeline_binary: Option<PipelineBinaryDevice>,
     pub fences: HandleTable<vk::Semaphore>,
     pub diag: BreadcrumbTracker,
     pub busy_tracker: GpuBusyTracker,

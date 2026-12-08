@@ -129,6 +129,31 @@ pub(super) fn parse_maint8_env(val: Option<&str>) -> bool {
     parse_default_on_env(val)
 }
 
+pub(super) fn parse_pipeline_binary_env(val: Option<&str>) -> bool {
+    parse_default_on_env(val)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PipelineBinaryPlan {
+    pub enable: bool,
+    pub disable_internal_cache: bool,
+}
+
+// disableInternalCache may only be set when the driver reports internal cache control (VUID 09602).
+pub(super) fn pipeline_binary_decision(
+    env_on: bool,
+    has_ext: bool,
+    has_feature: bool,
+    maint5_enabled: bool,
+    caps: PipelineBinaryCaps,
+) -> PipelineBinaryPlan {
+    let enable = env_on && has_ext && has_feature && maint5_enabled && !caps.prefers_internal_cache;
+    PipelineBinaryPlan {
+        enable,
+        disable_internal_cache: enable && caps.internal_cache_control,
+    }
+}
+
 // Both the EDS3 bit and VK_EXT_depth_clip_enable's depth_clip_enable are required (vkCmdSetDepthClipEnableEXT-09423).
 pub(crate) fn eds3_caps(
     ext: bool,

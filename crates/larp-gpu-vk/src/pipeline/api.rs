@@ -24,14 +24,16 @@ impl PipelineManager {
         let gl_disk = std::env::var("__GL_SHADER_DISK_CACHE").ok();
         let mesa_cache_disable = std::env::var("MESA_SHADER_CACHE_DISABLE").ok();
         let driver_id = device.instance.driver_id;
+        let pipeline_binary = device.pipeline_binary.is_some();
         let in_memory = in_memory_cache_policy(
             larp_env.as_deref(),
             driver_id,
             gl_disk.as_deref(),
             mesa_cache_disable.as_deref(),
-        );
+        ) && !pipeline_binary;
         tracing::info!(
             in_memory,
+            pipeline_binary,
             ?driver_id,
             nvidia_proprietary = device.instance.is_nvidia_proprietary,
             radv = (driver_id == vk::DriverId::MESA_RADV),
@@ -57,9 +59,11 @@ impl PipelineManager {
         let pipelines = Arc::new(HandleTable::new());
         let stats = Arc::new(PipelineStats::default());
         let retired_lto = Arc::new(lto::RetiredLtoQueue::new());
+        let binary_store = Arc::new(OnceLock::new());
         let lto = if device.gpl_lto {
             lto::LtoWorker::start(
                 Arc::clone(&device),
+                Arc::clone(&binary_store),
                 Arc::clone(&pipelines),
                 Arc::clone(&stats),
                 Arc::clone(&retired_lto),
@@ -85,6 +89,7 @@ impl PipelineManager {
             lto,
             retired_lto,
             smi: smi::SmiCache::new(),
+            binary_store,
             debug_names: RwLock::new(FxHashMap::default()),
             cmd_sigs: HandleTable::new(),
             compute_libs: SingleFlightCache::new(),
@@ -247,7 +252,12 @@ impl PipelineManager {
             layout_raw: layout.as_raw(),
         };
         let shared = self.compute_libs.get_or_try_init(key, || {
-            let smi = self.smi_compute_lookup(&desc.cs);
+            // Binary keys hash real shader code, so SMI identifier-only stages are skipped.
+            let smi = if self.device.pipeline_binary.is_some() {
+                None
+            } else {
+                self.smi_compute_lookup(&desc.cs)
+            };
             let (module, wg_x) = match smi {
                 Some((_, wg_x)) => (vk::ShaderModule::null(), wg_x),
                 None => create_shader_module_with_wg_x(&self.device, &desc.cs)?,
@@ -274,19 +284,11 @@ impl PipelineManager {
                 stage = stage.push_next(info);
             }
 
-            let create_info = [vk::ComputePipelineCreateInfo::default()
+            let create_info = vk::ComputePipelineCreateInfo::default()
                 .flags(self.create_flags())
                 .stage(stage)
-                .layout(layout)];
-            let res = {
-                let _slot = acquire_compute_compile_slot();
-                let (_cache_guard, cache) = self.current_cache();
-                unsafe {
-                    self.device
-                        .raw
-                        .create_compute_pipelines(cache, &create_info, None)
-                }
-            };
+                .layout(layout);
+            let res = self.create_compute_binary("create compute pipeline", &create_info);
             if module != vk::ShaderModule::null() {
                 unsafe {
                     self.device.raw.destroy_shader_module(module, None);
@@ -297,17 +299,13 @@ impl PipelineManager {
                     Ok(_) => {
                         self.stats.smi_probe_hits.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err((_, vk::Result::PIPELINE_COMPILE_REQUIRED)) => {
+                    Err(e) if e.is_compile_required() => {
                         self.stats.smi_probe_misses.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(_) => {}
                 }
             }
-            let vk_pipeline = res
-                .map_err(|(_, e)| vk_err("create compute pipeline", e))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| BackendError::Other("empty compute pipeline result".into()))?;
+            let vk_pipeline = res?;
             self.mark_dirty();
             Ok(Arc::new(GplLib::new(
                 Arc::clone(&self.device),
@@ -397,13 +395,40 @@ impl PipelineManager {
             &self.device.instance.pipeline_cache_uuid,
             CacheMode::of(&self.device),
         );
-        if !self.in_memory_cache {
+        if self.device.pipeline_binary.is_some() {
+            key.push_str("-pbin");
+        } else if !self.in_memory_cache {
             key.push_str("-drv");
         }
         key
     }
 
     pub fn pipeline_cache_set_dir(&self, dir: &Path) {
+        if let Some(pb) = self.device.pipeline_binary.as_ref()
+            && self.binary_store.get().is_none()
+        {
+            match PipelineBinaryStore::open(dir, pb) {
+                Ok(store) => {
+                    if self.binary_store.set(store).is_ok()
+                        && let Some(opened) = self.binary_store.get()
+                    {
+                        tracing::info!(
+                            dir = %opened.root().display(),
+                            compressed = pb.caps.compressed_data,
+                            internal_cache_disabled = pb.internal_cache_disabled,
+                            "opened Vulkan pipeline binary store"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        error = %e,
+                        "failed to open Vulkan pipeline binary store; compiling without capture"
+                    );
+                }
+            }
+        }
         if !self.in_memory_cache {
             return;
         }

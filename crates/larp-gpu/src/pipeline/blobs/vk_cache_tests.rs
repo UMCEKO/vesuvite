@@ -316,6 +316,32 @@ fn drv_uuid_matches_the_cache_header_after_stripping() {
 }
 
 #[test]
+fn pbin_uuid_is_valid_without_any_cache_file() {
+    let dir = test_dir("pbin-valid");
+    assert!(vk_cache_valid_for(&dir, Some(&format!("{UUID}-pbin"))));
+    assert!(vk_cache_valid_for(&dir, Some(&format!("{UUID}-maint8-descbuf-pbin"))));
+    assert!(!vk_cache_valid_for(&dir, Some(UUID)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pbin_warmed_path_and_suffix_stripping() {
+    let dir = test_dir("pbin-path");
+    assert_ne!(
+        vk_warmed_path(&dir, Some(UUID)),
+        vk_warmed_path(&dir, Some(&format!("{UUID}-pbin")))
+    );
+    assert_ne!(
+        vk_warmed_path(&dir, Some(&format!("{UUID}-drv"))),
+        vk_warmed_path(&dir, Some(&format!("{UUID}-pbin")))
+    );
+    assert_eq!(strip_mode_suffixes("abc-pbin"), "abc");
+    assert_eq!(strip_mode_suffixes("abc-maint8-descbuf-pbin"), "abc");
+    assert_eq!(strip_mode_suffixes("abc-pbin-maint8"), "abc");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn linux_probe_is_unsupported_and_skips_the_closure_without_a_backend() {
     let called = Cell::new(false);
     let probe = linux_probe(|| {

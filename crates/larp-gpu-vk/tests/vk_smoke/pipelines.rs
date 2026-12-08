@@ -1,10 +1,15 @@
 use super::*;
 
 fn skip_driver_managed_cache(uuid_hex: &str, dir: &std::path::Path) -> bool {
-    if !uuid_hex.ends_with("-drv") {
+    if uuid_hex.ends_with("-pbin") {
+        eprintln!(
+            "skip: binary store (run with LARP_VK_PIPELINE_BINARY=0 LARP_VK_PIPELINE_CACHE=1)"
+        );
+    } else if uuid_hex.ends_with("-drv") {
+        eprintln!("skip: driver-managed cache (run with LARP_VK_PIPELINE_CACHE=1)");
+    } else {
         return false;
     }
-    eprintln!("skip: driver-managed cache (run with LARP_VK_PIPELINE_CACHE=1)");
     let _ = std::fs::remove_dir_all(dir);
     true
 }
@@ -15,6 +20,7 @@ fn probe_child(phase: &str, dir: &std::path::Path, envs: &[(&str, &str)]) -> Str
     std::fs::create_dir_all(&mesa).expect("create mesa dir");
     let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
         .args(["--exact", "pipelines::vk_probe_child", "--ignored", "--nocapture", "--test-threads=1"])
+        .env_remove("LARP_VK_PIPELINE_BINARY")
         .env_remove("LARP_VK_PIPELINE_CACHE")
         .env_remove("__GL_SHADER_DISK_CACHE")
         .env("LARP_VK_SMOKE_CHILD", "1")
@@ -114,11 +120,23 @@ fn vk_probe_nvidia_glcache_and_vk_cache_matrix() {
         return;
     }
     let rows = vec![
-        ("glcache", vec![("__GL_SHADER_DISK_CACHE", "1")], "hit"),
-        ("vkcache", vec![("__GL_SHADER_DISK_CACHE", "0")], "hit"),
+        (
+            "glcache",
+            vec![("__GL_SHADER_DISK_CACHE", "1"), ("LARP_VK_PIPELINE_BINARY", "0")],
+            "hit",
+        ),
+        (
+            "vkcache",
+            vec![("__GL_SHADER_DISK_CACHE", "0"), ("LARP_VK_PIPELINE_BINARY", "0")],
+            "hit",
+        ),
         (
             "neither",
-            vec![("__GL_SHADER_DISK_CACHE", "0"), ("LARP_VK_PIPELINE_CACHE", "0")],
+            vec![
+                ("__GL_SHADER_DISK_CACHE", "0"),
+                ("LARP_VK_PIPELINE_CACHE", "0"),
+                ("LARP_VK_PIPELINE_BINARY", "0"),
+            ],
             "miss",
         ),
     ];

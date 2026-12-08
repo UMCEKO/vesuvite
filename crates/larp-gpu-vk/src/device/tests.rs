@@ -1,9 +1,20 @@
+use std::ffi::c_void;
+
 use ash::vk;
 
+use super::pipeline_binary::{
+    CAPTURE_DATA_BIT_KHR, KHR_PIPELINE_BINARY_NAME, PfnGetPipelineKeyKHR,
+    PhysicalDevicePipelineBinaryPropertiesKHR, PipelineBinaryCaps, PipelineBinaryCreateInfoKHR,
+    PipelineBinaryDataInfoKHR, PipelineBinaryDevice, PipelineBinaryFns,
+    PipelineBinaryHandlesInfoKHR, PipelineBinaryKHR, PipelineBinaryKeyKHR, PipelineCreateInfoKHR,
+    RESULT_ERROR_NOT_ENOUGH_SPACE_KHR, RESULT_PIPELINE_BINARY_MISSING_KHR,
+    ReleaseCapturedPipelineDataInfoKHR, describe_result, hex_lower, query_global_key,
+};
 use super::{
-    DescSizes, Eds3Caps, allow_dedicated_copy_queue, desc_buffer_status, desc_sizes_from_props,
-    eds3_caps, gpl_lto_enabled, min_nonzero_limit, non_uab_view_limits, parse_default_on_env,
-    parse_desc_buffer_env, parse_maint8_env, pick_copy_queue, smi_enabled,
+    DescSizes, Eds3Caps, PipelineBinaryPlan, allow_dedicated_copy_queue, desc_buffer_status,
+    desc_sizes_from_props, eds3_caps, gpl_lto_enabled, min_nonzero_limit, non_uab_view_limits,
+    parse_default_on_env, parse_desc_buffer_env, parse_maint8_env, parse_pipeline_binary_env,
+    pick_copy_queue, pipeline_binary_decision, smi_enabled,
 };
 
 fn eds3_feats(
@@ -258,4 +269,200 @@ fn copy_queue_prefers_pure_transfer_and_gates_off_amd_and_env() {
     assert!(allow_dedicated_copy_queue(false, None));
     assert!(!allow_dedicated_copy_queue(true, None));
     assert!(!allow_dedicated_copy_queue(false, Some("no")));
+}
+
+#[test]
+fn pipeline_binary_env_defaults_on() {
+    for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE")] {
+        assert!(parse_pipeline_binary_env(on), "{on:?}");
+    }
+    for off in [Some("0"), Some("false"), Some("OFF"), Some(" no ")] {
+        assert!(!parse_pipeline_binary_env(off), "{off:?}");
+    }
+}
+
+fn pb_caps(internal_cache_control: bool, prefers_internal_cache: bool) -> PipelineBinaryCaps {
+    PipelineBinaryCaps {
+        internal_cache: true,
+        internal_cache_control,
+        prefers_internal_cache,
+        precompiled_internal_cache: false,
+        compressed_data: false,
+    }
+}
+
+#[test]
+fn pipeline_binary_decision_truth_table() {
+    let ready = pb_caps(true, false);
+    let full = PipelineBinaryPlan { enable: true, disable_internal_cache: true };
+    let off = PipelineBinaryPlan::default();
+    assert_eq!(pipeline_binary_decision(true, true, true, true, ready), full);
+    for (env, ext, feature, maint5) in [
+        (false, true, true, true),
+        (true, false, true, true),
+        (true, true, false, true),
+        (true, true, true, false),
+    ] {
+        assert_eq!(
+            pipeline_binary_decision(env, ext, feature, maint5, ready),
+            off,
+            "env={env} ext={ext} feature={feature} maint5={maint5}"
+        );
+    }
+    assert_eq!(pipeline_binary_decision(true, true, true, true, pb_caps(true, true)), off);
+    assert_eq!(pipeline_binary_decision(true, true, true, true, pb_caps(false, true)), off);
+    assert_eq!(
+        pipeline_binary_decision(true, true, true, true, pb_caps(false, false)),
+        PipelineBinaryPlan { enable: true, disable_internal_cache: false }
+    );
+    for bits in 0u8..64 {
+        let b = |i: u8| bits & (1 << i) != 0;
+        let caps = pb_caps(b(4), b(5));
+        let plan = pipeline_binary_decision(b(0), b(1), b(2), b(3), caps);
+        assert_eq!(plan.enable, b(0) && b(1) && b(2) && b(3) && !b(5), "bits={bits:#08b}");
+        assert!(
+            !plan.disable_internal_cache || (plan.enable && caps.internal_cache_control),
+            "VUID 09602 violated for bits={bits:#08b}"
+        );
+    }
+}
+
+#[test]
+fn pipeline_binary_caps_map_every_property() {
+    let mut props = PhysicalDevicePipelineBinaryPropertiesKHR::default();
+    assert_eq!(PipelineBinaryCaps::from_props(&props), PipelineBinaryCaps::default());
+    props.pipeline_binary_internal_cache = vk::TRUE;
+    props.pipeline_binary_internal_cache_control = vk::TRUE;
+    props.pipeline_binary_prefers_internal_cache = vk::TRUE;
+    props.pipeline_binary_precompiled_internal_cache = vk::TRUE;
+    props.pipeline_binary_compressed_data = vk::TRUE;
+    assert_eq!(
+        PipelineBinaryCaps::from_props(&props),
+        PipelineBinaryCaps {
+            internal_cache: true,
+            internal_cache_control: true,
+            prefers_internal_cache: true,
+            precompiled_internal_cache: true,
+            compressed_data: true,
+        }
+    );
+}
+
+unsafe extern "system" fn stub_create(
+    _: vk::Device,
+    _: *const PipelineBinaryCreateInfoKHR,
+    _: *const c_void,
+    _: *mut PipelineBinaryHandlesInfoKHR,
+) -> vk::Result {
+    vk::Result::ERROR_UNKNOWN
+}
+
+unsafe extern "system" fn stub_destroy(_: vk::Device, _: PipelineBinaryKHR, _: *const c_void) {}
+
+unsafe extern "system" fn stub_data(
+    _: vk::Device,
+    _: *const PipelineBinaryDataInfoKHR,
+    _: *mut PipelineBinaryKeyKHR,
+    _: *mut usize,
+    _: *mut c_void,
+) -> vk::Result {
+    vk::Result::ERROR_UNKNOWN
+}
+
+unsafe extern "system" fn stub_release(
+    _: vk::Device,
+    _: *const ReleaseCapturedPipelineDataInfoKHR,
+    _: *const c_void,
+) -> vk::Result {
+    vk::Result::SUCCESS
+}
+
+unsafe extern "system" fn stub_key_global(
+    _: vk::Device,
+    info: *const PipelineCreateInfoKHR,
+    key: *mut PipelineBinaryKeyKHR,
+) -> vk::Result {
+    if !info.is_null() {
+        return vk::Result::ERROR_UNKNOWN;
+    }
+    let mut bytes = [0u8; 32];
+    bytes[..4].copy_from_slice(&[0xde, 0xad, 0x0b, 0x01]);
+    unsafe {
+        (*key).key_size = 4;
+        (*key).key = bytes;
+    }
+    vk::Result::SUCCESS
+}
+
+unsafe extern "system" fn stub_key_empty(
+    _: vk::Device,
+    _: *const PipelineCreateInfoKHR,
+    _: *mut PipelineBinaryKeyKHR,
+) -> vk::Result {
+    vk::Result::SUCCESS
+}
+
+unsafe extern "system" fn stub_key_oversize(
+    _: vk::Device,
+    _: *const PipelineCreateInfoKHR,
+    key: *mut PipelineBinaryKeyKHR,
+) -> vk::Result {
+    unsafe { (*key).key_size = 33 };
+    vk::Result::SUCCESS
+}
+
+unsafe extern "system" fn stub_key_fail(
+    _: vk::Device,
+    _: *const PipelineCreateInfoKHR,
+    key: *mut PipelineBinaryKeyKHR,
+) -> vk::Result {
+    unsafe { (*key).key_size = 8 };
+    vk::Result::ERROR_OUT_OF_HOST_MEMORY
+}
+
+fn stub_fns(get_pipeline_key: PfnGetPipelineKeyKHR) -> PipelineBinaryFns {
+    PipelineBinaryFns {
+        create_pipeline_binaries: stub_create,
+        destroy_pipeline_binary: stub_destroy,
+        get_pipeline_key,
+        get_pipeline_binary_data: stub_data,
+        release_captured_pipeline_data: stub_release,
+    }
+}
+
+#[test]
+fn global_key_query_validates_size_and_formats_hex() {
+    let dev = vk::Device::null();
+    let fns = stub_fns(stub_key_global);
+    let (global_key, global_key_size) = query_global_key(&fns, dev).expect("global key");
+    assert_eq!(global_key_size, 4);
+    let pb = PipelineBinaryDevice {
+        fns,
+        caps: PipelineBinaryCaps::default(),
+        global_key,
+        global_key_size,
+        internal_cache_disabled: true,
+    };
+    assert_eq!(pb.global_key_bytes(), &[0xde, 0xad, 0x0b, 0x01]);
+    assert_eq!(pb.global_key_hex(), "dead0b01");
+    assert_eq!(hex_lower(&[0x00, 0x0f, 0xf0, 0xff]), "000ff0ff");
+    assert_eq!(hex_lower(&[]), "");
+    assert!(query_global_key(&stub_fns(stub_key_empty), dev).is_none());
+    assert!(query_global_key(&stub_fns(stub_key_oversize), dev).is_none());
+    assert!(query_global_key(&stub_fns(stub_key_fail), dev).is_none());
+}
+
+#[test]
+fn pipeline_binary_result_codes_and_handles() {
+    assert_eq!(RESULT_PIPELINE_BINARY_MISSING_KHR.as_raw(), 1_000_483_000);
+    assert_eq!(RESULT_ERROR_NOT_ENOUGH_SPACE_KHR.as_raw(), -1_000_483_000);
+    assert_eq!(
+        describe_result(RESULT_PIPELINE_BINARY_MISSING_KHR),
+        "PIPELINE_BINARY_MISSING_KHR"
+    );
+    assert_eq!(describe_result(RESULT_ERROR_NOT_ENOUGH_SPACE_KHR), "ERROR_NOT_ENOUGH_SPACE_KHR");
+    assert_eq!(describe_result(vk::Result::SUCCESS), "SUCCESS");
+    assert_eq!(PipelineBinaryKHR::NULL, PipelineBinaryKHR::default());
+    assert_eq!(CAPTURE_DATA_BIT_KHR, 1 << 31);
+    assert_eq!(KHR_PIPELINE_BINARY_NAME.to_bytes(), b"VK_KHR_pipeline_binary");
 }
