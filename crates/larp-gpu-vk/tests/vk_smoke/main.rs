@@ -4,17 +4,16 @@ use std::sync::Arc;
 
 use larp_gpu_abi::{
     AccelStructBuildFlags, AccelStructInputs, AccelStructLevel, BarrierAccess, BarrierLayout,
-    BarrierSync, BlendDesc, BufferBarrier, BufferSrvDesc, BufferUavDesc, CbvDesc, CmdListHandle,
-    ComponentMapping, ComputePipelineDesc, CopyBufferRegion, DepthStencilDesc, DepthStencilDesc1,
-    DepthStencilOpDesc,
-    DescHeapKind, DsvDesc, DxgiFormat, GraphicsPipelineDesc, HostBackend, ImageSrvDesc,
-    ImageUavDesc, IndexBufferView, IndexStripCut, IndirectKind, LegacyBarrier, MemoryKind,
-    MemoryPool,
-    PlacedSubresourceFootprint, PresentStatus, PrimitiveTopology, PrimitiveTopologyType, QueryKind,
-    QueueKind, RasterizerDesc, Rect, ResourceDesc, ResourceState, RtFormatArray,
-    RtTriangleGeometry, RtvDesc, SampleDesc, SamplerDesc, ShaderBytecode, ShaderStage,
-    ShaderTarget, SparseBindOp, StageBindingSchema, StaticSamplerDesc, TextureBarrier,
-    TextureCopyLocation, VertexBufferView, Viewport,
+    BarrierSync, BlendDesc, Box3d, BufferBarrier, BufferId, BufferSrvDesc, BufferUavDesc, CbvDesc,
+    CmdListHandle, ComponentMapping, ComputePipelineDesc, CopyBufferRegion,
+    DepthStencilDesc, DepthStencilDesc1, DepthStencilOpDesc, DescHeapKind, DsvDesc, DxgiFormat,
+    GlobalBarrier, GraphicsPipelineDesc, HostBackend, ImageSrvDesc, ImageUavDesc, IndexBufferView,
+    IndexStripCut, IndirectKind, LegacyBarrier, MemoryKind, MemoryPool, PlacedSubresourceFootprint,
+    PresentStatus, PrimitiveTopology, PrimitiveTopologyType, QueryKind, QueueKind, RasterizerDesc,
+    Rect, ResourceDesc, ResourceState, RtFormatArray, RtInstanceDesc, RtTriangleGeometry, RtvDesc,
+    SampleDesc, SamplerDesc, ShaderBytecode, ShaderStage, ShaderTarget, SparseBindOp,
+    StageBindingSchema, StaticSamplerDesc, TextureBarrier, TextureCopyLocation, VertexBufferView,
+    Viewport,
 };
 use larp_gpu_vk::VulkanBackend;
 use larp_gpu_vk::cmd::CmdManager;
@@ -31,6 +30,7 @@ use larp_gpu_vk::timing::TimingManager;
 
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
 const DIM_TEXTURE2D: u32 = 3;
+const DIM_TEXTURE3D: u32 = 4;
 const FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
 const FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
 const FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
@@ -39,6 +39,48 @@ const SPARSE_TILE_BYTES: u64 = 64 << 10;
 fn create_backend() -> VulkanBackend {
     VulkanBackend::new(WindowSurfaceDesc::Headless)
         .expect("failed to initialize headless VulkanBackend")
+}
+
+fn shared_backend() -> &'static VulkanBackend {
+    static BACKEND: std::sync::OnceLock<VulkanBackend> = std::sync::OnceLock::new();
+    BACKEND.get_or_init(create_backend)
+}
+
+fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    bytes
+}
+
+fn validate_spirv_bytes(bytes: &[u8], label: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const SPIRV_VAL: &str = "/usr/bin/spirv-val";
+    if !std::path::Path::new(SPIRV_VAL).exists() {
+        return;
+    }
+    let mut child = Command::new(SPIRV_VAL)
+        .args(["--target-env", "vulkan1.3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn spirv-val");
+    child
+        .stdin
+        .take()
+        .expect("spirv-val stdin")
+        .write_all(bytes)
+        .expect("write spirv to spirv-val");
+    let out = child.wait_with_output().expect("wait for spirv-val");
+    assert!(
+        out.status.success(),
+        "spirv-val rejected {label}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn submit_and_wait(backend: &VulkanBackend, queue: QueueKind, cmd: CmdListHandle) {
@@ -66,6 +108,10 @@ mod retile;
 mod lane_pairs;
 mod stall_guard_lds;
 mod title_zero_copy;
+mod subgroups;
+mod ray_query;
+mod mesh_bda;
+mod multipass_barriers;
 
 fn minimal_frag_spv() -> Vec<u8> {
     let words: &[u32] = &[
