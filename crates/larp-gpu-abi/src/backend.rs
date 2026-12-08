@@ -162,6 +162,19 @@ pub struct CopyBufferRegion {
     pub size: u64,
 }
 
+// One element of a batched acceleration-structure build. The backend orders elements that share a
+// handle (it splits the device call and inserts a barrier); the caller must keep the dst, src and
+// scratch MEMORY of distinct handles disjoint within one call, and must not batch a top-level
+// build together with a bottom-level build it references.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccelStructBuild<'a> {
+    pub dst: AccelStructHandle,
+    pub src: Option<AccelStructHandle>,
+    pub inputs: &'a AccelStructInputs,
+    pub flags: u32,
+    pub scratch_va: u64,
+}
+
 pub trait HostBackend: Send + Sync + 'static {
     fn capabilities(&self) -> DeviceCapabilities;
     fn format_supports_rt_uav(&self, format: DxgiFormat) -> bool;
@@ -695,6 +708,19 @@ pub trait HostBackend: Send + Sync + 'static {
         cmd: CmdListHandle,
         accel: AccelStructHandle,
         kind: RtPostbuildInfoKind,
+        dst: BufferId,
+        dst_offset: u64,
+    );
+    // Records `builds` with one device build call per handle-independent run (credit: lobomfz/PengVIn #1322, dawgs0n).
+    fn cmd_build_accel_structs(&self, cmd: CmdListHandle, builds: &[AccelStructBuild<'_>]);
+    // Writes the compacted size of `accels[i]` as a little-endian u64 at `dst_offset + 8 * i`, with one
+    // barrier before and one after, and one query reset, property write and result copy per contiguous
+    // run of valid entries (split further only at the query ring end). Slots whose structure is unknown,
+    // unbuilt or not built with ALLOW_COMPACTION are left untouched.
+    fn cmd_write_accel_struct_compacted_sizes(
+        &self,
+        cmd: CmdListHandle,
+        accels: &[AccelStructHandle],
         dst: BufferId,
         dst_offset: u64,
     );

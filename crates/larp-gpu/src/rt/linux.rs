@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use larp_gpu_abi::{
-    AccelStructBuildFlags, AccelStructCopyMode, AccelStructHandle, AccelStructInputs, AccelStructLevel,
+    AccelStructBuild, AccelStructBuildFlags, AccelStructCopyMode, AccelStructHandle, AccelStructInputs, AccelStructLevel,
     BarrierAccess, BarrierSync, BufferId, CmdListHandle, DescHeapHandle, DxgiFormat, GlobalBarrier, MemoryKind,
     MemoryPool, QueueKind, RtInstancesPassDesc, RtTriangleGeometry, RtTrianglesPassDesc,
 };
@@ -226,6 +226,18 @@ struct PostBuild {
 
 unsafe impl Send for PostBuild {}
 unsafe impl Sync for PostBuild {}
+
+impl PostBuild {
+    fn zeroed(backend: &dyn larp_gpu_abi::HostBackend, slots: u64) -> Option<Arc<Self>> {
+        let buf = backend.create_buffer(MemoryKind::ReadBack, MemoryPool::RayTracing, 8 * slots, false, false).ok()?;
+        let Some(ptr) = backend.buffer_mapped_ptr(buf) else {
+            backend.destroy_buffer(buf);
+            return None;
+        };
+        unsafe { std::ptr::write_bytes(ptr, 0, (8 * slots) as usize) };
+        Some(Arc::new(Self { buf, data: ptr.cast() }))
+    }
+}
 
 impl Drop for PostBuild {
     fn drop(&mut self) {
