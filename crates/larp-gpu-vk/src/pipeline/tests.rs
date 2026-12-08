@@ -1,9 +1,10 @@
 use ash::vk;
 
 use super::{
-    CacheMode, FxHashMap, PipelineId, desc_create_flags_for, load_initial_pipeline_cache,
-    make_pipeline_id, pipeline_cache_key, pipeline_cache_path, pipeline_id_parts,
-    should_skip_cache_shrink, vk_cache_header_valid,
+    CacheMode, CompileScope, FxHashMap, PipelineId, SingleFlightCache, create_flags_for,
+    desc_create_flags_for, in_memory_cache_policy, load_initial_pipeline_cache, make_pipeline_id,
+    pipeline_cache_key, pipeline_cache_path, pipeline_id_parts, should_mark_dirty,
+    should_skip_cache_shrink, vk_cache_header_valid, vk_err,
 };
 
 const MODE_PLAIN: CacheMode = CacheMode {
@@ -204,4 +205,90 @@ fn pipeline_cache_descbuf_isolates_path_and_refuses_legacy_fallback() {
     assert_eq!(loaded.as_deref(), Some(blob.as_slice()));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_memory_cache_policy_truth_table() {
+    assert!(in_memory_cache_policy(Some("1"), true, Some("1")));
+    assert!(in_memory_cache_policy(Some(" 1 "), true, None));
+    assert!(!in_memory_cache_policy(Some("0"), false, None));
+    assert!(!in_memory_cache_policy(Some(" 0 "), false, Some("0")));
+    assert!(!in_memory_cache_policy(None, true, None));
+    assert!(!in_memory_cache_policy(None, true, Some("1")));
+    assert!(in_memory_cache_policy(None, true, Some(" 0 ")));
+    assert!(in_memory_cache_policy(None, false, None));
+    assert!(in_memory_cache_policy(None, false, Some("1")));
+    assert!(in_memory_cache_policy(None, false, Some("0")));
+    assert!(!in_memory_cache_policy(Some("yes"), true, None));
+    assert!(in_memory_cache_policy(Some("yes"), false, None));
+}
+
+#[test]
+fn create_flags_for_combines_descbuf_and_compile_probe() {
+    assert_eq!(create_flags_for(false, false), vk::PipelineCreateFlags::empty());
+    assert_eq!(
+        create_flags_for(true, false),
+        vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+    );
+    assert_eq!(
+        create_flags_for(false, true),
+        vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+    );
+    assert_eq!(
+        create_flags_for(true, true),
+        vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+            | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+    );
+}
+
+#[test]
+fn should_mark_dirty_gates_on_in_memory_scope_and_probe() {
+    for scope in [
+        CompileScope::Default,
+        CompileScope::Foreground,
+        CompileScope::Prewarm,
+    ] {
+        assert!(!should_mark_dirty(false, scope, false));
+        assert!(!should_mark_dirty(false, scope, true));
+        assert!(!should_mark_dirty(true, scope, true));
+    }
+    assert!(!should_mark_dirty(true, CompileScope::Prewarm, false));
+    assert!(should_mark_dirty(true, CompileScope::Default, false));
+    assert!(should_mark_dirty(true, CompileScope::Foreground, false));
+}
+
+#[test]
+fn single_flight_probe_miss_does_not_poison_subsequent_compile() {
+    let cache: SingleFlightCache<u64, u32> = SingleFlightCache::new();
+    let miss = cache.get_or_try_init(7, || {
+        Err(vk_err(
+            "create compute pipeline",
+            vk::Result::PIPELINE_COMPILE_REQUIRED,
+        ))
+    });
+    assert!(miss.expect_err("probe miss").is_compile_required());
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.get_or_try_init(7, || Ok::<u32, ()>(42)), Ok(42));
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn probe_miss_latches_only_compile_required_until_reset() {
+    use super::{PROBE, ProbeState, note_probe_error, probe_active, probe_missed};
+    use larp_gpu_abi::BackendError;
+
+    PROBE.with(|p| p.set(ProbeState::Active));
+    assert!(probe_active());
+    assert!(!probe_missed());
+    note_probe_error(&BackendError::Other("non-compile failure".into()));
+    assert!(!probe_missed());
+    note_probe_error(&vk_err(
+        "warm graphics pipeline",
+        vk::Result::PIPELINE_COMPILE_REQUIRED,
+    ));
+    assert!(probe_active());
+    assert!(probe_missed());
+    PROBE.with(|p| p.set(ProbeState::Off));
+    assert!(!probe_active());
+    assert!(!probe_missed());
 }

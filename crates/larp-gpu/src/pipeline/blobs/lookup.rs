@@ -130,8 +130,19 @@ pub(crate) fn pipeline(
     let began = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create()?
+        match create() {
+            Ok(pso) => pso,
+            Err(e) => {
+                if super::vk_cache::linux_probing() && e.is_compile_required() {
+                    WARMING.set((WARMING.get().0, true));
+                }
+                return Err(e);
+            }
+        }
     };
+    if super::vk_cache::linux_probing() {
+        return Ok(pso);
+    }
     let elapsed = began.elapsed();
     if elapsed.as_secs() >= 5 {
         tracing::info!(ms = elapsed.as_millis() as u64, shader = %label_now(), "pipeline blobs: slow compile");

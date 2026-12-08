@@ -5,7 +5,16 @@ use std::sync::TryLockError;
 
 impl PipelineManager {
     pub fn new(device: Arc<VkDevice>, descriptors: Arc<DescriptorManager>) -> BackendResult<Self> {
-        let vk_cache = if use_in_memory_pipeline_cache() {
+        let larp_env = std::env::var("LARP_VK_PIPELINE_CACHE").ok();
+        let gl_disk = std::env::var("__GL_SHADER_DISK_CACHE").ok();
+        let nvidia_proprietary = device.instance.is_nvidia_proprietary;
+        let in_memory = in_memory_cache_policy(
+            larp_env.as_deref(),
+            nvidia_proprietary,
+            gl_disk.as_deref(),
+        );
+        tracing::info!(in_memory, nvidia_proprietary, "Vulkan pipeline cache policy");
+        let vk_cache = if in_memory {
             let cache_info = vk::PipelineCacheCreateInfo::default();
             let raw = unsafe {
                 device
@@ -26,6 +35,7 @@ impl PipelineManager {
         Ok(Self {
             device,
             descriptors,
+            in_memory_cache: in_memory,
             cache,
             private,
             cache_path: Mutex::new(None),
@@ -46,8 +56,8 @@ impl PipelineManager {
     }
 
     pub(super) fn current_cache(&self) -> (VkCacheLease<'_>, vk::PipelineCache) {
-        // Prewarm uses a private cache and never waits on the async disk load; main_cache waits.
-        if current_compile_scope() == CompileScope::Prewarm && use_in_memory_pipeline_cache() {
+        // Prewarm compiles use a private cache; probes always check the disk-loaded main cache.
+        if current_compile_scope() == CompileScope::Prewarm && self.in_memory_cache && !probe_active() {
             let (lease, raw) = self.private.lease_private();
             return (lease, raw.unwrap_or_else(vk::PipelineCache::null));
         }
@@ -114,21 +124,33 @@ impl PipelineManager {
     }
 
     pub fn warm_graphics_pipeline(&self, desc: &GraphicsPipelineDesc) -> BackendResult<()> {
-        if self.device.has_gpl {
-            let is_mesh = desc.ms.is_some();
-            let pre_rast_layout = self
-                .descriptors
-                .create_pre_rast_pipeline_layout(&desc.stage0_schema.static_samplers)?;
-            self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh)?;
-            let frag_layout = self
-                .descriptors
-                .create_frag_pipeline_layout(&desc.ps_schema.static_samplers)?;
-            self.get_or_create_frag_lib(desc, frag_layout)?;
-            return Ok(());
+        if probe_missed() {
+            return Err(vk_err(
+                "warm graphics pipeline",
+                vk::Result::PIPELINE_COMPILE_REQUIRED,
+            ));
         }
-        let id = self.create_graphics_pipeline(desc)?;
-        self.destroy_pipeline(id);
-        Ok(())
+        let res = (|| -> BackendResult<()> {
+            if self.device.has_gpl {
+                let is_mesh = desc.ms.is_some();
+                let pre_rast_layout = self
+                    .descriptors
+                    .create_pre_rast_pipeline_layout(&desc.stage0_schema.static_samplers)?;
+                self.get_or_create_pre_rast_lib(desc, pre_rast_layout, is_mesh)?;
+                let frag_layout = self
+                    .descriptors
+                    .create_frag_pipeline_layout(&desc.ps_schema.static_samplers)?;
+                self.get_or_create_frag_lib(desc, frag_layout)?;
+                return Ok(());
+            }
+            let id = self.create_graphics_pipeline(desc)?;
+            self.destroy_pipeline(id);
+            Ok(())
+        })();
+        if let Err(ref e) = res {
+            note_probe_error(e);
+        }
+        res
     }
 
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDesc) -> BackendResult<PipelineId> {
@@ -159,7 +181,7 @@ impl PipelineManager {
             }
 
             let create_info = [vk::ComputePipelineCreateInfo::default()
-                .flags(desc_create_flags(&self.device))
+                .flags(self.create_flags())
                 .stage(stage)
                 .layout(layout)];
             let res = {
@@ -179,9 +201,7 @@ impl PipelineManager {
                 .into_iter()
                 .next()
                 .ok_or_else(|| BackendError::Other("empty compute pipeline result".into()))?;
-            if current_compile_scope() != CompileScope::Prewarm {
-                self.cache_dirty.store(true, Ordering::Release);
-            }
+            self.mark_dirty();
             Ok(Arc::new(GplLib {
                 device: Arc::clone(&self.device),
                 pipeline: vk_pipeline,
@@ -274,14 +294,18 @@ impl PipelineManager {
     }
 
     pub fn pipeline_cache_uuid_hex(&self) -> String {
-        pipeline_cache_key(
+        let mut key = pipeline_cache_key(
             &self.device.instance.pipeline_cache_uuid,
             CacheMode::of(&self.device),
-        )
+        );
+        if !self.in_memory_cache {
+            key.push_str("-drv");
+        }
+        key
     }
 
     pub fn pipeline_cache_set_dir(&self, dir: &Path) {
-        if !use_in_memory_pipeline_cache() {
+        if !self.in_memory_cache {
             return;
         }
         let path = pipeline_cache_path(
@@ -322,6 +346,9 @@ impl PipelineManager {
     }
 
     fn flush_with(&self, mode: MergeMode) -> PipelineCacheFlush {
+        if !self.in_memory_cache {
+            return PipelineCacheFlush::Complete;
+        }
         let _flush = match mode {
             MergeMode::Final => self.flush_lock.lock().unwrap_or_else(|e| e.into_inner()),
             MergeMode::Opportunistic => match self.flush_lock.try_lock() {
@@ -352,7 +379,10 @@ impl PipelineManager {
             return PipelineCacheFlush::Skipped;
         };
         let disk_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if disk_bytes > 0 && !self.cache_dirty.swap(false, Ordering::AcqRel) {
+        let loaded_bytes = self.loaded_cache_bytes.load(Ordering::Relaxed);
+        let was_dirty = self.cache_dirty.load(Ordering::Acquire)
+            && self.cache_dirty.swap(false, Ordering::AcqRel);
+        if !was_dirty && (disk_bytes > 0 || loaded_bytes == 0) {
             return ok_outcome;
         }
         let (_cache_guard, cache) = self.main_cache();
@@ -367,6 +397,11 @@ impl PipelineManager {
                 let floor = self.loaded_cache_bytes.load(Ordering::Relaxed);
                 let new_bytes = data.len() as u64;
                 if disk_bytes > 0 && floor > 0 && new_bytes == floor {
+                    tracing::debug!(
+                        path = %path.display(),
+                        bytes = new_bytes,
+                        "Vulkan pipeline cache unchanged since last flush; not rewritten"
+                    );
                     return ok_outcome;
                 }
                 if should_skip_cache_shrink(floor, disk_bytes, new_bytes) {

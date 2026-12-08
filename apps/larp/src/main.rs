@@ -201,9 +201,56 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+const NV_GLCACHE_SIZE: &str = "3758096384";
+
+#[cfg(target_os = "linux")]
+fn nv_glcache_plan(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    dir: &std::path::Path,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    [
+        ("__GL_SHADER_DISK_CACHE_PATH", dir.as_os_str().to_os_string()),
+        ("__GL_SHADER_DISK_CACHE_SIZE", std::ffi::OsString::from(NV_GLCACHE_SIZE)),
+        ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", std::ffi::OsString::from("1")),
+    ]
+    .into_iter()
+    .filter(|(key, _)| get(key).is_none())
+    .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn init_nv_glcache_env() -> Result<Vec<&'static str>, String> {
+    let cfg = larp_core::Config::load().map_err(|err| format!("{err:#}"))?;
+    let raw_dir = cfg.cache_dir.join("gl-shader-cache");
+    let dir = if std::env::var_os("__GL_SHADER_DISK_CACHE_PATH").is_none() {
+        larp_core::config::cache_dir_at(&raw_dir).map_err(|err| format!("{err:#}"))?
+    } else {
+        raw_dir
+    };
+    let plan = nv_glcache_plan(|key| std::env::var_os(key), &dir);
+    let mut keys = Vec::with_capacity(plan.len());
+    for (key, value) in plan {
+        // SAFETY: first statement of main(), before any thread exists.
+        unsafe { std::env::set_var(key, value) };
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let glcache_env = init_nv_glcache_env();
     agility::choose();
     larp_core::logging::init();
+    #[cfg(target_os = "linux")]
+    match glcache_env {
+        Ok(set) if !set.is_empty() => {
+            tracing::info!(?set, "Configured managed NVIDIA GLCache environment");
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(%err, "Could not configure managed NVIDIA GLCache environment"),
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -326,6 +373,56 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod glcache_tests {
+    use super::{nv_glcache_plan, NV_GLCACHE_SIZE};
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    const PATH: &str = "__GL_SHADER_DISK_CACHE_PATH";
+    const SIZE: &str = "__GL_SHADER_DISK_CACHE_SIZE";
+    const SKIP: &str = "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP";
+
+    fn plan(set: &[(&str, &str)]) -> Vec<(&'static str, OsString)> {
+        let set: Vec<(String, OsString)> = set.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+        nv_glcache_plan(|k| set.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()), Path::new("/cache/gl-shader-cache"))
+    }
+
+    #[test]
+    fn all_unset_plans_all_three_keys() {
+        assert_eq!(
+            plan(&[]),
+            vec![
+                (PATH, OsString::from("/cache/gl-shader-cache")),
+                (SIZE, OsString::from("3758096384")),
+                (SKIP, OsString::from("1")),
+            ]
+        );
+        assert_eq!(NV_GLCACHE_SIZE, "3758096384");
+    }
+
+    #[test]
+    fn user_set_path_and_size_leave_only_skip_cleanup() {
+        assert_eq!(plan(&[(PATH, "/mine"), (SIZE, "1")]), vec![(SKIP, OsString::from("1"))]);
+    }
+
+    #[test]
+    fn empty_value_counts_as_set() {
+        let keys: Vec<_> = plan(&[(SIZE, "")]).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![PATH, SKIP]);
+    }
+
+    #[test]
+    fn all_set_plans_nothing() {
+        assert!(plan(&[(PATH, "/a"), (SIZE, "2"), (SKIP, "0")]).is_empty());
+    }
+
+    #[test]
+    fn disabled_driver_cache_does_not_suppress_planning() {
+        assert_eq!(plan(&[("__GL_SHADER_DISK_CACHE", "0")]).len(), 3);
     }
 }
 

@@ -52,6 +52,14 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
+pub const PIPELINE_COMPILE_REQUIRED_CODE: i64 = 1_000_297_000;
+
+impl BackendError {
+    pub fn is_compile_required(&self) -> bool {
+        matches!(self, Self::Driver { code: PIPELINE_COMPILE_REQUIRED_CODE, .. })
+    }
+}
+
 pub type BackendResult<T> = Result<T, BackendError>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -336,6 +344,10 @@ pub trait HostBackend: Send + Sync + 'static {
     }
     fn set_compile_scope(&self, _scope: crate::pipeline::CompileScope) -> crate::pipeline::CompileScope {
         crate::pipeline::CompileScope::Default
+    }
+    // Per-thread driver-cache probe; None when the backend cannot answer without compiling.
+    fn set_compile_probe(&self, _on: bool) -> Option<bool> {
+        None
     }
     fn create_command_signature(
         &self,

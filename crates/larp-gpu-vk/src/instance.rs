@@ -32,6 +32,9 @@ pub struct VkInstance {
     pub vendor_id: u32,
     pub device_id: u32,
     pub pipeline_cache_uuid: [u8; 16],
+    pub driver_id: vk::DriverId,
+    pub is_nvidia_proprietary: bool,
+    pub pipeline_creation_cache_control: bool,
     pub subgroup_size: u32,
     pub timestamp_period_ns: f32,
     pub debug_utils: Option<ash::ext::debug_utils::Instance>,
@@ -165,6 +168,9 @@ impl VkInstance {
             vendor_id: picked.vendor_id,
             device_id: picked.device_id,
             pipeline_cache_uuid: picked.pipeline_cache_uuid,
+            driver_id: picked.driver_id,
+            is_nvidia_proprietary: picked.is_nvidia_proprietary,
+            pipeline_creation_cache_control: picked.pipeline_creation_cache_control,
             subgroup_size: picked.subgroup_size,
             timestamp_period_ns: picked.timestamp_period_ns,
             debug_utils,
@@ -204,6 +210,9 @@ struct PickedDevice {
     vendor_id: u32,
     device_id: u32,
     pipeline_cache_uuid: [u8; 16],
+    driver_id: vk::DriverId,
+    is_nvidia_proprietary: bool,
+    pipeline_creation_cache_control: bool,
     subgroup_size: u32,
     timestamp_period_ns: f32,
     score: u32,
@@ -231,6 +240,21 @@ fn pick_physical_device(instance: &ash::Instance) -> BackendResult<PickedDevice>
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
         unsafe { instance.get_physical_device_properties2(pdevice, &mut props2) };
         let props = props2.properties;
+
+        let driver_id = if props.api_version >= vk::API_VERSION_1_2 {
+            let mut drv = vk::PhysicalDeviceDriverProperties::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drv);
+            unsafe { instance.get_physical_device_properties2(pdevice, &mut p2) };
+            drv.driver_id
+        } else {
+            vk::DriverId::default()
+        };
+        let pipeline_creation_cache_control = props.api_version >= vk::API_VERSION_1_3 && {
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f13);
+            unsafe { instance.get_physical_device_features2(pdevice, &mut f2) };
+            f13.pipeline_creation_cache_control == vk::TRUE
+        };
 
         let device_name = props
             .device_name_as_c_str()
@@ -283,6 +307,9 @@ fn pick_physical_device(instance: &ash::Instance) -> BackendResult<PickedDevice>
             vendor_id: props.vendor_id,
             device_id: props.device_id,
             pipeline_cache_uuid: props.pipeline_cache_uuid,
+            driver_id,
+            is_nvidia_proprietary: driver_id == vk::DriverId::NVIDIA_PROPRIETARY,
+            pipeline_creation_cache_control,
             subgroup_size: subgroup_props.subgroup_size.max(1),
             timestamp_period_ns: props.limits.timestamp_period,
             score,

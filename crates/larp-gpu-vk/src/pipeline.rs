@@ -519,6 +519,7 @@ impl Drop for GplLib {
 pub struct PipelineManager {
     device: Arc<VkDevice>,
     descriptors: Arc<DescriptorManager>,
+    in_memory_cache: bool,
     cache: Arc<RwLock<Option<Arc<OwnedPipelineCache>>>>,
     private: PrivateCachePool<VkCacheOps>,
     cache_path: Mutex<Option<PathBuf>>,
@@ -537,9 +538,78 @@ pub struct PipelineManager {
     frag_out_libs: SingleFlightCache<FragOutputKey, Arc<GplLib>>,
 }
 
-fn use_in_memory_pipeline_cache() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_VK_PIPELINE_CACHE").as_deref() != Ok("0"))
+// Skip VkPipelineCache on NVIDIA proprietary when GLCache is active (lobomfz/PengVIn#1210, Smimo).
+pub(super) fn in_memory_cache_policy(
+    larp_env: Option<&str>,
+    nvidia_proprietary: bool,
+    gl_disk_cache: Option<&str>,
+) -> bool {
+    match larp_env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !(nvidia_proprietary && gl_disk_cache.map(str::trim) != Some("0")),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProbeState {
+    Off,
+    Active,
+    Missed,
+}
+
+thread_local! {
+    static PROBE: std::cell::Cell<ProbeState> = const { std::cell::Cell::new(ProbeState::Off) };
+}
+
+pub(super) fn probe_active() -> bool {
+    PROBE.with(|p| p.get() != ProbeState::Off)
+}
+
+pub(super) fn probe_missed() -> bool {
+    PROBE.with(|p| p.get() == ProbeState::Missed)
+}
+
+pub(super) fn note_probe_error(err: &BackendError) {
+    if probe_active() && err.is_compile_required() {
+        PROBE.with(|p| p.set(ProbeState::Missed));
+    }
+}
+
+fn apply_probe_flag(f: vk::PipelineCreateFlags, probe: bool) -> vk::PipelineCreateFlags {
+    if probe {
+        f | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+    } else {
+        f
+    }
+}
+
+#[cfg(test)]
+pub(super) fn create_flags_for(descbuf: bool, probe: bool) -> vk::PipelineCreateFlags {
+    apply_probe_flag(desc_create_flags_for(descbuf), probe)
+}
+
+pub(super) fn should_mark_dirty(in_memory: bool, scope: CompileScope, probing: bool) -> bool {
+    in_memory && scope != CompileScope::Prewarm && !probing
+}
+
+impl PipelineManager {
+    pub fn set_compile_probe(&self, on: bool) -> Option<bool> {
+        self.device.instance.pipeline_creation_cache_control.then(|| {
+            let next = if on { ProbeState::Active } else { ProbeState::Off };
+            PROBE.with(|p| p.replace(next) != ProbeState::Off)
+        })
+    }
+
+    pub(super) fn create_flags(&self) -> vk::PipelineCreateFlags {
+        apply_probe_flag(desc_create_flags(&self.device), probe_active())
+    }
+
+    pub(super) fn mark_dirty(&self) {
+        if should_mark_dirty(self.in_memory_cache, current_compile_scope(), probe_active()) {
+            self.cache_dirty.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl Drop for PipelineManager {

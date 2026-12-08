@@ -43,7 +43,7 @@ impl PipelineManager {
         let raw_libs: Vec<vk::Pipeline> = libs.iter().map(|l| l.pipeline).collect();
         let mut lib_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw_libs);
         let create_info = [vk::GraphicsPipelineCreateInfo::default()
-            .flags(desc_create_flags(&self.device))
+            .flags(self.create_flags())
             .layout(layout)
             .push_next(&mut lib_info)];
         let (_cache_guard, cache) = self.current_cache();
@@ -56,7 +56,7 @@ impl PipelineManager {
                 .next()
                 .ok_or_else(|| BackendError::Other("empty gpl pipeline result".into()))?
         };
-        self.cache_dirty.store(true, Ordering::Release);
+        self.mark_dirty();
         Ok((vk_pipeline, libs))
     }
 
@@ -103,7 +103,7 @@ impl PipelineManager {
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
                 .vertex_input_state(&vi_state)
                 .input_assembly_state(&ia_state)
                 .dynamic_state(&dyn_state)
@@ -116,7 +116,7 @@ impl PipelineManager {
                     .create_graphics_pipelines(cache, &create_info, None)
                     .map_err(|(_, e)| vk_err("create vi gpl library", e))?[0]
             };
-            self.cache_dirty.store(true, Ordering::Release);
+            self.mark_dirty();
             Ok(Arc::new(GplLib {
                 device: Arc::clone(&self.device),
                 pipeline: created,
@@ -213,7 +213,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
                 .stages(&stages)
                 .viewport_state(&vp_state)
                 .rasterization_state(&rast_state)
@@ -237,7 +237,7 @@ impl PipelineManager {
                 }
             }
             let created = res.map_err(|(_, e)| vk_err("create pre-rast gpl library", e))?[0];
-            self.cache_dirty.store(true, Ordering::Release);
+            self.mark_dirty();
             Ok(Arc::new(GplLib {
                 device: Arc::clone(&self.device),
                 pipeline: created,
@@ -320,7 +320,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
                 .stages(&stages)
                 .depth_stencil_state(&ds_state)
                 .multisample_state(&ms_state)
@@ -344,7 +344,7 @@ impl PipelineManager {
                 }
             }
             let created = res.map_err(|(_, e)| vk_err("create frag gpl library", e))?[0];
-            self.cache_dirty.store(true, Ordering::Release);
+            self.mark_dirty();
             Ok(Arc::new(GplLib {
                 device: Arc::clone(&self.device),
                 pipeline: created,
@@ -389,7 +389,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | desc_create_flags(&self.device))
+                .flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.create_flags())
                 .color_blend_state(&blend_state)
                 .multisample_state(&ms_state)
                 .dynamic_state(&dyn_state)
@@ -403,7 +403,7 @@ impl PipelineManager {
                     .create_graphics_pipelines(cache, &create_info, None)
                     .map_err(|(_, e)| vk_err("create frag-out gpl library", e))?[0]
             };
-            self.cache_dirty.store(true, Ordering::Release);
+            self.mark_dirty();
             Ok(Arc::new(GplLib {
                 device: Arc::clone(&self.device),
                 pipeline: created,
@@ -574,7 +574,7 @@ impl PipelineManager {
             .stencil_attachment_format(stencil_fmt);
 
         let mut info = vk::GraphicsPipelineCreateInfo::default()
-            .flags(desc_create_flags(&self.device))
+            .flags(self.create_flags())
             .stages(&stages)
             .viewport_state(&vp_state)
             .rasterization_state(&rast_state)
@@ -613,7 +613,7 @@ impl PipelineManager {
             .into_iter()
             .next()
             .ok_or_else(|| BackendError::Other("empty graphics pipeline result".into()))?;
-        self.cache_dirty.store(true, Ordering::Release);
+        self.mark_dirty();
         Ok(vk_pipeline)
     }
 }

@@ -9,7 +9,7 @@ pub(super) const VK_CACHE_FILE: &str = "vk-pipeline-cache.bin";
 pub(super) const VK_WARMED_FILE: &str = "vk-warmed-names.txt";
 #[cfg(target_os = "linux")]
 // Outermost suffix first; stripped repeatedly until none matches.
-const MODE_SUFFIXES: [&str; 2] = ["-descbuf", "-maint8"];
+const MODE_SUFFIXES: [&str; 3] = ["-descbuf", "-maint8", "-drv"];
 #[cfg(target_os = "linux")]
 pub(super) static LINUX_WARMED: OnceLock<RwLock<WarmedNames>> = OnceLock::new();
 #[cfg(target_os = "linux")]
@@ -27,7 +27,7 @@ fn linux_unflushed() -> &'static Mutex<HashMap<String, u64>> {
 }
 
 #[cfg(target_os = "linux")]
-fn unflushed() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
+pub(super) fn unflushed() -> std::sync::MutexGuard<'static, HashMap<String, u64>> {
     linux_unflushed().lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -144,7 +144,7 @@ pub(super) fn vk_warmed_path(dir: &Path, uuid_hex: Option<&str>) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn strip_mode_suffixes(mut u: &str) -> &str {
+pub(super) fn strip_mode_suffixes(mut u: &str) -> &str {
     while let Some(stripped) = MODE_SUFFIXES.iter().find_map(|s| u.strip_suffix(s)) {
         u = stripped;
     }
@@ -181,6 +181,9 @@ pub(super) fn vk_cache_file_matches(path: &Path, uuid_hex: Option<&str>) -> bool
 
 #[cfg(target_os = "linux")]
 pub(super) fn vk_cache_valid_for(dir: &Path, uuid_hex: Option<&str>) -> bool {
+    if uuid_hex.is_some_and(|u| u.ends_with("-drv")) {
+        return true;
+    }
     let primary = vk_cache_path(dir, uuid_hex);
     if vk_cache_file_matches(&primary, uuid_hex) {
         return true;
@@ -268,6 +271,14 @@ pub(crate) fn linux_note_warmed(name: &str) {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn linux_invalidate_warmed(key: &str) {
+    let mut names = linux_warmed().write().unwrap_or_else(|e| e.into_inner());
+    names.trusted.remove(key);
+    names.candidates.remove(key);
+    unflushed().remove(key);
+}
+
+#[cfg(target_os = "linux")]
 fn note_warmed(key: &str, fp: Option<[u8; 16]>) {
     let state = linux_warmed();
     let known = state
@@ -350,6 +361,66 @@ impl Drop for CompileScopeGuard {
     fn drop(&mut self) {
         if let Some(b) = crate::backend::backend() {
             b.set_compile_scope(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static PROBE_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+static PROBE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static PROBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) enum Probe<T> {
+    Hit(T),
+    Miss,
+    Unsupported,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_probing() -> bool {
+    PROBING.with(std::cell::Cell::get)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_probe<T>(f: impl FnOnce() -> Option<T>) -> Probe<T> {
+    struct Guard {
+        backend: &'static dyn larp_gpu_abi::HostBackend,
+        prev_backend: bool,
+        prev_tls: bool,
+        prev_warming: (bool, bool),
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.backend.set_compile_probe(self.prev_backend);
+            PROBING.with(|p| p.set(self.prev_tls));
+            WARMING.set(self.prev_warming);
+        }
+    }
+    let Some(backend) = crate::backend::backend() else {
+        return Probe::Unsupported;
+    };
+    let Some(prev_backend) = backend.set_compile_probe(true) else {
+        return Probe::Unsupported;
+    };
+    let prev_tls = PROBING.with(|p| p.replace(true));
+    let prev_warming = WARMING.get();
+    WARMING.set((false, false));
+    let _guard = Guard { backend, prev_backend, prev_tls, prev_warming };
+    match f() {
+        Some(v) => {
+            PROBE_HITS.fetch_add(1, Relaxed);
+            Probe::Hit(v)
+        }
+        None => {
+            PROBE_MISSES.fetch_add(1, Relaxed);
+            Probe::Miss
         }
     }
 }
@@ -465,6 +536,12 @@ pub(super) fn flush_linux_cache(final_: bool) -> PipelineCacheFlush {
     let Some(b) = crate::backend::backend() else {
         return PipelineCacheFlush::Skipped;
     };
+    if final_ {
+        let (hits, misses) = (PROBE_HITS.load(Relaxed), PROBE_MISSES.load(Relaxed));
+        if hits + misses > 0 {
+            tracing::info!(hits, misses, "pipeline blobs: driver cache probe");
+        }
+    }
     let state = FlushState {
         lock: &FLUSH_LOCK,
         warmed: linux_warmed(),

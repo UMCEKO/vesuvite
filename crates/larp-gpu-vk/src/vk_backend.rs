@@ -315,6 +315,9 @@ impl HostBackend for VulkanBackend {
     ) -> larp_gpu_abi::pipeline::CompileScope {
         super::pipeline::set_compile_scope(scope)
     }
+    fn set_compile_probe(&self, on: bool) -> Option<bool> {
+        self.pipelines.set_compile_probe(on)
+    }
     fn create_command_signature(
         &self,
         kind: IndirectKind,

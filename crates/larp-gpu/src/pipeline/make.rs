@@ -175,8 +175,10 @@ impl Pending {
         #[cfg(target_os = "linux")]
         let mut compute_fp = None;
         #[cfg(target_os = "linux")]
+        let mut probed: Option<HostPipeline> = None;
+        #[cfg(target_os = "linux")]
         if self.asked.load(Ordering::Relaxed) == u64::MAX {
-            use super::blobs::{CompileScopeGuard, WarmCheck};
+            use super::blobs::{CompileScopeGuard, Probe, WarmCheck};
             use larp_gpu_abi::pipeline::CompileScope;
             if compute {
                 let verdict = super::blobs::linux_warm_check(&self.key, || {
@@ -185,12 +187,25 @@ impl Pending {
                 });
                 match verdict {
                     WarmCheck::Trusted | WarmCheck::Verified => {
-                        super::blobs::linux_count_passed_over();
-                        if self.release_if_unasked(false) {
-                            let (lock, done) = &DONE;
-                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            done.notify_all();
-                            return;
+                        let outcome = {
+                            let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
+                            super::blobs::linux_probe(&host)
+                        };
+                        match outcome {
+                            Probe::Hit(p) => probed = Some(p),
+                            Probe::Miss => {
+                                super::blobs::linux_invalidate_warmed(&self.key);
+                                prewarm_compute = true;
+                            }
+                            Probe::Unsupported => {
+                                super::blobs::linux_count_passed_over();
+                                if self.release_if_unasked(false) {
+                                    let (lock, done) = &DONE;
+                                    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    done.notify_all();
+                                    return;
+                                }
+                            }
                         }
                     }
                     WarmCheck::Compile => prewarm_compute = true,
@@ -206,14 +221,25 @@ impl Pending {
                     fp = HostPipeline::warm_fingerprint(&self.shaders, graphics, quad);
                     fp
                 });
-                match verdict {
-                    WarmCheck::Trusted | WarmCheck::Verified => super::blobs::linux_count_passed_over(),
-                    WarmCheck::Compile => {
-                        let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
-                        if HostPipeline::warm_graphics(&self.shaders, graphics, quad) {
-                            let fp = fp.or_else(|| HostPipeline::warm_fingerprint(&self.shaders, graphics, quad));
-                            super::blobs::linux_note_key_warmed_fp(&self.key, fp);
+                let compile = || {
+                    if HostPipeline::warm_graphics(&self.shaders, graphics, quad) {
+                        let fp = fp.or_else(|| HostPipeline::warm_fingerprint(&self.shaders, graphics, quad));
+                        super::blobs::linux_note_key_warmed_fp(&self.key, fp);
+                    }
+                };
+                {
+                    let _scope = CompileScopeGuard::new(CompileScope::Prewarm);
+                    match verdict {
+                        WarmCheck::Trusted | WarmCheck::Verified => {
+                            match super::blobs::linux_probe(|| HostPipeline::warm_graphics(&self.shaders, graphics, quad).then_some(())) {
+                                Probe::Hit(()) | Probe::Unsupported => super::blobs::linux_count_passed_over(),
+                                Probe::Miss => {
+                                    super::blobs::linux_invalidate_warmed(&self.key);
+                                    compile();
+                                }
+                            }
                         }
+                        WarmCheck::Compile => compile(),
                     }
                 }
                 if self.release_if_unasked(false) {
@@ -224,15 +250,17 @@ impl Pending {
                 }
             }
         }
-        let warming = if cfg!(windows) {
-            self.needs_blob_only(keep_resident)
-        } else {
-            compute && self.asked.load(Ordering::Relaxed) == u64::MAX
-        };
+        let warming = cfg!(windows) && self.needs_blob_only(keep_resident);
         #[cfg(target_os = "linux")]
         let scope = prewarm_compute.then(|| {
             super::blobs::CompileScopeGuard::new(larp_gpu_abi::pipeline::CompileScope::Prewarm)
         });
+        #[cfg(target_os = "linux")]
+        let (mut made, passed) = match probed.take() {
+            Some(p) => (Some(p), false),
+            None => super::blobs::unless_on_disk(warming, host),
+        };
+        #[cfg(not(target_os = "linux"))]
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             #[cfg(target_os = "linux")]

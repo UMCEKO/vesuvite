@@ -1,5 +1,138 @@
 use super::*;
 
+fn skip_driver_managed_cache(uuid_hex: &str, dir: &std::path::Path) -> bool {
+    if !uuid_hex.ends_with("-drv") {
+        return false;
+    }
+    eprintln!("skip: driver-managed cache (run with LARP_VK_PIPELINE_CACHE=1)");
+    let _ = std::fs::remove_dir_all(dir);
+    true
+}
+
+fn probe_child(phase: &str, dir: &std::path::Path, envs: &[(&str, &str)]) -> String {
+    let (gl, mesa) = (dir.join("gl"), dir.join("mesa"));
+    std::fs::create_dir_all(&gl).expect("create gl dir");
+    std::fs::create_dir_all(&mesa).expect("create mesa dir");
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", "pipelines::vk_probe_child", "--ignored", "--nocapture", "--test-threads=1"])
+        .env_remove("LARP_VK_PIPELINE_CACHE")
+        .env_remove("__GL_SHADER_DISK_CACHE")
+        .env("LARP_VK_SMOKE_CHILD", "1")
+        .env("LARP_VK_PROBE_PHASE", phase)
+        .env("LARP_VK_PROBE_DIR", dir)
+        .env("__GL_SHADER_DISK_CACHE_PATH", &gl)
+        .env("MESA_SHADER_CACHE_DIR", &mesa)
+        .envs(envs.iter().copied())
+        .output()
+        .expect("spawn probe child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "probe child {phase} failed ({}):\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+        .lines()
+        .find_map(|l| l.split_once("PROBE_RESULT=").map(|(_, v)| v))
+        .unwrap_or_else(|| panic!("probe child {phase} printed no PROBE_RESULT:\n{stdout}"))
+        .trim()
+        .to_string()
+}
+
+fn probe_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("larp-vk-probe-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+#[ignore]
+fn vk_probe_child() {
+    if std::env::var("LARP_VK_SMOKE_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    let phase = std::env::var("LARP_VK_PROBE_PHASE").expect("LARP_VK_PROBE_PHASE");
+    let dir = std::path::PathBuf::from(std::env::var("LARP_VK_PROBE_DIR").expect("LARP_VK_PROBE_DIR"));
+    let cs_spv = include_bytes!("../../src/shaders/indirect_clamp.comp.spv");
+    let desc = ComputePipelineDesc {
+        cs: ShaderBytecode {
+            target: ShaderTarget::Spirv,
+            stage: ShaderStage::Compute,
+            bytes: Arc::from(cs_spv.as_slice()),
+            hash: 0xF5_0B_E0_01,
+            required_subgroup_size: None,
+        },
+        schema: StageBindingSchema::default(),
+        cache_key: 0xF5_0B_E0_01,
+    };
+    let backend = create_backend();
+    backend.pipeline_cache_set_dir(&dir);
+    let result = match backend.set_compile_probe(true) {
+        None => "unsupported",
+        Some(_) => match backend.create_compute_pipeline(&desc) {
+            Ok(h) => {
+                backend.destroy_pipeline(h);
+                "hit"
+            }
+            Err(e) if e.is_compile_required() => {
+                if phase == "cold" {
+                    backend.set_compile_probe(false);
+                    let h = backend.create_compute_pipeline(&desc).expect("cold compile");
+                    backend.destroy_pipeline(h);
+                    backend.pipeline_cache_flush();
+                }
+                "miss"
+            }
+            Err(e) => panic!("create_compute_pipeline with compile probe failed: {e:?}"),
+        },
+    };
+    drop(backend);
+    println!("PROBE_RESULT={result}");
+}
+
+#[test]
+fn vk_probe_fail_on_compile_required_miss_then_hit_across_processes() {
+    let dir = probe_dir("basic");
+    let cold = probe_child("cold", &dir, &[]);
+    if cold == "unsupported" {
+        eprintln!("skip: backend does not support compile probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(cold, "miss", "cold process must miss on a fresh cache dir");
+    let warm = probe_child("warm", &dir, &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(warm, "hit", "warm process must hit the persisted cache");
+}
+
+#[test]
+fn vk_probe_nvidia_glcache_and_vk_cache_matrix() {
+    let nvidia = VkInstance::new(&[]).expect("VkInstance::new failed").is_nvidia_proprietary;
+    if !nvidia {
+        eprintln!("skip: not NVIDIA proprietary driver");
+        return;
+    }
+    let rows = vec![
+        ("glcache", vec![("__GL_SHADER_DISK_CACHE", "1")], "hit"),
+        ("vkcache", vec![("__GL_SHADER_DISK_CACHE", "0")], "hit"),
+        (
+            "neither",
+            vec![("__GL_SHADER_DISK_CACHE", "0"), ("LARP_VK_PIPELINE_CACHE", "0")],
+            "miss",
+        ),
+    ];
+    for (i, (tag, envs, want_warm)) in rows.iter().enumerate() {
+        let dir = probe_dir(tag);
+        let cold = probe_child("cold", &dir, envs);
+        let warm = probe_child("warm", &dir, envs);
+        eprintln!("matrix row {}: cold={cold} warm={warm} ({tag}, envs={envs:?})", i + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cold, "miss", "row {} ({tag}): cold process must miss", i + 1);
+        assert_eq!(&warm, want_warm, "row {} ({tag}): unexpected warm result", i + 1);
+    }
+}
+
 #[test]
 fn vk_pipeline_cache_save_and_reload() {
     let dir = std::env::temp_dir().join(format!("larp-vk-cache-test-{}", std::process::id()));
@@ -32,6 +165,9 @@ fn vk_pipeline_cache_save_and_reload() {
         backend.pipeline_cache_uuid_hex().expect("uuid hex")
     };
 
+    if skip_driver_managed_cache(&uuid_hex, &dir) {
+        return;
+    }
     let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
     let meta = std::fs::metadata(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
     assert!(meta.len() >= 32, "vk-pipeline-cache-<uuid>.bin too small: {}", meta.len());
@@ -119,6 +255,9 @@ fn vk_pipeline_cache_cross_device_hit_and_no_bloat() {
     };
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
 
+    if skip_driver_managed_cache(&uuid_hex, &dir) {
+        return;
+    }
     let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
     let blob_a = std::fs::read(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
     assert!(blob_a.len() >= 32, "cache blob too small: {}", blob_a.len());
@@ -221,6 +360,9 @@ fn vk_pipeline_cache_prewarm_private_cache_merges_on_flush() {
         backend.pipeline_cache_uuid_hex().expect("uuid hex")
     };
 
+    if skip_driver_managed_cache(&uuid_hex, &dir) {
+        return;
+    }
     let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
     let blob = std::fs::read(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
     assert!(blob.len() > 32, "prewarm compile was not merged into the flushed cache: {}", blob.len());
@@ -693,6 +835,9 @@ fn vk_pipeline_cache_preserves_larger_file_on_shrink() {
         backend.pipeline_cache_uuid_hex().expect("uuid hex")
     };
 
+    if skip_driver_managed_cache(&uuid_hex, &dir) {
+        return;
+    }
     let cache_file = dir.join(format!("vk-pipeline-cache-{uuid_hex}.bin"));
     let mut blob = std::fs::read(&cache_file).expect("vk-pipeline-cache-<uuid>.bin missing");
     assert!(blob.len() >= 32, "cache blob too small: {}", blob.len());

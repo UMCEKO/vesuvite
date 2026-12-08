@@ -265,6 +265,69 @@ fn warmed_path_differs_across_all_cache_modes() {
 }
 
 #[test]
+fn drv_uuid_is_valid_without_any_cache_file() {
+    let dir = test_dir("drv-valid");
+    assert!(vk_cache_valid_for(&dir, Some(&format!("{UUID}-drv"))));
+    assert!(vk_cache_valid_for(&dir, Some(&format!("{UUID}-maint8-descbuf-drv"))));
+    assert!(!vk_cache_valid_for(&dir, Some(UUID)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drv_warmed_names_round_trip_in_an_empty_dir() {
+    let dir = test_dir("drv-roundtrip");
+    let uuid = format!("{UUID}-drv");
+    let mut names = WarmedNames::default();
+    names.note("pso_a", Some(FP_A));
+    names.note("pso_b", None);
+    save_warmed_names_to_uuid(&dir, "b1", &names, Some(&uuid)).unwrap();
+    assert!(vk_warmed_path(&dir, Some(&uuid)).exists());
+    let loaded = load_warmed_names_from_uuid(&dir, "b1", Some(&uuid));
+    assert_eq!(loaded.trusted.len(), 2);
+    assert_eq!(loaded.trusted["pso_a"], Some(FP_A));
+    assert_eq!(loaded.trusted["pso_b"], None);
+    assert!(vk_warmed_path(&dir, Some(&uuid)).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drv_warmed_path_differs_from_the_plain_uuid() {
+    let dir = test_dir("drv-path");
+    assert_ne!(vk_warmed_path(&dir, Some(UUID)), vk_warmed_path(&dir, Some(&format!("{UUID}-drv"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drv_is_stripped_with_every_other_mode_suffix() {
+    assert_eq!(strip_mode_suffixes("abc-drv"), "abc");
+    assert_eq!(strip_mode_suffixes("abc-maint8-descbuf-drv"), "abc");
+    assert_eq!(strip_mode_suffixes("abc-drv-maint8"), "abc");
+    assert_eq!(strip_mode_suffixes("abc-descbuf-drv-maint8"), "abc");
+    assert_eq!(strip_mode_suffixes("abc"), "abc");
+}
+
+#[test]
+fn drv_uuid_matches_the_cache_header_after_stripping() {
+    let dir = test_dir("drv-match");
+    let path = dir.join("cache.bin");
+    std::fs::write(&path, cache_bytes(UUID)).unwrap();
+    assert!(vk_cache_file_matches(&path, Some(&format!("{UUID}-drv"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn linux_probe_is_unsupported_and_skips_the_closure_without_a_backend() {
+    let called = Cell::new(false);
+    let probe = linux_probe(|| {
+        called.set(true);
+        Some(1u32)
+    });
+    assert!(matches!(probe, Probe::Unsupported));
+    assert!(!called.get());
+    assert!(!linux_probing());
+}
+
+#[test]
 fn flush_is_never_due_without_new_pipelines() {
     assert!(!linux_flush_due(600_000, 0, 0, false, 0));
     assert!(!linux_flush_due(600_000, 0, 0, true, 0));
@@ -492,4 +555,35 @@ fn flush_lock_skips_overlapping_opportunistic_and_serializes_final_last() {
     assert!(shared.pending.lock().unwrap().is_empty());
     assert!(!shared.dirty.load(Relaxed));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_invalidate_warmed_clears_trusted_and_unflushed_for_recompile() {
+    let key = "f5_invalidate_probe_miss_key";
+    linux_note_warmed(key);
+    assert_eq!(linux_warm_check(key, || None), WarmCheck::Trusted);
+    linux_invalidate_warmed(key);
+    assert_eq!(linux_warm_check(key, || None), WarmCheck::Compile);
+    assert!(!unflushed().contains_key(key));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn warmed_name_still_compiles_when_unless_on_disk_is_disabled() {
+    let name = "f5_compute_probe_miss_name";
+    let expected = larp_gpu_abi::PipelineId(std::num::NonZeroU64::new(99).unwrap());
+    linux_note_warmed(name);
+    let mut created = false;
+    let (res, passed) = unless_on_disk(false, || {
+        super::lookup::pipeline(name, "compute", || {
+            created = true;
+            Ok(expected)
+        })
+        .ok()
+    });
+    assert!(!passed);
+    assert!(created);
+    assert_eq!(res, Some(expected));
+    linux_invalidate_warmed(name);
 }
