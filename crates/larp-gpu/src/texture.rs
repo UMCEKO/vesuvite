@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "linux")]
 use larp_gpu_abi::{
-    BufferId, ImageId, LegacyBarrier, MemoryKind, MemoryPool, PlacedSubresourceFootprint, ResourceDesc, ResourceState,
+    ImageId, LegacyBarrier, MemoryKind, MemoryPool, PlacedSubresourceFootprint, ResourceDesc, ResourceState,
     TextureCopyLocation,
 };
 #[cfg(windows)]
@@ -47,17 +47,8 @@ struct Through {
     #[cfg(windows)]
     buffer: ID3D12Resource,
     #[cfg(target_os = "linux")]
-    buffer: BufferId,
+    buffer: crate::host::OwnedBuffer,
     parts: Vec<(HostFootprint, HostFootprint)>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Through {
-    fn drop(&mut self) {
-        if let Some(backend) = crate::backend::backend() {
-            backend.destroy_buffer(self.buffer);
-        }
-    }
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -317,7 +308,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     &format!("alias copy {}x{} f{} to f{}", of_from.width, of_from.height, of_from.format.0, of_to.format.0),
                 );
                 let [of_written, of_read] = rows;
-                let through = Arc::new(Through { buffer, parts: of_written.into_iter().zip(of_read).collect() });
+                let through = Arc::new(Through {
+                    buffer: crate::host::OwnedBuffer::new(buffer),
+                    parts: of_written.into_iter().zip(of_read).collect(),
+                });
                 map.insert(placed as usize, through.clone());
                 through
             }
@@ -333,29 +327,27 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     let (common, read, written_st) = (ResourceState::COMMON.0, ResourceState::COPY_SOURCE.0, ResourceState::COPY_DEST.0);
-    backend.cmd_legacy_barriers(
-        list.list,
-        &[LegacyBarrier::BufferTransition { buffer: through.buffer, before: common, after: written_st }],
-    );
+    let buffer = through.buffer.id();
+    backend.cmd_legacy_barriers(list.list, &[LegacyBarrier::BufferTransition { buffer, before: common, after: written_st }]);
     for (index, (of_written, _)) in through.parts.iter().enumerate() {
-        let dst = TextureCopyLocation::PlacedFootprint { buffer: through.buffer, footprint: *of_written };
+        let dst = TextureCopyLocation::PlacedFootprint { buffer, footprint: *of_written };
         let src = TextureCopyLocation::SubresourceIndex { image: from, subresource: index as u32 };
         backend.cmd_copy_texture_region(list.list, &dst, [0, 0, 0], &src, None);
     }
-    backend.cmd_legacy_barriers(
-        list.list,
-        &[LegacyBarrier::BufferTransition { buffer: through.buffer, before: written_st, after: read }],
-    );
+    backend.cmd_legacy_barriers(list.list, &[LegacyBarrier::BufferTransition { buffer, before: written_st, after: read }]);
     for (index, (_, of_read)) in through.parts.iter().enumerate() {
         let dst = TextureCopyLocation::SubresourceIndex { image: to, subresource: index as u32 };
-        let src = TextureCopyLocation::PlacedFootprint { buffer: through.buffer, footprint: *of_read };
+        let src = TextureCopyLocation::PlacedFootprint { buffer, footprint: *of_read };
         backend.cmd_copy_texture_region(list.list, &dst, [0, 0, 0], &src, None);
     }
-    backend.cmd_legacy_barriers(
-        list.list,
-        &[LegacyBarrier::BufferTransition { buffer: through.buffer, before: read, after: common }],
-    );
+    backend.cmd_legacy_barriers(list.list, &[LegacyBarrier::BufferTransition { buffer, before: read, after: common }]);
+    hold_through(list, &through);
     true
+}
+
+#[cfg(target_os = "linux")]
+fn hold_through(list: &HostList, through: &Through) {
+    list.hold(Box::new(through.buffer.clone()));
 }
 
 /// A host copy or resolve writes `resource`: its contents are on the host,
@@ -432,10 +424,8 @@ pub(crate) fn forget(resource: usize) {
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
-    }
+    let gone = THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(&resource));
+    drop(gone);
 }
 
 /// Diagnostics, since the last line and since the start: uses of a texture
@@ -711,4 +701,34 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         }
     }
     there
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod through_tests {
+    use super::*;
+    use crate::host::OwnedBuffer;
+    use larp_gpu_abi::{BufferId, CmdListHandle};
+
+    #[test]
+    fn forget_keeps_the_copy_buffer_alive_while_a_list_holds_it() {
+        const KEY: usize = 0x7e57_a11a;
+        let probe = OwnedBuffer::new(BufferId::from_parts(0x7e57, 1));
+        let through = Arc::new(Through { buffer: probe.clone(), parts: Vec::new() });
+        THROUGH.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(KEY, through.clone());
+        let list = HostList::new(CmdListHandle::from_parts(0x7e57, 1));
+        hold_through(&list, &through);
+        let weak = Arc::downgrade(&through);
+        drop(through);
+        assert_eq!(probe.strong_count(), 3, "probe, the map's Through and the list's hold");
+
+        forget(KEY);
+        let left = THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&KEY));
+        assert!(!left, "forget removes the entry");
+        assert!(weak.upgrade().is_none(), "the map held the last Through");
+        assert_eq!(probe.strong_count(), 2, "the list's hold and the probe keep the guard: no retirement yet");
+
+        drop(list);
+        assert_eq!(probe.strong_count(), 1, "releasing the list drops its hold; only the probe is left");
+        drop(probe);
+    }
 }

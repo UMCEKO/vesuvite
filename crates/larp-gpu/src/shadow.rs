@@ -166,6 +166,9 @@ pub(crate) struct Shadow {
     /// Slab copies into `buffer` were queued since the CPU side last settled them ([`Shadow::settle_slab_gpu_copies`]).
     #[cfg(target_os = "linux")]
     slab_gpu_copied: AtomicBool,
+    /// Keeps the alias-pool heap `buffer` is placed in alive until the buffer is retired (fields drop after `Drop::drop`).
+    #[cfg(target_os = "linux")]
+    pool_heap: Option<Arc<crate::poolheap::HeapGuard>>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -465,6 +468,8 @@ impl Shadow {
             last_gpu_write_frame: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             slab_gpu_copied: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            pool_heap: None,
         }
     }
 

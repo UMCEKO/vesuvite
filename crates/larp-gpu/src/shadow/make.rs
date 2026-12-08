@@ -71,24 +71,27 @@ impl Shadow {
             (buffer, gpu)
         };
         #[cfg(target_os = "linux")]
-        let (buffer, gpu) = {
+        let (buffer, gpu, pool_heap) = {
             let backend = crate::backend::backend()?;
             let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-                let buffer = backend.create_placed_buffer(heap, offset, size, true).ok();
+                let buffer = backend.create_placed_buffer(heap.id(), offset, size, true).ok();
                 if buffer.is_none() {
                     crate::poolheap::refused();
                 }
-                buffer
+                buffer.map(|buffer| (buffer, heap))
             });
-            let buffer = match pooled {
-                Some(buffer) => buffer,
-                None => backend.create_buffer(MemoryKind::Card, MemoryPool::Copies, size, true, false).ok()?,
+            let (buffer, pool_heap) = match pooled {
+                Some((buffer, heap)) => (buffer, Some(heap)),
+                None => (backend.create_buffer(MemoryKind::Card, MemoryPool::Copies, size, true, false).ok()?, None),
             };
             backend.set_buffer_debug_name(buffer, &format!("title memory {start:#x}+{len:#x}, the GPU's"));
             let gpu = backend.buffer_gpu_address(buffer);
-            (buffer, gpu)
+            (buffer, gpu, pool_heap)
         };
+        #[cfg(windows)]
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        #[cfg(target_os = "linux")]
+        let mut shadow = Shadow::new_with_pool_heap(buffer, gpu, start, len, pool_heap);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
@@ -303,6 +306,29 @@ impl Shadow {
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_with_pool_heap(
+        buffer: BufferId,
+        gpu: u64,
+        start: u64,
+        len: u64,
+        pool_heap: Option<Arc<crate::poolheap::HeapGuard>>,
+    ) -> Shadow {
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.pool_heap = pool_heap;
+        shadow
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn placed_for_test(buffer: BufferId, heap: Arc<crate::poolheap::HeapGuard>) -> Shadow {
+        let mut shadow = Shadow::new_with_pool_heap(buffer, 0, 0, 1 << 16, Some(heap));
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.owned = true;
+        OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        OWNED_LIVE[1].fetch_add(1 << 16, Ordering::Relaxed);
+        shadow
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.

@@ -59,6 +59,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use larp_gpu_abi::{HeapId, MemoryKind, MemoryPool, ResourceDesc, SampleDesc};
@@ -79,7 +81,47 @@ type Desc = ResourceDesc;
 #[cfg(windows)]
 type HostHeap = ID3D12Heap;
 #[cfg(target_os = "linux")]
-type HostHeap = HeapId;
+type HostHeap = Arc<HeapGuard>;
+
+/// A pool heap that is retired, behind the GPU's fence, when its last holder (the layout or a placed copy) lets go.
+#[cfg(target_os = "linux")]
+pub(crate) struct HeapGuard {
+    id: HeapId,
+    bytes: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl HeapGuard {
+    pub(crate) fn new(id: HeapId, bytes: u64) -> Self {
+        Self { id, bytes }
+    }
+
+    pub(crate) fn id(&self) -> HeapId {
+        self.id
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HeapGuard {
+    fn drop(&mut self) {
+        retire_heap_id(self.id);
+        crate::hostmem::sub(crate::hostmem::Pool::AliasPool as usize, crate::hostmem::Place::Card as usize, self.bytes);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+static RETIRED: Mutex<Vec<HeapId>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+fn retire_heap_id(id: HeapId) {
+    #[cfg(test)]
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+    if let Some(h) = crate::host::host() {
+        h.retire_heap(id);
+    } else if let Some(b) = crate::backend::backend() {
+        b.destroy_heap(id);
+    }
+}
 
 const PAGE: usize = 64 << 10;
 
@@ -111,21 +153,7 @@ struct Layout {
     /// (`crate::regions::pool_placements`).
     placement: u64,
     heaps: Vec<HostHeap>,
-    #[cfg(target_os = "linux")]
-    heap_sizes: Vec<u64>,
     places: HashMap<usize, Place>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Layout {
-    fn drop(&mut self) {
-        if let Some(backend) = crate::backend::backend() {
-            for (&heap, &size) in self.heaps.iter().zip(&self.heap_sizes) {
-                backend.destroy_heap(heap);
-                crate::hostmem::sub(crate::hostmem::Pool::AliasPool as usize, crate::hostmem::Place::Card as usize, size);
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -228,11 +256,6 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn hold(_resource: u64, _heap: HeapId) -> bool {
-    true
 }
 
 /// The description of a host buffer of `size` bytes, as
@@ -604,7 +627,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, o)| (o.address, Place { heap: 0, offset: offsets[i], desc: o.desc }))
         .collect();
-    Ok(Layout { range, placement, heaps: vec![heap], heap_sizes: vec![heap_size], places })
+    Ok(Layout { range, placement, heaps: vec![Arc::new(HeapGuard::new(heap, heap_size))], places })
 }
 
 /// The diagnostics report's line.
@@ -631,4 +654,51 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::hostmem::{Place, Pool};
+    use crate::shadow::Shadow;
+    use larp_gpu_abi::BufferId;
+
+    const BYTES: u64 = 3 << 20;
+
+    fn alias_card() -> u64 {
+        crate::hostmem::now().pools[Pool::AliasPool as usize][Place::Card as usize]
+    }
+
+    fn retired(id: HeapId) -> bool {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+    }
+
+    #[test]
+    fn heap_is_retired_only_when_layout_and_every_placed_shadow_let_go() {
+        let id = HeapId::from_parts(0x7e57_0001, 1);
+        crate::hostmem::add(Pool::AliasPool, Place::Card, BYTES);
+        let counted = alias_card();
+        let guard = Arc::new(HeapGuard::new(id, BYTES));
+        let seen = Arc::downgrade(&guard);
+        let layout = Layout { range: (0, 0), placement: 0, heaps: vec![guard.clone()], places: HashMap::new() };
+        let first = Shadow::placed_for_test(BufferId::from_parts(0x7e57, 1), guard.clone());
+        let second = Shadow::placed_for_test(BufferId::from_parts(0x7e57, 2), guard.clone());
+        drop(guard);
+        assert_eq!(seen.strong_count(), 3);
+
+        drop(layout);
+        assert_eq!(seen.strong_count(), 2);
+        assert!(!retired(id));
+        assert_eq!(alias_card(), counted);
+
+        drop(first);
+        assert_eq!(seen.strong_count(), 1);
+        assert!(!retired(id));
+        assert_eq!(alias_card(), counted);
+
+        drop(second);
+        assert_eq!(seen.strong_count(), 0);
+        assert!(retired(id));
+        assert_eq!(alias_card(), counted - BYTES);
+    }
 }
