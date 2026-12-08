@@ -1,6 +1,7 @@
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
 
+use super::binary_store::{StoredRequest, create_graphics_stored};
 use super::*;
 
 pub(super) const LTO_QUEUE_CAP: usize = 512;
@@ -72,6 +73,7 @@ impl LtoWorker {
 
     pub(super) fn start(
         device: Arc<VkDevice>,
+        binary_store: Arc<OnceLock<PipelineBinaryStore>>,
         table: Arc<HandleTable<PipelineEntry>>,
         stats: Arc<PipelineStats>,
         retired_lto: Arc<RetiredLtoQueue>,
@@ -82,7 +84,7 @@ impl LtoWorker {
         let workers = lto_worker_count(cpus);
         tracing::info!(workers, queue_cap = LTO_QUEUE_CAP, "Vulkan GPL LTO worker started");
         Self::spawn(workers, LTO_QUEUE_CAP, move |job| {
-            link_lto(&device, &table, &stats, &retired_lto, job)
+            link_lto(&device, binary_store.get(), &table, &stats, &retired_lto, job)
         })
     }
 
@@ -158,6 +160,7 @@ fn lower_thread_priority() {}
 
 fn link_lto(
     device: &VkDevice,
+    binary_store: Option<&PipelineBinaryStore>,
     table: &HandleTable<PipelineEntry>,
     stats: &PipelineStats,
     retired_lto: &RetiredLtoQueue,
@@ -177,32 +180,33 @@ fn link_lto(
         .flags(lto_link_flags(device.uses_descriptor_buffer()))
         .layout(job.layout)
         .push_next(&mut lib_info);
-    // Null cache: keeps the background link off the PrivateCachePool locks.
-    let res = unsafe {
-        device
-            .raw
-            .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
+    let req = StoredRequest {
+        kind: StoredKind::LtoLink,
+        op: "gpl lto link",
+        probing: false,
+        acquire_slot: None,
     };
+    // Null cache: keeps the background link off the PrivateCachePool locks.
+    let res = create_graphics_stored(device, binary_store, req, &ci, || {
+        ((), vk::PipelineCache::null())
+    });
     let err = match res {
-        Ok(pipes) => match pipes.first().copied().filter(|p| *p != vk::Pipeline::null()) {
-            Some(new_pipe) => {
-                match install_lto(table, job.id, new_pipe.as_raw(), retired_lto) {
-                    Ok(()) => {
-                        stats.lto_swapped.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(raw) => unsafe {
-                        device.raw.destroy_pipeline(vk::Pipeline::from_raw(raw), None);
-                    },
+        Ok(new_pipe) => {
+            match install_lto(table, job.id, new_pipe.as_raw(), retired_lto) {
+                Ok(()) => {
+                    stats.lto_swapped.fetch_add(1, Ordering::Relaxed);
                 }
-                return;
+                Err(raw) => unsafe {
+                    device.raw.destroy_pipeline(vk::Pipeline::from_raw(raw), None);
+                },
             }
-            None => vk::Result::ERROR_UNKNOWN,
-        },
-        Err((_, err)) => err,
+            return;
+        }
+        Err(err) => err,
     };
     finish_without_lto(table, job.id, LTO_FAILED);
     stats.lto_failed.fetch_add(1, Ordering::Relaxed);
-    tracing::debug!(error = ?err, pipeline = job.id.index(), "Vulkan GPL LTO link failed");
+    tracing::debug!(error = %err, pipeline = job.id.index(), "Vulkan GPL LTO link failed");
 }
 
 pub(super) fn lto_worker_count(cpus: usize) -> usize {

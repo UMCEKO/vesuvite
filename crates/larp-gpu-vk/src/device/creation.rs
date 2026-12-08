@@ -32,6 +32,7 @@ impl VkDevice {
             has_ext(&avail_exts, vk::EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_NAME);
         let has_maintenance5 = has_ext(&avail_exts, vk::KHR_MAINTENANCE5_NAME);
         let has_maintenance8 = has_ext(&avail_exts, KHR_MAINTENANCE8_NAME);
+        let has_pipeline_binary_ext = has_ext(&avail_exts, KHR_PIPELINE_BINARY_NAME);
         let has_custom_border = has_ext(&avail_exts, vk::EXT_CUSTOM_BORDER_COLOR_NAME);
         let has_image_2d_of_3d = has_ext(&avail_exts, vk::EXT_IMAGE_2D_VIEW_OF_3D_NAME);
         let has_image_sliced_3d = has_ext(&avail_exts, vk::EXT_IMAGE_SLICED_VIEW_OF_3D_NAME);
@@ -188,6 +189,7 @@ impl VkDevice {
             vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
         let mut q_maint5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
         let mut q_maint8 = PhysicalDeviceMaintenance8FeaturesKHR::default();
+        let mut q_pipeline_binary = PhysicalDevicePipelineBinaryFeaturesKHR::default();
         let mut q_custom_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
         let mut q_img2d3d = vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT::default();
         let mut q_img_sliced_3d = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
@@ -240,6 +242,9 @@ impl VkDevice {
             }
             if has_maintenance8 {
                 q_features = q_features.push_next(&mut q_maint8);
+            }
+            if has_pipeline_binary_ext {
+                q_features = q_features.push_next(&mut q_pipeline_binary);
             }
             if has_custom_border {
                 q_features = q_features.push_next(&mut q_custom_border);
@@ -569,6 +574,32 @@ impl VkDevice {
         if maintenance8_enabled && !all_ext_names.contains(&KHR_MAINTENANCE8_NAME) {
             ext_ptrs.push(KHR_MAINTENANCE8_NAME.as_ptr());
         }
+        let mut pb_props = PhysicalDevicePipelineBinaryPropertiesKHR::default();
+        if has_pipeline_binary_ext {
+            let mut pb_props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pb_props);
+            unsafe { vk_inst.get_physical_device_properties2(pdevice, &mut pb_props2) };
+        }
+        let pb_caps = PipelineBinaryCaps::from_props(&pb_props);
+        let pb_env_on =
+            parse_pipeline_binary_env(std::env::var("LARP_VK_PIPELINE_BINARY").ok().as_deref());
+        let pb_plan = pipeline_binary_decision(
+            pb_env_on,
+            has_pipeline_binary_ext,
+            q_pipeline_binary.pipeline_binaries == vk::TRUE,
+            maintenance5_enabled,
+            pb_caps,
+        );
+        let mut e_pipeline_binary_features = PhysicalDevicePipelineBinaryFeaturesKHR {
+            pipeline_binaries: vk::TRUE,
+            ..Default::default()
+        };
+        let mut e_pipeline_binary_cache_ctrl = DevicePipelineBinaryInternalCacheControlKHR {
+            disable_internal_cache: vk::TRUE,
+            ..Default::default()
+        };
+        if pb_plan.enable && !all_ext_names.contains(&KHR_PIPELINE_BINARY_NAME) {
+            ext_ptrs.push(KHR_PIPELINE_BINARY_NAME.as_ptr());
+        }
         let sampler_anisotropy_enabled = e_core.sampler_anisotropy == vk::TRUE;
         let sampler_filter_minmax_enabled = e_vk12.sampler_filter_minmax == vk::TRUE;
         let host_query_reset_enabled = e_vk12.host_query_reset == vk::TRUE;
@@ -670,9 +701,25 @@ impl VkDevice {
         if maintenance8_enabled {
             create_info = create_info.push_next(&mut e_maint8);
         }
+        if pb_plan.enable {
+            create_info = create_info.push_next(&mut e_pipeline_binary_features);
+        }
+        if pb_plan.disable_internal_cache {
+            create_info = create_info.push_next(&mut e_pipeline_binary_cache_ctrl);
+        }
 
         let raw = unsafe { vk_inst.create_device(pdevice, &create_info, None) }
             .map_err(|e| vk_err("vkCreateDevice", e))?;
+        let pipeline_binary = if pb_plan.enable {
+            PipelineBinaryDevice::init(
+                vk_inst,
+                raw.handle(),
+                pb_caps,
+                pb_plan.disable_internal_cache,
+            )
+        } else {
+            None
+        };
 
         let graphics_queue = QueueSlot {
             family: gfx_family,
@@ -896,6 +943,10 @@ impl VkDevice {
             .then(|| ash::ext::extended_dynamic_state3::Device::new(vk_inst, &raw));
         let ext_smi = has_smi
             .then(|| ash::ext::shader_module_identifier::Device::new(vk_inst, &raw));
+        let pb_global_key = pipeline_binary
+            .as_ref()
+            .map(|pb| pb.global_key_hex().chars().take(16).collect::<String>())
+            .unwrap_or_default();
         tracing::info!(
             eds3_depth_clip = eds3.depth_clip,
             eds3_polygon_mode = eds3.polygon_mode,
@@ -903,6 +954,18 @@ impl VkDevice {
             gpl_fast_linking,
             gpl_independent_interpolation,
             gpl_lto,
+            pipeline_binary = pipeline_binary.is_some(),
+            pipeline_binary_env = pb_env_on,
+            pipeline_binary_ext = has_pipeline_binary_ext,
+            pipeline_binary_disable_internal_cache =
+                pipeline_binary.as_ref().is_some_and(|pb| pb.internal_cache_disabled),
+            pipeline_binary_internal_cache = pb_caps.internal_cache,
+            pipeline_binary_internal_cache_control = pb_caps.internal_cache_control,
+            pipeline_binary_prefers_internal_cache = pb_caps.prefers_internal_cache,
+            pipeline_binary_precompiled_internal_cache = pb_caps.precompiled_internal_cache,
+            pipeline_binary_compressed_data =
+                pipeline_binary.as_ref().is_some_and(|pb| pb.caps.compressed_data),
+            pipeline_binary_global_key = %pb_global_key,
             "Vulkan pipeline capability seam"
         );
         let diag = BreadcrumbTracker::new(vk_inst, pdevice, &raw);
@@ -990,6 +1053,7 @@ impl VkDevice {
             max_sampler_descriptors: sampler_budget,
             max_update_after_bind_descriptors_in_all_pools,
             desc_buffer,
+            pipeline_binary,
             fences: HandleTable::new(),
             diag,
             busy_tracker,

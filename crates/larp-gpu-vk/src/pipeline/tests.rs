@@ -5,6 +5,7 @@ use larp_gpu_abi::{
     RasterizerDesc, RenderTargetBlendDesc, ShaderBytecode, ShaderStage,
 };
 
+use super::binary_store::{capture_flags2, strip_probe_fail};
 use super::lto::{RetiredLtoQueue, install_lto, lto_worker_count, try_claim};
 use super::helpers::{all_flags_retain_lto, parse_trim_libs_env};
 use super::{
@@ -17,6 +18,7 @@ use super::{
     should_skip_cache_shrink, spirv_requires_sample_shading, vk_cache_header_valid, vk_err,
 };
 use crate::device::Eds3Caps;
+use crate::device::pipeline_binary::CAPTURE_DATA_BIT_KHR;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -867,6 +869,50 @@ fn gpl_lib_and_lto_link_flags() {
         assert!(!link.contains(F::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT));
         assert!(!link.contains(F::LIBRARY_KHR));
     }
+}
+
+#[test]
+fn capture_flags2_keeps_legacy_bits_strips_probe_and_sets_capture() {
+    use vk::PipelineCreateFlags as F;
+    use vk::PipelineCreateFlags2KHR as F2;
+    for descbuf in [false, true] {
+        for probe in [false, true] {
+            for retain in [false, true] {
+                let lib = capture_flags2(gpl_lib_flags(descbuf, probe, retain));
+                assert!(lib.contains(F2::LIBRARY));
+                assert_eq!(lib.contains(F2::DESCRIPTOR_BUFFER_EXT), descbuf);
+                assert_eq!(lib.contains(F2::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT), retain);
+                assert!(!lib.contains(F2::FAIL_ON_PIPELINE_COMPILE_REQUIRED));
+                assert!(!lib.contains(F2::LINK_TIME_OPTIMIZATION_EXT));
+                assert_eq!(lib.as_raw() & CAPTURE_DATA_BIT_KHR, CAPTURE_DATA_BIT_KHR);
+            }
+        }
+        let link = capture_flags2(lto_link_flags(descbuf));
+        assert!(link.contains(F2::LINK_TIME_OPTIMIZATION_EXT));
+        assert_eq!(link.contains(F2::DESCRIPTOR_BUFFER_EXT), descbuf);
+        assert!(!link.contains(F2::LIBRARY));
+        assert_eq!(link.as_raw() & CAPTURE_DATA_BIT_KHR, CAPTURE_DATA_BIT_KHR);
+    }
+    let all = F::LIBRARY_KHR
+        | F::DESCRIPTOR_BUFFER_EXT
+        | F::RETAIN_LINK_TIME_OPTIMIZATION_INFO_EXT
+        | F::LINK_TIME_OPTIMIZATION_EXT
+        | F::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+    let expected = u64::from((all & !F::FAIL_ON_PIPELINE_COMPILE_REQUIRED).as_raw());
+    assert_eq!(capture_flags2(all).as_raw(), expected | CAPTURE_DATA_BIT_KHR);
+    assert_eq!(capture_flags2(F::empty()).as_raw(), CAPTURE_DATA_BIT_KHR);
+}
+
+#[test]
+fn helper_libs_drop_probe_fail_only_with_pipeline_binaries() {
+    use vk::PipelineCreateFlags as F;
+    let probing = gpl_lib_flags(true, true, true);
+    assert_eq!(strip_probe_fail(probing, false), probing);
+    let stripped = strip_probe_fail(probing, true);
+    assert!(!stripped.contains(F::FAIL_ON_PIPELINE_COMPILE_REQUIRED));
+    assert_eq!(stripped | F::FAIL_ON_PIPELINE_COMPILE_REQUIRED, probing);
+    assert_eq!(strip_probe_fail(create_flags_for(false, true), true), F::empty());
+    assert_eq!(strip_probe_fail(lto_link_flags(true), true), lto_link_flags(true));
 }
 
 #[test]

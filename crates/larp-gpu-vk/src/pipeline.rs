@@ -21,6 +21,7 @@ use super::handles::HandleTable;
 use super::resource::{dxgi_to_vk_format, is_depth_dxgi, vk_format_aspect};
 
 mod api;
+mod binary_store;
 mod compile;
 mod helpers;
 mod load;
@@ -30,6 +31,7 @@ mod smi;
 #[cfg(test)]
 mod tests;
 
+use binary_store::{PipelineBinaryStore, StoredKind};
 use helpers::*;
 use larp_gpu_abi::pipeline::CompileScope;
 use load::{CacheLoadLatch, LoadGuard, LoadJob, MappedCacheFile};
@@ -617,6 +619,7 @@ pub struct PipelineManager {
     lto: lto::LtoWorker,
     retired_lto: Arc<lto::RetiredLtoQueue>,
     smi: smi::SmiCache,
+    binary_store: Arc<OnceLock<PipelineBinaryStore>>,
     debug_names: RwLock<FxHashMap<u32, String>>,
     cmd_sigs: HandleTable<CmdSigInfo>,
     compute_libs: SingleFlightCache<ComputePipelineKey, Arc<GplLib>>,
@@ -746,6 +749,20 @@ impl PipelineManager {
             gpl_lto = self.device.gpl_lto,
             "Vulkan pipeline stats"
         );
+        if let Some(store) = self.binary_store.get() {
+            let s = store.stats();
+            tracing::info!(
+                reason,
+                hits = s.hits,
+                misses = s.misses,
+                stores = s.stores,
+                corrupt = s.corrupt,
+                fallbacks = s.fallbacks,
+                bytes = s.bytes,
+                dir = %store.root().display(),
+                "Vulkan pipeline binary store stats"
+            );
+        }
     }
 
     pub(super) fn mark_dirty(&self) {

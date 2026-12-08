@@ -43,7 +43,7 @@ impl PipelineManager {
         let raw_libs: Vec<vk::Pipeline> = libs.iter().map(|l| l.pipeline).collect();
         let mut lib_info = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw_libs);
         let create_info = [vk::GraphicsPipelineCreateInfo::default()
-            .flags(self.create_flags())
+            .flags(self.helper_lib_flags(self.create_flags()))
             .layout(layout)
             .push_next(&mut lib_info)];
         let (_cache_guard, cache) = self.current_cache();
@@ -110,7 +110,7 @@ impl PipelineManager {
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(self.lib_create_flags(pin))
+                .flags(self.helper_lib_flags(self.lib_create_flags(pin)))
                 .vertex_input_state(&vi_state)
                 .input_assembly_state(&ia_state)
                 .dynamic_state(&dyn_state)
@@ -229,31 +229,27 @@ impl PipelineManager {
             let mut gpl_info = vk::GraphicsPipelineLibraryCreateInfoEXT::default()
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
 
-            let create_info = [vk::GraphicsPipelineCreateInfo::default()
+            let create_info = vk::GraphicsPipelineCreateInfo::default()
                 .flags(self.lib_create_flags(pin))
                 .stages(&stages)
                 .viewport_state(&vp_state)
                 .rasterization_state(&rast_state)
                 .dynamic_state(&dyn_state)
                 .layout(layout)
-                .push_next(&mut gpl_info)];
+                .push_next(&mut gpl_info);
 
-            let res = {
-                let _slot = acquire_gfx_compile_slot();
-                let (_cache_guard, cache) = self.current_cache();
-                unsafe {
-                    self.device
-                        .raw
-                        .create_graphics_pipelines(cache, &create_info, None)
-                }
-            };
+            let res = self.create_graphics_binary(
+                StoredKind::PreRastLib,
+                "create pre-rast gpl library",
+                &create_info,
+            );
             unsafe {
                 self.device.raw.destroy_shader_module(stage0_mod, None);
                 if let Some(gm) = gs_mod {
                     self.device.raw.destroy_shader_module(gm, None);
                 }
             }
-            let created = res.map_err(|(_, e)| vk_err("create pre-rast gpl library", e))?[0];
+            let created = res?;
             self.mark_dirty();
             Ok(Arc::new(GplLib::new(
                 Arc::clone(&self.device),
@@ -341,23 +337,15 @@ impl PipelineManager {
             if let Some(ms_state) = ms_state.as_ref() {
                 info = info.multisample_state(ms_state);
             }
-            let create_info = [info];
 
-            let res = {
-                let _slot = acquire_gfx_compile_slot();
-                let (_cache_guard, cache) = self.current_cache();
-                unsafe {
-                    self.device
-                        .raw
-                        .create_graphics_pipelines(cache, &create_info, None)
-                }
-            };
+            let res =
+                self.create_graphics_binary(StoredKind::FragLib, "create frag gpl library", &info);
             if let Some(pm) = ps_mod {
                 unsafe {
                     self.device.raw.destroy_shader_module(pm, None);
                 }
             }
-            let created = res.map_err(|(_, e)| vk_err("create frag gpl library", e))?[0];
+            let created = res?;
             self.mark_dirty();
             Ok(Arc::new(GplLib::new(
                 Arc::clone(&self.device),
@@ -401,7 +389,7 @@ impl PipelineManager {
                 .flags(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
 
             let create_info = [vk::GraphicsPipelineCreateInfo::default()
-                .flags(self.lib_create_flags(pin))
+                .flags(self.helper_lib_flags(self.lib_create_flags(pin)))
                 .color_blend_state(&blend_state)
                 .multisample_state(&ms_state)
                 .dynamic_state(&dyn_state)
@@ -607,15 +595,11 @@ impl PipelineManager {
                 .input_assembly_state(&ia_state);
         }
 
-        let res = {
-            let _slot = acquire_gfx_compile_slot();
-            let (_cache_guard, cache) = self.current_cache();
-            unsafe {
-                self.device
-                    .raw
-                    .create_graphics_pipelines(cache, &[info], None)
-            }
-        };
+        let res = self.create_graphics_binary(
+            StoredKind::Monolithic,
+            "create monolithic graphics pipeline",
+            &info,
+        );
         unsafe {
             self.device.raw.destroy_shader_module(stage0_mod, None);
             if let Some(gm) = gs_mod {
@@ -625,11 +609,7 @@ impl PipelineManager {
                 self.device.raw.destroy_shader_module(pm, None);
             }
         }
-        let vk_pipeline = res
-            .map_err(|(_, e)| vk_err("create monolithic graphics pipeline", e))?
-            .into_iter()
-            .next()
-            .ok_or_else(|| BackendError::Other("empty graphics pipeline result".into()))?;
+        let vk_pipeline = res?;
         self.stats.linked_gfx.fetch_add(1, Ordering::Relaxed);
         self.mark_dirty();
         Ok(vk_pipeline)
