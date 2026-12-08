@@ -110,11 +110,35 @@ pub(super) unsafe extern "win64" fn sas_get_service(
     }
 }
 
+const SPATIAL_FRAME_BYTES: u64 = 2 * std::mem::size_of::<f32>() as u64;
+
+fn spatial_queued_frames(inner: &SpatialAudioStreamInner) -> Option<u64> {
+    if inner.stream == 0 {
+        return None;
+    }
+    let api = load_sdl_audio()?;
+    let bytes = unsafe { (api.get_audio_stream_queued)(inner.stream as *mut c_void) };
+    Some((bytes.max(0) as u64) / SPATIAL_FRAME_BYTES)
+}
+
 pub(super) fn spawn_spatial_audio_pacer(state: Arc<SpatialAudioStreamState>) {
     if state.pacer_spawned.swap(true, Ordering::AcqRel) {
         return;
     }
     let period = Duration::from_millis(state.period_ms);
+    let period_frames = state
+        .inner
+        .lock()
+        .map(|i| u64::from(i.frame_count))
+        .unwrap_or(480);
+    let sample_rate = state
+        .clock_state
+        .inner
+        .lock()
+        .map(|i| i.sample_rate)
+        .unwrap_or(48_000);
+    let target_frames = cushion_frames(sample_rate).max(period_frames);
+    let mut pacer = CushionPacer::new(period, period_frames, target_frames, Instant::now());
     let weak: Weak<SpatialAudioStreamState> = Arc::downgrade(&state);
     if std::thread::Builder::new()
         .name("spatial-audio-pacer".to_owned())
@@ -127,13 +151,21 @@ pub(super) fn spawn_spatial_audio_pacer(state: Arc<SpatialAudioStreamState>) {
                     break;
                 }
                 if st.running.load(Ordering::Acquire) {
+                    let queued = st
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|i| spatial_queued_frames(&i))
+                        .unwrap_or(target_frames.saturating_sub(1));
                     let h = st.event_handle.load(Ordering::Acquire);
-                    if h != 0 {
+                    if pacer.step(Instant::now(), queued) && h != 0 {
                         signal_win32_event(h);
                     }
+                } else {
+                    pacer.step(Instant::now(), u64::MAX);
                 }
                 drop(st);
-                std::thread::sleep(period);
+                sleep_until(pacer.deadline());
             }
         })
         .is_err()

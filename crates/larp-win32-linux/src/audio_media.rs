@@ -4,7 +4,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const S_OK: i32 = 0;
 const S_FALSE: i32 = 1;
@@ -490,6 +490,7 @@ struct XAudio2VoiceDetails {
 
 const XAUDIO2_END_OF_STREAM: u32 = 0x0040;
 const XAUDIO2_QUANTUM_US: u64 = 5_333;
+const XAUDIO2_MAX_CATCHUP_QUANTA: u32 = 4;
 
 #[repr(C)]
 struct XAudio2EngineCallbackVtbl {
@@ -725,6 +726,7 @@ pub fn resolve(dll: &str, symbol: &larp_pe::ImportSymbol) -> Option<usize> {
     }
 }
 
+mod pacing;
 mod sdl;
 mod mmdevice;
 mod wasapi;
@@ -733,6 +735,7 @@ mod spatial_stream;
 mod xaudio2;
 mod mf;
 
+use pacing::*;
 use sdl::*;
 use mmdevice::*;
 use wasapi::*;

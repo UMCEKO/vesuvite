@@ -11,11 +11,17 @@ pub(super) fn ensure_xaudio2_engine_thread(state: &Arc<XAudio2EngineState>) {
             let _ = larp_loader::linux::teb::init_thread_teb();
             let tid = unsafe { libc::syscall(libc::SYS_gettid) as u64 };
             thread_state.engine_tid.store(tid, Ordering::Release);
+            let quantum = Duration::from_micros(XAUDIO2_QUANTUM_US);
+            let mut deadline = Instant::now() + quantum;
             while !thread_state.closed.load(Ordering::Acquire) {
+                sleep_until(deadline);
+                let tick = advance_deadline(deadline, Instant::now(), quantum, XAUDIO2_MAX_CATCHUP_QUANTA);
+                deadline = tick.next_deadline;
                 if thread_state.running.load(Ordering::Acquire) {
-                    pump_xaudio2_quantum(&thread_state);
+                    for _ in 0..tick.due {
+                        pump_xaudio2_quantum(&thread_state);
+                    }
                 }
-                std::thread::sleep(Duration::from_micros(XAUDIO2_QUANTUM_US));
             }
             thread_state.engine_tid.store(0, Ordering::Release);
         }) {

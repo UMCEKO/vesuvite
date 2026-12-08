@@ -286,6 +286,18 @@ pub(super) fn spawn_wasapi_event_pacer(state: Arc<WasapiState>) {
     if state.pacer_spawned.swap(true, Ordering::AcqRel) {
         return;
     }
+    let (sample_rate, buffer_frames) = state
+        .inner
+        .lock()
+        .map(|i| (i.sample_rate, u64::from(i.buffer_frames)))
+        .unwrap_or((48_000, 960));
+    let period_frames = (u64::from(sample_rate) / 100).max(1);
+    let mut pacer = CushionPacer::new(
+        Duration::from_millis(10),
+        period_frames,
+        buffer_frames.max(1),
+        Instant::now(),
+    );
     let weak: Weak<WasapiState> = Arc::downgrade(&state);
     if std::thread::Builder::new()
         .name("wasapi-pacer".to_owned())
@@ -298,20 +310,22 @@ pub(super) fn spawn_wasapi_event_pacer(state: Arc<WasapiState>) {
                     break;
                 }
                 if st.running.load(Ordering::Acquire) {
-                    let has_space = st
+                    let queued = st
                         .inner
                         .lock()
-                        .map(|inner| wasapi_queued_frames(&inner) < inner.buffer_frames)
-                        .unwrap_or(true);
-                    if has_space {
-                        let h = st.event_handle.load(Ordering::Acquire);
-                        if h != 0 {
-                            signal_win32_event(h);
-                        }
+                        .ok()
+                        .filter(|inner| inner.stream != 0)
+                        .map(|inner| u64::from(wasapi_queued_frames(&inner)))
+                        .unwrap_or(buffer_frames.saturating_sub(1));
+                    let h = st.event_handle.load(Ordering::Acquire);
+                    if pacer.step(Instant::now(), queued) && h != 0 {
+                        signal_win32_event(h);
                     }
+                } else {
+                    pacer.step(Instant::now(), u64::MAX);
                 }
                 drop(st);
-                std::thread::sleep(Duration::from_millis(10));
+                sleep_until(pacer.deadline());
             }
         })
         .is_err()
