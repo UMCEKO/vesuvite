@@ -9,6 +9,12 @@ pub(super) struct SyncConfig {
     pub(super) sync_mapped: bool,
 }
 
+impl SyncConfig {
+    pub(super) fn settles_backs(self) -> bool {
+        self.sync_backs || self.frame_latency > 0
+    }
+}
+
 pub(super) fn resolve_sync_config(
     frame_latency_env: Option<&str>,
     sync_mode_env: Option<&str>,
