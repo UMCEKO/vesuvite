@@ -57,6 +57,7 @@ mod mapping;
 pub use mapping::*;
 mod working_set;
 pub use working_set::*;
+mod window;
 
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);

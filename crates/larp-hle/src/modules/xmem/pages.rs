@@ -25,6 +25,7 @@ pub(super) struct Section(
     pub(super) usize,
     pub(super) Mutex<Places>,
     pub(super) bool,
+    pub(super) Option<Arc<super::window::PhysicalWindow>>,
 );
 
 /// The count of pages the title asks for its alias pool, 0 when not known
@@ -189,6 +190,9 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        if let Some(window) = &self.5 {
+            super::window::destroy(window);
+        }
         #[cfg(windows)]
         unsafe {
             CloseHandle(self.0);
@@ -406,7 +410,11 @@ pub extern "win64" fn XMemAllocatePhysicalPages(
     );
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    #[cfg(target_os = "linux")]
+    let window = super::window::create(handle, size, pool);
+    #[cfg(not(target_os = "linux"))]
+    let window = None;
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, window));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;

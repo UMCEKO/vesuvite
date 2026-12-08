@@ -249,6 +249,38 @@ impl ResourceStore {
             .insert(BufferId::from_parts, Arc::new(BufferRecord::new(entry))))
     }
 
+    pub(crate) fn register_imported_buffer(
+        &self,
+        buffer: vk::Buffer,
+        alloc: AllocToken,
+        gpu_va: u64,
+        host_ptr: *mut u8,
+        len: u64,
+    ) -> BufferId {
+        if gpu_va != 0 {
+            self.bda_index
+                .write()
+                .unwrap()
+                .insert(gpu_va, (buffer, len));
+        }
+        let entry = VkBufferEntry {
+            buffer,
+            alloc: Some(alloc),
+            gpu_va,
+            mapped: Some(host_ptr),
+            desc: buffer_resource_desc(len, true),
+            vk_size: len,
+            pool: MemoryPool::Copies,
+            sparse: false,
+        };
+        self.buffers
+            .insert(BufferId::from_parts, Arc::new(BufferRecord::new(entry)))
+    }
+
+    pub(crate) fn destroy_imported_buffer(&self, id: BufferId) {
+        self.destroy_buffer(id);
+    }
+
     pub fn create_reserved_buffer(
         &self,
         size: u64,

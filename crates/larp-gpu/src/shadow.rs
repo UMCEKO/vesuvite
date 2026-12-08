@@ -160,6 +160,12 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     #[cfg(target_os = "linux")]
     read_in: AtomicU64,
+    /// The frame [`Shadow::gpu_writes`] last declared shader writes; 0 if never.
+    #[cfg(target_os = "linux")]
+    last_gpu_write_frame: AtomicU64,
+    /// Slab copies into `buffer` were queued since the CPU side last settled them ([`Shadow::settle_slab_gpu_copies`]).
+    #[cfg(target_os = "linux")]
+    slab_gpu_copied: AtomicBool,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -455,6 +461,10 @@ impl Shadow {
             held: Default::default(),
             #[cfg(target_os = "linux")]
             read_in: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            last_gpu_write_frame: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            slab_gpu_copied: AtomicBool::new(false),
         }
     }
 

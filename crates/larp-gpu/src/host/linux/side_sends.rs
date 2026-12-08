@@ -11,6 +11,7 @@ impl Host {
             BarrierAccess, BarrierLayout, BarrierSync, GlobalBarrier, TextureBarrier, TextureCopyLocation,
         };
         let mut batch = SideSendBatch::default();
+        crate::titleslab::flush_retired();
 
         let card_dirty_batch = if crate::shadow::has_card_dirty() {
             let seq = self.card_send_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -88,6 +89,8 @@ impl Host {
             }
         }
 
+        let slab_copies = if crate::titleslab::has_pending_copies() { crate::titleslab::take_pending_copies() } else { Vec::new() };
+
         let readback_copies: Vec<CopyUp> = small_readback
             .iter()
             .map(|send| CopyUp {
@@ -101,7 +104,7 @@ impl Host {
             .collect();
 
         let has_objects = !object_uploads.is_empty();
-        let has_buf_copies = !readback_copies.is_empty() || card_mapped_plan.is_some();
+        let has_buf_copies = !readback_copies.is_empty() || card_mapped_plan.is_some() || !slab_copies.is_empty();
         if !has_objects && !has_buf_copies {
             return batch;
         }
@@ -158,9 +161,10 @@ impl Host {
         }
 
         if has_buf_copies {
+            let read = if slab_copies.is_empty() { 0 } else { BarrierAccess::COPY_SOURCE.0 };
             let before = GlobalBarrier {
                 sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
-                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
+                access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0 | read],
             };
             self.backend.cmd_barrier(cmd, &[before], &[], &[]);
 
@@ -218,6 +222,32 @@ impl Host {
                     batch.held.push(Box::new(temp_buf));
                 }
                 batch.held.push(Box::new(dirty));
+            }
+
+            if !slab_copies.is_empty() {
+                let mut batcher = CopyRegionBatcher::new();
+                let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+                    self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+                };
+                let mut written: FastMap<BufferId, CopySpans> = FastMap::default();
+                let waw = GlobalBarrier {
+                    sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
+                    access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_DEST.0],
+                };
+                for op in &slab_copies {
+                    let end = op.dst_offset.saturating_add(op.size);
+                    if written.get(&op.dst).is_some_and(|spans| spans.meets(op.dst_offset, end)) {
+                        batcher.flush(&mut emit);
+                        self.backend.cmd_barrier(cmd, &[waw], &[], &[]);
+                        written.clear();
+                    }
+                    written.entry(op.dst).or_default().add(op.dst_offset, end);
+                    let region = CopyBufferRegion { dst_offset: op.dst_offset, src_offset: op.src_offset, size: op.size };
+                    batcher.push(op.dst, op.src, region, &mut emit);
+                    COPY_BYTES.fetch_add(op.size, Ordering::Relaxed);
+                }
+                batcher.flush(&mut emit);
+                batch.held.push(Box::new(slab_copies));
             }
 
             let trailing = GlobalBarrier {

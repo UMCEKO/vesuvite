@@ -1,6 +1,12 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Whether a write declared in frame `last` (0: never) is within two frames of `now`.
+#[cfg(target_os = "linux")]
+pub(super) fn gpu_write_within(last: u64, now: u64) -> bool {
+    last != 0 && last.saturating_add(2) >= now
+}
+
 impl Shadow {
     /// Shaders of `list` may write `[address, address + len)` of the copy
     /// (unordered access): after the list's submission has run, the range
@@ -14,6 +20,10 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
+        #[cfg(target_os = "linux")]
+        self.last_gpu_write_frame.store(crate::frame::current().max(1), Ordering::Release);
+        #[cfg(target_os = "linux")]
+        crate::memory::invalidate_slab_pages(address, len.min(self.left(address)));
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
@@ -88,6 +98,8 @@ impl Shadow {
         if self.owned {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.settle_slab_gpu_copies();
         if self.mapped {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
@@ -382,6 +394,18 @@ impl Shadow {
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether shader writes were declared this frame or the two before, held by a submission or not.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn gpu_write_recent(&self) -> bool {
+        gpu_write_within(self.last_gpu_write_frame.load(Ordering::Acquire), crate::frame::current().max(1))
+    }
+
+    /// Whether a refresh may be a GPU copy from title slabs, leaving the CPU side stale.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_zero_copy_refresh(&self) -> bool {
+        crate::titleslab::enabled() && !self.carded() && !self.writes_pending() && !self.gpu_write_recent()
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave

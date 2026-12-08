@@ -3,7 +3,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
+use larp_gpu_abi::{
+    BackendError, BackendResult, BarrierAccess, BarrierSync, BufferBarrier, BufferId, HostBackend,
+    ImportedRange, MemoryKind, MemoryPool, QueueKind,
+};
+use larp_gpu_vk::VulkanBackend;
 use larp_gpu_vk::instance::VkInstance;
+
+use super::{create_backend, submit_and_wait};
 
 // glslc --target-env=vulkan1.3 -O: dst.w[i] = src.w[i] ^ key, with src/dst as buffer references.
 const XOR_SPV: &[u32] = &[
@@ -710,4 +717,111 @@ fn title_zero_copy_probe() {
     if let Err(e) = bench(&gpu) {
         zc("bench.error", e);
     }
+}
+
+const IMPORT_LEN: usize = 256 << 10;
+const IMPORT_ALIGN: usize = 64 << 10;
+
+fn pattern_byte(i: usize) -> u8 {
+    (i.wrapping_mul(131).wrapping_add(7) & 0xFF) as u8
+}
+
+fn copy_through_card(backend: &VulkanBackend, src: BufferId, len: u64) -> Vec<u8> {
+    let card = backend
+        .create_buffer(MemoryKind::Card, MemoryPool::Copies, len, false, false)
+        .expect("create Card buffer");
+    let readback = backend
+        .create_buffer(
+            MemoryKind::ReadBack,
+            MemoryPool::ReadBack,
+            len,
+            false,
+            false,
+        )
+        .expect("create ReadBack buffer");
+    let readback_ptr = backend
+        .buffer_mapped_ptr(readback)
+        .expect("readback mapped");
+    unsafe { std::ptr::write_bytes(readback_ptr, 0xEE, len as usize) };
+    let cmd = backend
+        .create_cmd_list(QueueKind::Graphics, true)
+        .expect("create_cmd_list");
+    backend.cmd_copy_buffer_region(cmd, card, 0, src, 0, len);
+    backend.cmd_barrier(
+        cmd,
+        &[],
+        &[],
+        &[BufferBarrier {
+            sync: [BarrierSync::COPY.0, BarrierSync::COPY.0],
+            access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COPY_SOURCE.0],
+            buffer: card,
+            offset: 0,
+            size: len,
+        }],
+    );
+    backend.cmd_copy_buffer_region(cmd, readback, 0, card, 0, len);
+    submit_and_wait(backend, QueueKind::Graphics, cmd);
+    let mut out = vec![0u8; len as usize];
+    unsafe { std::ptr::copy_nonoverlapping(readback_ptr, out.as_mut_ptr(), len as usize) };
+    backend.destroy_cmd_list(cmd);
+    backend.destroy_buffer(readback);
+    backend.destroy_buffer(card);
+    out
+}
+
+#[test]
+fn title_zero_copy_backend_import() {
+    let backend = create_backend();
+    let len = IMPORT_LEN as u64;
+    let fd = Memfd::new(IMPORT_LEN).expect("memfd");
+    let map_a = Mapping::new(Some(fd.0), IMPORT_LEN, IMPORT_ALIGN).expect("map A");
+    let map_b = Mapping::new(Some(fd.0), IMPORT_LEN, IMPORT_ALIGN).expect("map B");
+    let map_ro = Mapping::new(Some(fd.0), IMPORT_LEN, IMPORT_ALIGN).expect("map RO");
+    let expected: Vec<u8> = (0..IMPORT_LEN).map(pattern_byte).collect();
+    unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(), map_a.ptr, IMPORT_LEN) };
+
+    let unsupported =
+        |r: BackendResult<ImportedRange>| matches!(r, Err(BackendError::Unsupported(_)));
+    assert!(unsupported(
+        backend.import_host_memory(unsafe { map_b.ptr.add(1) }, len)
+    ));
+    assert!(unsupported(backend.import_host_memory(map_b.ptr, 0)));
+    assert!(unsupported(backend.import_host_memory(map_b.ptr, len - 1)));
+    assert!(unsupported(
+        backend.import_host_memory(std::ptr::null_mut(), len)
+    ));
+
+    let range = backend
+        .import_host_memory(map_b.ptr, len)
+        .expect("import memfd alias B");
+    assert_ne!(range.gpu_va, 0);
+    assert_eq!(range.len, len);
+    assert_eq!(backend.buffer_gpu_address(range.buffer), range.gpu_va);
+    assert_eq!(backend.buffer_mapped_ptr(range.buffer), Some(map_b.ptr));
+    let got = copy_through_card(&backend, range.buffer, len);
+    let bad = got.iter().zip(&expected).filter(|(g, e)| g != e).count();
+    zc("backend_import.rw_mismatches", bad);
+    assert_eq!(
+        bad, 0,
+        "GPU read of imported alias differs from CPU pattern"
+    );
+    backend.release_import(range.buffer);
+
+    unsafe { libc::mprotect(map_ro.ptr.cast(), IMPORT_LEN, libc::PROT_READ) };
+    match backend.import_host_memory(map_ro.ptr, len) {
+        Ok(ro) => {
+            let got = copy_through_card(&backend, ro.buffer, len);
+            let bad = got.iter().zip(&expected).filter(|(g, e)| g != e).count();
+            zc(
+                "backend_import.prot_read",
+                format_args!("imported mismatches={bad}"),
+            );
+            assert_eq!(bad, 0, "GPU read of PROT_READ import differs");
+            backend.release_import(ro.buffer);
+        }
+        Err(e) => zc("backend_import.prot_read", format_args!("clean Err: {e}")),
+    }
+    drop(map_ro);
+    drop(map_b);
+    drop(map_a);
 }

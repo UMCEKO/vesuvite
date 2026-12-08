@@ -147,6 +147,17 @@ pub(super) fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize;
     true
 }
 
+/// The section id and byte offset in its window that title address `va` shows, if a view of a windowed section holds it.
+pub fn backing_of(va: usize) -> Option<(u64, u64)> {
+    let physical = physical();
+    let (&base, (len, slice)) = physical.views.range(..=va).next_back()?;
+    if base + len <= va {
+        return None;
+    }
+    let window = slice.section.5.as_ref()?;
+    Some((window.id(), (slice.index * PAGE + (va - base)) as u64))
+}
+
 /// Whether every page of `pages` is shown at `base` on, page after page, by
 /// the views mapped now: mapping them there again changes nothing.
 pub(super) fn shown_already(physical: &Physical, base: usize, pages: &[usize]) -> bool {
@@ -300,7 +311,31 @@ pub(super) fn map_joined(physical: &mut Physical, mut base: usize, mut len: usiz
         // One placeholder under the view to be: `map` then maps at once.
         join(physical, base, len);
     }
-    map(physical, base, len, slice, fresh)
+    let mapped = map(physical, base, len, slice, fresh);
+    if !mapped && joined > 0 {
+        forget_unviewed(physical, base, len);
+    }
+    mapped
+}
+
+/// Tells the GPU side that the parts of `[base, base + len)` no view covers are gone.
+fn forget_unviewed(physical: &Physical, base: usize, len: usize) {
+    let end = base + len;
+    let mut cursor = base;
+    let held = physical
+        .views
+        .range(..=base)
+        .next_back()
+        .filter(|(at, (size, _))| *at + size > base);
+    for (&at, &(size, _)) in held.into_iter().chain(physical.views.range(base + 1..end)) {
+        if at > cursor {
+            larp_gpu::titleslab::view_unmapped(cursor, at - cursor);
+        }
+        cursor = cursor.max(at + size);
+    }
+    if cursor < end {
+        larp_gpu::titleslab::view_unmapped(cursor, end - cursor);
+    }
 }
 
 /// The bytes a mapping of `[from, to)` changes with the neighbours
@@ -503,6 +538,9 @@ pub(super) fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice
         slice.section.0 as usize,
         (slice.index * PAGE) as u64,
     );
+    if let Some(window) = &slice.section.5 {
+        larp_gpu::titleslab::view_mapped(base, len, window.id(), (slice.index * PAGE) as u64);
+    }
     physical.views.insert(base, (len, slice));
     larp_gpu::title_memory_view_call(true, len / PAGE, physical.views.len());
     true
@@ -626,6 +664,7 @@ pub(super) fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if gone_end < at + size {
             larp_gpu::title_memory_view_again(gone_end, at + size - gone_end);
         }
+        larp_gpu::titleslab::view_unmapped(gone, gone_end - gone);
         #[cfg(windows)]
         let unmapped = larp_gpu::mapping_call(true, || unsafe {
             UnmapViewOfFile2(
@@ -655,12 +694,14 @@ pub(super) fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if again > 0 {
             larp_gpu::title_memory_view_cut(again / PAGE);
         }
-        if at < base {
-            map(physical, at, base - at, slice.clone(), (at, at));
+        if at < base && !map(physical, at, base - at, slice.clone(), (at, at)) {
+            forget_unviewed(physical, at, base - at);
         }
         if at + size > end {
             let index = slice.index + (end - at) / PAGE;
-            map(physical, end, at + size - end, Slice { index, ..slice }, (end, end));
+            if !map(physical, end, at + size - end, Slice { index, ..slice }, (end, end)) {
+                forget_unviewed(physical, end, at + size - end);
+            }
         }
     }
 }

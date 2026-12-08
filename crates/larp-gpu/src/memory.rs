@@ -75,16 +75,13 @@ const SECTION: u64 = crate::pieces::LARGE;
 struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (HostBuffer, *mut u32, u64),
-    /// CPU mirror of directory copy numbers only. Zero means no copy;
-    /// page offsets live only in the GPU-facing directory.
+    /// CPU mirror of directory copy numbers only (0: no copy); offsets live only in the directory.
     copy_numbers: Vec<CopyNumber>,
     faults: (HostBuffer, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`; None: a number given back
-    /// ([`Memory::give_back`]), free for the next copy.
+    /// Copy `n` is `copies[n - 1]`; None: a number given back ([`Memory::give_back`]), free.
     copies: Vec<Option<Numbered>>,
-    /// Numbered copies by their `Arc` (its address while numbered) and
-    /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), CopyNumber>,
+    /// Numbered copies by [`CopyKey`]: backing and section (`u64::MAX` for a whole copy).
+    by_shadow: HashMap<CopyKey, CopyNumber>,
     /// Zero-based copy indices given back, free.
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
@@ -99,11 +96,35 @@ struct Memory {
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Slabs whose numbers were given back, let go with the lock let go ([`LetGo`]).
+    #[cfg(target_os = "linux")]
+    evicted: Vec<Arc<crate::titleslab::ImportedSlab>>,
+}
+
+enum CopyBacking {
+    Shadow(Arc<Shadow>),
+    #[cfg(target_os = "linux")] Slab(Arc<crate::titleslab::ImportedSlab>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CopyKey {
+    Shadow(usize, u64),
+    #[cfg(target_os = "linux")] Slab(u64, u64),
+}
+
+impl CopyBacking {
+    fn shadow(&self) -> Option<&Arc<Shadow>> {
+        match self { Self::Shadow(s) => Some(s), #[cfg(target_os = "linux")] Self::Slab(_) => None }
+    }
+
+    fn buffer(&self) -> &HostBuffer {
+        match self { Self::Shadow(s) => &s.buffer, #[cfg(target_os = "linux")] Self::Slab(s) => &s.buffer }
+    }
 }
 
 /// A numbered copy.
 struct Numbered {
-    shadow: Arc<Shadow>,
+    backing: CopyBacking,
     /// Which hand-out of its number this is (unique over the run).
     id: u64,
     /// The last frame something named one of its pages (a root view, a
@@ -120,12 +141,21 @@ struct Numbered {
 impl Numbered {
     /// The title memory the number stands for: the copy's, or its section's.
     fn span(&self) -> (u64, u64) {
-        let (start, len) = self.shadow.span();
+        let (start, len) = match &self.backing {
+            CopyBacking::Shadow(s) => s.span(),
+            #[cfg(target_os = "linux")]
+            CopyBacking::Slab(s) => (0, s.len),
+        };
         self.section.map_or((start, len), |(at, n)| (start + at, n))
     }
 
-    fn key(&self) -> (usize, u64) {
-        (Arc::as_ptr(&self.shadow) as usize, self.section.map_or(u64::MAX, |s| s.0))
+    fn key(&self) -> CopyKey {
+        let at = self.section.map_or(u64::MAX, |s| s.0);
+        match &self.backing {
+            CopyBacking::Shadow(s) => CopyKey::Shadow(Arc::as_ptr(s) as usize, at),
+            #[cfg(target_os = "linux")]
+            CopyBacking::Slab(s) => CopyKey::Slab(s.section_id, at),
+        }
     }
 }
 
@@ -172,22 +202,24 @@ fn orphans_let_go() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v == "1"))
 }
 
-/// What [`Memory::orphans`] gave, let go when dropped: declared before the
-/// table's guard, so with its lock let go, and once no submission running
-/// now may still read them (`crate::host::retire`).
-struct LetGo(Vec<Arc<Shadow>>);
+/// What [`Memory::orphans`] gave and the slabs evicted, retired when dropped after the table's guard; and its deferred vacates.
+#[derive(Default)]
+struct LetGo(Vec<Arc<Shadow>>, #[cfg(target_os = "linux")] Vec<Arc<crate::titleslab::ImportedSlab>>);
 
 impl Drop for LetGo {
     fn drop(&mut self) {
-        for shadow in self.0.drain(..) {
-            crate::host::retire(shadow);
-        }
+        self.0.drain(..).for_each(crate::host::retire);
+        #[cfg(target_os = "linux")]
+        DEFERRED.take().into_iter().flatten().for_each(|(at, len)| invalidate_slab_pages(at, len));
+        #[cfg(target_os = "linux")]
+        self.1.drain(..).for_each(crate::titleslab::retire_slab);
     }
 }
 
-/// For the memory line (`crate::shadow::memory_line`): the copies numbered
-/// now and their bytes, of them those nothing named in the last
-/// [`IDLE_FRAMES`] frames and their bytes, and [`ORPHANS`].
+#[cfg(target_os = "linux")]
+thread_local!(static DEFERRED: std::cell::RefCell<Option<Vec<(u64, u64)>>> = const { std::cell::RefCell::new(None) });
+
+/// For the memory line: copies numbered and bytes, of them idle for [`IDLE_FRAMES`] frames and bytes, and [`ORPHANS`].
 pub(crate) fn held() -> [u64; 6] {
     use std::sync::atomic::Ordering::Relaxed;
     let mut out = [0u64; 6];
@@ -208,9 +240,7 @@ pub(crate) fn held() -> [u64; 6] {
     out
 }
 
-/// Per frame, what the lists of shaders that read title memory by address
-/// asked of the refreshes ([`ready`]): lists that looked over the numbered
-/// copies, then copies and bytes brought up to date, and left out as idle.
+/// Per frame, what lists reading title memory by address asked of [`ready`]: lists, copies and bytes refreshed, left idle.
 static WHOLE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 const W_LISTS: usize = 0;
 const W_REFRESHED: usize = 1;
@@ -331,6 +361,7 @@ impl Memory {
             frame: u64::MAX,
             now: crate::frame::current(),
             refused: Default::default(),
+            evicted: Vec::new(),
         })
     }
 
@@ -351,8 +382,7 @@ impl Memory {
             return Ok(());
         }
         let start = page * PAGE;
-        // A shader's pointer, or a constant taken for an address, may be
-        // anything: only memory the title has.
+        // A shader's pointer, or a constant taken for an address, may be anything: only memory the title has.
         if self.refused.contains(&page) {
             return Err("not the title's memory");
         }
@@ -361,8 +391,19 @@ impl Memory {
             self.refused.insert(page);
             return Err("not the title's memory");
         }
-        // The copy a root view at that address would get; a buffer that
-        // ends inside the page is passed over for what holds all of it.
+        #[cfg(target_os = "linux")]
+        if !crate::shadow::page_uses_shadow(start, PAGE)
+            && let Some(rp) = crate::titleslab::resolve_page(start, PAGE)
+        {
+            let key = CopyKey::Slab(rp.slab.section_id, rp.chunk_offset);
+            let n = self.numbered(key, || {
+                let free = |p: u64| !crate::shadow::page_uses_shadow(p * PAGE, PAGE);
+                let pages = crate::titleslab::slab_view_pages(&rp, PAGE, u64::from(MEMORY_PAGES) - 1, free);
+                (CopyBacking::Slab(rp.slab.clone()), Some((rp.chunk_offset, rp.chunk_len)), pages)
+            })?;
+            return Ok(self.place(page, n, rp.page_offset));
+        }
+        // The copy a root view at that address would get; a buffer ending inside the page is passed over.
         let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
         let Some(shadow) = crate::shadow::find(start, 1)
             .filter(whole)
@@ -386,65 +427,59 @@ impl Memory {
             let at = (start - first) / SECTION * SECTION;
             (at, SECTION.min(len - at))
         });
-        let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
-        let n = match self.by_shadow.get(&key) {
-            Some(&n) => usize::from(n),
-            None => {
-                let Some(n) = self.number() else {
-                    NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(
-                            COPIES,
-                            "title memory by address: no number left for another copy (none given back: every \
-                             numbered copy was named in the last frames); its pages read zeros"
-                        )
-                    });
-                    return Err("no number left for another copy");
-                };
-                self.handed += 1;
-                self.by_shadow.insert(
-                    key,
-                    CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
-                );
-                // Every page the copy holds whole, not only the one asked
-                // for: a structure is more than 64 KiB.
-                // shortcut: a page of a title buffer inside this one that
-                // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
-                let (first, len) = {
-                    let (first, len) = shadow.span();
-                    section.map_or((first, len), |(at, n)| (first + at, n))
-                };
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
-                    }
-                    at += PAGE;
-                }
-                self.copies[n] = Some(Numbered {
-                    shadow: shadow.clone(),
-                    id: self.handed,
-                    used: std::cell::Cell::new(self.now),
-                    pages,
-                    section,
-                });
-                n
-            }
-        };
+        let key = CopyKey::Shadow(Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
+        let n = self.numbered(key, || {
+            // Every page the copy holds whole (a structure is over 64 KiB); a nested buffer's page gets it too.
+            let (first, len) = shadow.span();
+            let (first, len) = section.map_or((first, len), |(at, n)| (first + at, n));
+            let pages = (first.next_multiple_of(PAGE)..(first + len).saturating_sub(PAGE - 1))
+                .step_by(PAGE as usize)
+                .take_while(|at| at / PAGE < u64::from(MEMORY_PAGES) - 1)
+                .map(|at| (at / PAGE, (at - first) as u32))
+                .collect();
+            (CopyBacking::Shadow(shadow.clone()), section, pages)
+        })?;
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
+        Ok(self.place(page, n, offset as u32))
+    }
+
+    /// The index of the copy under `key`, numbered now if it was not; `make` gives its backing, section and whole pages (page, offset).
+    fn numbered(&mut self, key: CopyKey, make: impl FnOnce() -> (CopyBacking, Option<(u64, u64)>, Vec<(u64, u32)>)) -> Result<usize, &'static str> {
+        if let Some(&n) = self.by_shadow.get(&key) {
+            return Ok(usize::from(n));
+        }
+        let Some(n) = self.number() else {
+            NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    COPIES,
+                    "title memory by address: no number left for another copy (none given back: every \
+                     numbered copy was named in the last frames); its pages read zeros"
+                )
+            });
+            return Err("no number left for another copy");
+        };
+        self.handed += 1;
+        self.by_shadow.insert(key, CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
+        let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+        let (backing, section, whole) = make();
+        let mut pages = Vec::new();
+        for (page, offset) in whole {
+            if self.copy_number(page) == 0 {
+                self.fill(page, number, offset);
+                pages.push(page as u32);
+            }
+        }
+        let used = std::cell::Cell::new(self.now);
+        self.copies[n] = Some(Numbered { backing, id: self.handed, used, pages, section });
+        Ok(n)
+    }
+
+    /// Gives `page` the copy at index `n` at `offset`, if it has none, and notes the copy used.
+    fn place(&mut self, page: u64, n: usize, offset: u32) {
         if self.copy_number(page) == 0 {
-            self.fill(
-                page,
-                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                offset as u32,
-            );
+            self.fill(page, CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"), offset);
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
             }
@@ -452,7 +487,6 @@ impl Memory {
         if let Some(Some(c)) = self.copies.get(n) {
             c_used(c, self.now);
         }
-        Ok(())
     }
 
     /// Copy number for a directory page (0: no copy).
@@ -521,7 +555,11 @@ impl Memory {
     /// next brought up to date, and the copy is let go by its other holders
     /// in their time.
     fn give_back(&mut self, n: usize) {
-        drop(self.take_back(n));
+        match self.take_back(n) {
+            #[cfg(target_os = "linux")]
+            Some(Numbered { backing: CopyBacking::Slab(slab), .. }) => self.evicted.push(slab),
+            c => drop(c),
+        }
     }
 
     /// [`Memory::give_back`], with the copy that had the number.
@@ -553,14 +591,13 @@ impl Memory {
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
+            .filter(|(_, c)| c.backing.shadow().is_some_and(|s| orphaned(Arc::strong_count(s), c.used.get(), now)))
             .map(|(n, _)| n)
             .collect();
-        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        let taken = numbers.into_iter().filter_map(|n| self.take_back(n));
+        let gone: Vec<Arc<Shadow>> = taken.filter_map(|c| c.backing.shadow().cloned()).collect();
         if !gone.is_empty() {
-            // No number was handed out, but the view heaps' slots of these
-            // show the null view from their next look on (`ready`): a slot
-            // keeps the buffer it views.
+            // No number was handed out, but the heaps' slots of these show the null view from their next look on.
             self.handed += 1;
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
             ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
@@ -616,7 +653,6 @@ fn c_used(c: &Numbered, now: u64) {
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
-
 /// Drops the per-heap run record when a title descriptor heap's `HostHeap`
 /// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
 /// lock is fine even when `MEMORY` was never made.
@@ -657,7 +693,7 @@ pub(crate) fn where_text() -> String {
     for c in m.copies.iter().flatten() {
         let (_, len) = c.span();
         let now = c.used.get() == m.now;
-        let place = c.shadow.placement();
+        let place = c.backing.shadow().map_or("titleslab", |s| s.placement());
         match by.iter_mut().find(|b| b.0 == place) {
             Some(b) => {
                 b.1 += 1;
@@ -739,7 +775,9 @@ pub(crate) fn ready(
     writes: bool,
 ) -> Option<Ready> {
     // Declared before the table's guard: dropped after it.
-    let mut let_go = LetGo(Vec::new());
+    let mut let_go = LetGo::default();
+    #[cfg(target_os = "linux")]
+    DEFERRED.set(Some(Vec::new()));
     let mut guard = memory();
     if guard.is_none() {
         *guard = Memory::new();
@@ -751,6 +789,8 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
+        #[cfg(target_os = "linux")]
+        crate::titleslab::flush_retired();
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
@@ -772,6 +812,8 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
+    #[cfg(target_os = "linux")]
+    let_go.1.append(&mut m.evicted);
     let key = std::ptr::from_ref(heap) as usize;
     if !m.heaps.contains_key(&key) {
         // Held for the heap's life: not given back with a list's slots.
@@ -794,7 +836,7 @@ pub(crate) fn ready(
                 Some(c) => {
                     let (_, len) = c.span();
                     let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    heap.raw_uav_at(run.base + 1 + n as u32, c.backing.buffer(), at, len);
                 }
                 None => heap.null_raw_uav_at(run.base + 1 + n as u32),
             }
@@ -805,26 +847,7 @@ pub(crate) fn ready(
     let base = run.base;
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
-    // Each copy once per list, whichever list numbered it. The title records
-    // its lists on several threads, so a copy can be numbered by another list
-    // (or by the frame's fault notes) after this list's first dispatch: this
-    // list's shaders reach it through the directory all the same, and a copy
-    // it has not brought up to date, or not declared written, would be read
-    // as it stands and its stores never looked for. Keyed by hand-out (a
-    // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
-    //
-    // Not every numbered copy: not one nothing named in the last
-    // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
-    // every list with such a shader brought all of them up to date: the 1,023
-    // copies of one run, over 4 GB a list, most of the 31 GB a frame asked of
-    // the refreshes.
-    // shortcut: a shader that reaches a page of an idle copy through a
-    // pointer it read (no root view, no constant, no fault: the page has its
-    // copy) reads it as it stands; the copy is brought up to date again once
-    // something names it.
+    // Each copy once per list (keyed by hand-out, looked over when numbers were handed out since), not idle ones: a shader reaching an idle copy's page by a read pointer reads it as it stands.
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
@@ -843,6 +866,14 @@ pub(crate) fn ready(
             if !list.first_use(key(each, c.id)) {
                 continue;
             }
+            let shadow = match &c.backing {
+                CopyBacking::Shadow(s) => s,
+                #[cfg(target_os = "linux")]
+                CopyBacking::Slab(slab) => {
+                    if each == 2 { list.hold(Box::new(Arc::clone(slab))) }
+                    continue;
+                }
+            };
             let (start, len) = c.span();
             if c.used.get() + IDLE_FRAMES <= now {
                 if each == 2 {
@@ -852,15 +883,15 @@ pub(crate) fn ready(
             }
             if each == 2 {
                 count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
+                shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+            } else if shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
                 // its copy through the directory is not a write of it
                 // (counted).
                 crate::bufobj::directory_declared();
             } else {
-                c.shadow.gpu_writes(list, start, len);
+                shadow.gpu_writes(list, start, len);
             }
         }
     }
@@ -898,13 +929,44 @@ pub(crate) fn host_buffer(
     Some((s.buffer, s.offset(address)))
 }
 
+/// Empties the directory pages of `[at, at + len)` a slab shows; inside [`ready`], once its lock is let go.
+#[cfg(target_os = "linux")]
+pub(crate) fn invalidate_slab_pages(at: u64, len: u64) {
+    if len == 0 || DEFERRED.with_borrow_mut(|d| d.as_mut().map(|v| v.push((at, len))).is_some()) {
+        return;
+    }
+    let mut guard = memory();
+    let Some(m) = guard.as_mut() else { return };
+    let last = at.saturating_add(len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
+    let slab = |n: CopyNumber| matches!(m.copies.get(usize::from(n).wrapping_sub(1)), Some(Some(Numbered { backing: CopyBacking::Slab(_), .. })));
+    let hit: Vec<u64> = (at / PAGE..last).filter(|&p| slab(m.copy_number(p))).collect();
+    hit.iter().for_each(|&p| m.empty(p));
+    for (i, c) in m.copies.iter_mut().enumerate().filter(|_| !hit.is_empty()) {
+        if let Some(Numbered { backing: CopyBacking::Slab(_), pages, .. }) = c {
+            pages.retain(|&p| usize::from(m.copy_numbers[p as usize]) == i + 1);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn invalidate_slab_section(section_id: u64) {
+    let mut taken = Vec::new();
+    if let Some(m) = memory().as_mut() {
+        let hit = |c: &Option<Numbered>| matches!(c, Some(Numbered { backing: CopyBacking::Slab(s), .. }) if s.section_id == section_id);
+        let found: Vec<usize> = (0..m.copies.len()).filter(|&n| hit(&m.copies[n])).collect();
+        taken.extend(found.into_iter().filter_map(|n| m.take_back(n)));
+        m.handed += u64::from(!taken.is_empty());
+    }
+    for c in taken {
+        if let CopyBacking::Slab(slab) = c.backing { crate::titleslab::retire_slab(slab) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A numbered copy another holder still has (the table that hands it
-    /// out, a list that reads it) keeps its number however long ago it was
-    /// named: its pages stay as shaders reach them.
+    /// A numbered copy another holder still has keeps its number however long ago it was named.
     #[test]
     fn a_numbered_copy_another_holder_has_keeps_its_number() {
         for holders in [2, 3, 64] {
@@ -914,9 +976,7 @@ mod tests {
         }
     }
 
-    /// One only the table holds goes once nothing named it for
-    /// [`IDLE_FRAMES`] frames, and not a frame earlier: the lists recorded
-    /// while it was named have run by then.
+    /// One only the table holds goes once nothing named it for [`IDLE_FRAMES`] frames, not a frame earlier.
     #[test]
     fn a_numbered_copy_only_the_table_holds_goes_once_idle() {
         let used = 100;
