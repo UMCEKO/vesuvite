@@ -63,98 +63,104 @@ fn async_probe_note(queue: usize, lists: usize, started: Instant) {
     }
 }
 
+pub(super) struct DiagBackSnap {
+    pub(super) dst: usize,
+    pub(super) present_seq: u64,
+    pub(super) bytes: Vec<u8>,
+}
+
+const DIAG_BACK_SNAP_MAX: usize = 4096;
+
+pub(super) fn diag_backs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DIAG_BACKS").is_ok_and(|v| v == "1"))
+}
+
+fn diag_backs_snaps() -> &'static Mutex<FastMap<u64, Vec<DiagBackSnap>>> {
+    static SNAPS: OnceLock<Mutex<FastMap<u64, Vec<DiagBackSnap>>>> = OnceLock::new();
+    SNAPS.get_or_init(|| Mutex::new(FastMap::default()))
+}
+
+pub(super) fn diag_backs_take(submission: u64) -> Vec<DiagBackSnap> {
+    diag_backs_snaps().lock().unwrap_or_else(|e| e.into_inner()).remove(&submission).unwrap_or_default()
+}
+
+pub(super) fn release_lock_then_settle<T>(guard: std::sync::MutexGuard<'_, T>, settle: impl FnOnce()) {
+    drop(guard);
+    settle();
+}
+
+pub(super) fn scan_range_hazard(
+    q: &InFlightQueue,
+    owner: Option<usize>,
+    from: usize,
+    to: usize,
+    acc: (u64, bool),
+) -> (u64, bool) {
+    let (mut need_fence, mut need_reaping) = acc;
+    if from >= to {
+        return acc;
+    }
+    let overlaps = |c: usize, d: usize| from < d && c < to;
+    if q.reaping && !need_reaping {
+        need_reaping = q.reaping_ranges.iter().any(|&(ro, ra, re)| owner != Some(ro) && overlaps(ra, re))
+            || q.reaping_writes.iter().any(|&(at, _, n)| overlaps(at, at.saturating_add(n)));
+    }
+    for entry in &q.entries {
+        if entry.fence_val <= need_fence {
+            continue;
+        }
+        let hit = entry
+            .gpu_writes
+            .iter()
+            .any(|(sh, a, len)| owner != Some(Arc::as_ptr(sh) as usize) && overlaps(*a, a.saturating_add(*len)))
+            || entry
+                .backs
+                .iter()
+                .any(|&(_, dst, [row, rows, pitch])| overlaps(dst, dst.saturating_add(backs_span(row, rows, pitch))))
+            || entry.writes.iter().any(|&(at, _, n)| overlaps(at, at.saturating_add(n)));
+        if hit {
+            need_fence = need_fence.max(entry.fence_val);
+        }
+    }
+    (need_fence, need_reaping)
+}
+
 impl Host {
     pub(super) fn settle_hazards_before_prepare(&self, lists: &[&HostList]) {
-        let (mut wait_fence, mut wait_reaping, active) = {
+        let (mut wait_fence, mut wait_reaping) = {
             let q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if q.entries.is_empty() && !q.reaping {
                 return;
             }
             let latest_fence = q.entries.back().map(|e| e.fence_val).unwrap_or(0);
-            let mut need_fence = 0u64;
-            let mut need_reaping = false;
-            let overlaps = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
-            let mut check_range = |owner: Option<usize>, from: usize, to: usize| {
-                if from >= to {
-                    return;
-                }
-                if q.reaping && !need_reaping {
-                    for &(ro, ra, re) in &q.reaping_ranges {
-                        if owner != Some(ro) && overlaps(from, to, ra, re) {
-                            need_reaping = true;
-                            break;
-                        }
-                    }
-                    if !need_reaping {
-                        for &(at, _, n) in &q.reaping_writes {
-                            if overlaps(from, to, at, at.saturating_add(n)) {
-                                need_reaping = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                for entry in q.entries.iter() {
-                    if entry.fence_val <= need_fence {
-                        continue;
-                    }
-                    let mut hit = false;
-                    for (sh, a, len) in &entry.gpu_writes {
-                        let ro = Arc::as_ptr(sh) as usize;
-                        if owner != Some(ro) && overlaps(from, to, *a, a.saturating_add(*len)) {
-                            hit = true;
-                            break;
-                        }
-                    }
-                    if !hit {
-                        for &(_, dst, [_, rows, pitch]) in &entry.backs {
-                            let len = rows.saturating_mul(pitch);
-                            if overlaps(from, to, dst, dst.saturating_add(len)) {
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    if !hit {
-                        for &(at, _, n) in &entry.writes {
-                            if overlaps(from, to, at, at.saturating_add(n)) {
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    if hit {
-                        need_fence = need_fence.max(entry.fence_val);
-                    }
-                }
-            };
+            let mut need = (0u64, false);
             for l in lists {
                 let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
                 if !d.work.is_empty() {
-                    need_fence = need_fence.max(latest_fence);
-                    need_reaping |= q.reaping;
+                    need = (need.0.max(latest_fence), need.1 || q.reaping);
                     break;
                 }
                 for step in &d.steps {
                     match step {
                         LinuxStep::Copy(dst, src, len) => {
-                            check_range(None, *src, src.saturating_add(*len));
-                            check_range(None, *dst, dst.saturating_add(*len));
+                            need = scan_range_hazard(&q, None, *src, src.saturating_add(*len), need);
+                            need = scan_range_hazard(&q, None, *dst, dst.saturating_add(*len), need);
                         }
                         LinuxStep::Fill(_, src, len) => {
-                            check_range(None, *src, src.saturating_add(*len));
+                            need = scan_range_hazard(&q, None, *src, src.saturating_add(*len), need);
                         }
                         LinuxStep::Refresh(sh, addr, len, _) | LinuxStep::Exact(sh, addr, len, _) => {
-                            let owner = Arc::as_ptr(sh) as usize;
-                            check_range(Some(owner), *addr, addr.saturating_add(*len));
+                            let owner = Some(Arc::as_ptr(sh) as usize);
+                            need = scan_range_hazard(&q, owner, *addr, addr.saturating_add(*len), need);
                         }
                         LinuxStep::GpuWrite(..) => {}
                     }
                 }
             }
-            (need_fence, need_reaping, true)
+            need
         };
-        if active && wait_fence == 0 {
+        if wait_fence == 0 {
             let mut spans: FastMap<usize, (Arc<crate::shadow::Shadow>, usize, usize)> = FastMap::default();
             for l in lists {
                 let d = l.deferred.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,6 +204,21 @@ impl Host {
             let wt = Instant::now();
             drop(self.reap_lock.lock().unwrap_or_else(|e| e.into_inner()));
             PROF_WAIT_HAZARD_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn diag_backs_snapshot(&self, flight: &InFlightSubmit) {
+        let present_seq = self.present_seq.load(Ordering::Acquire);
+        let snaps: Vec<DiagBackSnap> = flight
+            .backs
+            .iter()
+            .filter_map(|&(_, dst, [row, rows, pitch])| {
+                let mut bytes = vec![0u8; backs_span(row, rows, pitch).min(DIAG_BACK_SNAP_MAX)];
+                read_title(dst as *const u8, &mut bytes).then_some(DiagBackSnap { dst, present_seq, bytes })
+            })
+            .collect();
+        if !snaps.is_empty() {
+            diag_backs_snaps().lock().unwrap_or_else(|e| e.into_inner()).insert(flight.submission, snaps);
         }
     }
 
@@ -247,23 +268,9 @@ impl Host {
                 self.finish_entry_work(&mut flight);
                 self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
                 FINISHED.fetch_max(this_submission, Ordering::Release);
-                let mut had_trailing = false;
-                loop {
-                    let trailing = {
-                        let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.reaping_signals.is_empty() {
-                            q.reaping = false;
-                            q.reaping_writes.clear();
-                            q.reaping_ranges.clear();
-                            break;
-                        }
-                        std::mem::take(&mut q.reaping_signals)
-                    };
-                    had_trailing = true;
-                    for (fence, value) in trailing {
-                        crate::fence::set(fence as crate::object::This, value);
-                    }
-                }
+                let had_trailing = drain_trailing_signals(&self.in_flight, |fence, value| {
+                    crate::fence::set(fence as crate::object::This, value);
+                });
                 drop(flight);
                 self.sweep_retired();
                 had_trailing
@@ -272,6 +279,9 @@ impl Host {
                 poke_late_helper();
             }
         } else {
+            if diag_backs_on() {
+                diag_backs_take(this_submission);
+            }
             if let Some(cv) = copy_val {
                 self.wait_copy_fence(cv);
             }
@@ -371,6 +381,9 @@ impl Host {
             flight._held.append(&mut side.held);
             for l in lists {
                 l.take_for_flight(&mut flight);
+            }
+            if diag_backs_on() && !flight.backs.is_empty() {
+                self.diag_backs_snapshot(&flight);
             }
             static SYNC_EACH_LIST: OnceLock<usize> = OnceLock::new();
             let sync_min = *SYNC_EACH_LIST.get_or_init(|| {
@@ -542,14 +555,15 @@ impl Host {
                 }
                 start_reaper();
                 debug_assert!(STAGED_GFX.is_empty());
-                if let Some(v) = settle_after {
-                    let wt = Instant::now();
-                    if !self.wait_reaped(v) {
-                        tracing::error!(fence = v, "host: wait_reaped failed");
+                release_lock_then_settle(exec_guard, || {
+                    if let Some(v) = settle_after {
+                        let wt = Instant::now();
+                        if !self.wait_reaped(v) {
+                            tracing::error!(fence = v, "host: wait_reaped failed");
+                        }
+                        PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
-                    PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
-                drop(exec_guard);
+                });
             }
             None => {
                 debug_assert!(STAGED_GFX.is_empty());

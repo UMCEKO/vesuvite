@@ -96,11 +96,12 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
         return S_OK;
     }
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
+        // Late submissions (`crate::host::late`) may carry the signal: settling the one holding it sets it.
         if crate::host::late() {
             drop(waiters);
+            #[cfg(target_os = "linux")]
+            crate::host::settle_for_fence_value(this as usize, value, (&raw const fence.value) as usize);
+            #[cfg(not(target_os = "linux"))]
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;

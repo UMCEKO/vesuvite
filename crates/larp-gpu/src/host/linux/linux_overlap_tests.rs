@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use super::{
-    CopyRegionBatcher, CopySyncInput, CopySyncPlan, GfxSubmitInput, GfxSubmitPlan, HostList, PreBatch,
-    SettleMode, StagedGfx, SubmitSource, SubmitTally, SyncConfig, UploadRingState, can_sweep_retired,
-    compose_gfx_batch, intern_pipeline_name, needs_readback_settle, plan_copy_sync, plan_gfx_submit,
-    plan_pre_batch, plan_settle, resolve_sync_config, retire_present_lag, sparse_needs_copy_bridge,
+    CopyRegionBatcher, CopySyncInput, CopySyncPlan, FenceSettleTarget, GfxSubmitInput, GfxSubmitPlan, HostList,
+    InFlightQueue, InFlightSubmit, OwnedBuffer, PreBatch, SettleMode, StagedGfx, SubmitSource, SubmitTally,
+    SyncConfig, UploadRingState, backs_span, can_sweep_retired, compose_gfx_batch,
+    compute_drain_target, drain_ready, find_fence_settle_target, intern_pipeline_name, land_back_rows,
+    needs_readback_settle, plan_copy_sync, plan_gfx_submit, plan_pre_batch, plan_settle, release_lock_then_settle,
+    resolve_sync_config, retire_present_lag, retire_ready, route_late_signal, scan_range_hazard, sparse_needs_copy_bridge,
 };
 use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion, DEFAULT_FRAME_LATENCY, QueueKind};
 
@@ -83,17 +85,21 @@ fn frame_latency_comma_separated_modes_keep_flags_and_latency() {
 }
 
 #[test]
-fn readback_submits_settle_inline_whenever_frames_overlap() {
+fn readback_submits_settle_only_on_explicit_sync_mode() {
     assert!(!resolve_sync_config(None, None, 3, false, false).settles_backs());
     assert!(!resolve_sync_config(Some("0"), None, 3, false, false).settles_backs());
-    assert!(resolve_sync_config(Some("1"), None, 3, false, false).settles_backs());
-    assert!(resolve_sync_config(Some("2"), None, 3, false, false).settles_backs());
-    assert!(resolve_sync_config(None, Some("ring"), 3, false, false).settles_backs());
+    assert!(!resolve_sync_config(Some("1"), None, 3, false, false).settles_backs());
+    assert!(!resolve_sync_config(Some("2"), None, 3, false, false).settles_backs());
+    assert!(!resolve_sync_config(None, Some("ring"), 3, false, false).settles_backs());
+    assert!(!resolve_sync_config(None, Some("present1"), 3, false, false).settles_backs());
     assert!(resolve_sync_config(None, Some("backs"), 3, false, false).settles_backs());
     assert!(resolve_sync_config(None, Some("both"), 3, false, false).settles_backs());
+    assert!(resolve_sync_config(None, Some("nolatesig"), 3, false, false).settles_backs());
+    assert!(resolve_sync_config(Some("2"), Some("backs"), 3, false, false).settles_backs());
     assert!(!resolve_sync_config(None, Some("mapped"), 3, false, false).settles_backs());
     assert!(!resolve_sync_config(Some("1"), None, 1, false, false).settles_backs());
     assert!(!resolve_sync_config(Some("1"), None, 3, true, false).settles_backs());
+    assert!(resolve_sync_config(Some("1"), Some("backs"), 3, true, false).settles_backs());
 }
 
 #[test]
@@ -519,27 +525,326 @@ fn plan_settle_matrix() {
 }
 
 #[test]
-fn readback_settle_never_async_for_any_latency_or_mode() {
+fn readback_settle_is_async_at_any_latency_unless_a_sync_mode_asks() {
     assert_eq!(DEFAULT_FRAME_LATENCY, 0);
-    assert!(resolve_sync_config(Some("1"), None, 3, false, false).settles_backs());
-    assert!(resolve_sync_config(Some("2"), None, 3, false, false).settles_backs());
-    let mut settled_cases = 0usize;
+    let mut overlapped_async = 0usize;
     for lat in [None, Some("0"), Some("1"), Some("2")] {
         for mode in [None, Some("ring"), Some("backs"), Some("both"), Some("mapped"), Some("nolatesig")] {
             for slots in [1u32, 3] {
                 let cfg = resolve_sync_config(lat, mode, slots, false, false);
-                if cfg.settles_backs() {
-                    settled_cases += 1;
-                    let readback = needs_readback_settle(cfg, true, false);
-                    assert!(readback, "lat={lat:?} mode={mode:?} slots={slots}");
-                    assert_eq!(plan_settle(false, false, false, readback), SettleMode::Reaped, "lat={lat:?} mode={mode:?} slots={slots}");
+                let explicit = matches!(mode, Some("backs" | "both" | "nolatesig"));
+                let ctx = format!("lat={lat:?} mode={mode:?} slots={slots}");
+                assert_eq!(cfg.settles_backs(), explicit, "{ctx}");
+                let readback = needs_readback_settle(cfg, true, false);
+                assert_eq!(readback, explicit, "{ctx}");
+                let want = if explicit { SettleMode::Reaped } else { SettleMode::Async };
+                assert_eq!(plan_settle(false, false, false, readback), want, "{ctx}");
+                if !explicit && cfg.frame_latency > 0 {
+                    overlapped_async += 1;
+                }
+                let mapped = needs_readback_settle(cfg, false, true);
+                assert_eq!(mapped, matches!(mode, Some("both" | "mapped" | "nolatesig")), "{ctx}");
+            }
+        }
+    }
+    assert!(overlapped_async > 0);
+    let idle = resolve_sync_config(None, None, 3, false, false);
+    assert_eq!(plan_settle(false, false, false, needs_readback_settle(idle, false, false)), SettleMode::Async);
+}
+
+fn flight(fence_val: u64, submission: u64) -> InFlightSubmit {
+    InFlightSubmit { fence_val, submission, ..InFlightSubmit::default() }
+}
+
+fn back(n: u32, dst: usize, layout: [usize; 3]) -> (OwnedBuffer, usize, [usize; 3]) {
+    (OwnedBuffer::new(BufferId::from_parts(800 + n, 1)), dst, layout)
+}
+
+fn queue_of(entries: Vec<InFlightSubmit>) -> InFlightQueue {
+    InFlightQueue { entries: entries.into(), ..InFlightQueue::default() }
+}
+
+#[test]
+fn backs_span_covers_last_row_exactly() {
+    assert_eq!(backs_span(80, 1, 128), 80);
+    assert_eq!(backs_span(16, 1, 128), 16);
+    assert_eq!(backs_span(100, 3, 128), 356);
+    assert_eq!(backs_span(256, 2, 256), 512);
+    assert_eq!(backs_span(0, 3, 128), 0);
+    assert_eq!(backs_span(100, 0, 128), 0);
+    assert_eq!(backs_span(0, 0, 0), 0);
+    assert_eq!(backs_span(usize::MAX, 2, usize::MAX), usize::MAX);
+}
+
+#[test]
+fn land_back_rows_reads_256_aligned_source_rows_into_title_pitch() {
+    let mut calls = Vec::new();
+    let span = land_back_rows(0x1000, [100, 3, 128], |s, d, n| calls.push((s, d, n)));
+    assert_eq!(calls, vec![(0, 0x1000, 100), (256, 0x1080, 100), (512, 0x1100, 100)]);
+    assert_eq!(span, 356);
+    let (_, last_dst, last_len) = *calls.last().unwrap();
+    assert_eq!(last_dst + last_len, 0x1000 + span);
+
+    for (row, want_src_pitch) in [(80usize, 256usize), (16, 256), (256, 256), (257, 512)] {
+        let mut rows = Vec::new();
+        let span = land_back_rows(0x2000, [row, 2, 1024], |s, d, n| rows.push((s, d, n)));
+        assert_eq!(rows, vec![(0, 0x2000, row), (want_src_pitch, 0x2400, row)], "row={row}");
+        assert_eq!(span, 1024 + row);
+    }
+
+    let mut single = Vec::new();
+    assert_eq!(land_back_rows(0x3000, [80, 1, 128], |s, d, n| single.push((s, d, n))), 80);
+    assert_eq!(single, vec![(0, 0x3000, 80)]);
+    single.clear();
+    assert_eq!(land_back_rows(0x3000, [16, 1, 128], |s, d, n| single.push((s, d, n))), 16);
+    assert_eq!(single, vec![(0, 0x3000, 16)]);
+
+    let mut none = 0usize;
+    assert_eq!(land_back_rows(0x4000, [0, 4, 128], |_, _, _| none += 1), 0);
+    assert_eq!(land_back_rows(0x4000, [64, 0, 128], |_, _, _| none += 1), 0);
+    assert_eq!(none, 0);
+}
+
+#[test]
+fn route_late_signal_prefers_newest_entry_then_active_reap_then_refuses() {
+    let mut idle = InFlightQueue::default();
+    assert!(!route_late_signal(&mut idle, 0xf0, 1));
+    assert!(idle.reaping_signals.is_empty());
+
+    let mut reaping = InFlightQueue { reaping: true, ..InFlightQueue::default() };
+    assert!(route_late_signal(&mut reaping, 0xf0, 2));
+    assert_eq!(reaping.reaping_signals, vec![(0xf0, 2)]);
+
+    let mut busy = queue_of(vec![flight(10, 1), flight(11, 2)]);
+    busy.reaping = true;
+    assert!(route_late_signal(&mut busy, 0xf0, 3));
+    assert!(busy.entries[0].signals.is_empty());
+    assert_eq!(busy.entries[1].signals, vec![(0xf0, 3)]);
+    assert!(busy.reaping_signals.is_empty());
+}
+
+#[test]
+fn drain_ready_pops_completed_entries_in_fifo_order_with_exact_back_ranges() {
+    let mut e1 = flight(10, 1);
+    e1.backs.push(back(1, 0x1000, [100, 3, 128]));
+    e1.writes.push((0x9000, crate::queue::Written::Value(5), 8));
+    let mut e2 = flight(11, 2);
+    e2.backs.push(back(2, 0x5000, [80, 1, 128]));
+    let e3 = flight(12, 3);
+    let mut q = queue_of(vec![e1, e2, e3]);
+    q.reaping_ranges.push((0, 0xdead, 0xbeef));
+
+    let (ready, stray) = drain_ready(&mut q, 11);
+    assert_eq!(ready.iter().map(|e| e.fence_val).collect::<Vec<_>>(), vec![10, 11]);
+    assert!(stray.is_empty());
+    assert_eq!(q.entries.iter().map(|e| e.fence_val).collect::<Vec<_>>(), vec![12]);
+    assert!(q.reaping);
+    assert_eq!(q.reaping_ranges, vec![(0, 0x1000, 0x1000 + 356), (0, 0x5000, 0x5000 + 80)]);
+    assert_eq!(q.reaping_writes.len(), 1);
+    assert_eq!(q.reaping_writes[0].0, 0x9000);
+
+    let mut quiet = queue_of(vec![flight(20, 4)]);
+    quiet.reaping_signals.push((0xf0, 7));
+    let (none, stray) = drain_ready(&mut quiet, 19);
+    assert!(none.is_empty());
+    assert_eq!(stray, vec![(0xf0, 7)]);
+    assert!(!quiet.reaping);
+
+    let mut mid_reap = InFlightQueue { reaping: true, ..InFlightQueue::default() };
+    mid_reap.reaping_signals.push((0xf0, 8));
+    let (none, stray) = drain_ready(&mut mid_reap, 100);
+    assert!(none.is_empty());
+    assert!(stray.is_empty());
+    assert_eq!(mid_reap.reaping_signals, vec![(0xf0, 8)]);
+}
+
+#[derive(Debug, PartialEq)]
+enum ReapEv {
+    Land(u64, usize),
+    Signal(usize, u64),
+    Retired(u64, u64),
+}
+
+#[test]
+fn retire_ready_lands_backs_before_entry_and_trailing_signals() {
+    use std::sync::Mutex;
+
+    let mut e1 = flight(10, 1);
+    e1.backs.push(back(3, 0x1000, [100, 3, 128]));
+    e1.signals.push((0xa0, 1));
+    let mut e2 = flight(11, 2);
+    e2.backs.push(back(4, 0x2000, [16, 1, 128]));
+    e2.signals.push((0xb0, 2));
+    let in_flight = Mutex::new(queue_of(vec![e1, e2]));
+    let ready = {
+        let mut q = in_flight.lock().unwrap();
+        let (ready, stray) = drain_ready(&mut q, 11);
+        assert!(stray.is_empty());
+        ready
+    };
+    let log = std::cell::RefCell::new(Vec::new());
+    let (recycles, poke) = retire_ready(
+        &in_flight,
+        ready,
+        |entry| {
+            let mut q = in_flight.lock().unwrap();
+            assert!(q.reaping);
+            for &(_, dst, [row, rows, pitch]) in &entry.backs {
+                let end = dst + backs_span(row, rows, pitch);
+                assert!(q.reaping_ranges.contains(&(0, dst, end)));
+            }
+            let landed: usize = entry.backs.iter().map(|b| land_back_rows(b.1, b.2, |_, _, _| {})).sum();
+            log.borrow_mut().push(ReapEv::Land(entry.fence_val, landed));
+            entry.backs.clear();
+            if entry.fence_val == 10 {
+                assert!(route_late_signal(&mut q, 0xc0, 9));
+            }
+        },
+        |fence, value| log.borrow_mut().push(ReapEv::Signal(fence, value)),
+        |fence_val, submission| log.borrow_mut().push(ReapEv::Retired(fence_val, submission)),
+    );
+    assert!(recycles.is_empty());
+    assert!(poke);
+    assert_eq!(
+        log.into_inner(),
+        vec![
+            ReapEv::Land(10, 356),
+            ReapEv::Signal(0xa0, 1),
+            ReapEv::Retired(10, 1),
+            ReapEv::Land(11, 16),
+            ReapEv::Signal(0xb0, 2),
+            ReapEv::Retired(11, 2),
+            ReapEv::Signal(0xc0, 9),
+        ]
+    );
+    let q = in_flight.lock().unwrap();
+    assert!(!q.reaping);
+    assert!(q.reaping_ranges.is_empty());
+    assert!(q.reaping_writes.is_empty());
+    assert!(q.reaping_signals.is_empty());
+}
+
+#[test]
+fn fence_settle_targets_only_the_submission_carrying_the_signal() {
+    const F: usize = 0xf0;
+    assert_eq!(find_fence_settle_target(&InFlightQueue::default(), F, 1, 0x5000), FenceSettleTarget::None);
+
+    let mut e1 = flight(10, 1);
+    e1.signals.push((F, 1));
+    let mut e2 = flight(11, 2);
+    e2.signals.push((F, 2));
+    e2.signals.push((0xe0, 9));
+    let e3 = flight(12, 3);
+    let mut q = queue_of(vec![e1, e2, e3]);
+    assert_eq!(find_fence_settle_target(&q, F, 1, 0), FenceSettleTarget::WaitReaped(10));
+    assert_eq!(find_fence_settle_target(&q, F, 2, 0), FenceSettleTarget::WaitReaped(11));
+    assert_eq!(find_fence_settle_target(&q, 0xe0, 3, 0), FenceSettleTarget::WaitReaped(11));
+    assert_eq!(find_fence_settle_target(&q, F, 3, 0), FenceSettleTarget::WaitIdle);
+    assert_eq!(find_fence_settle_target(&q, 0xd0, 1, 0), FenceSettleTarget::WaitIdle);
+    q.reaping = true;
+    assert_eq!(find_fence_settle_target(&q, F, 2, 0), FenceSettleTarget::WaitReaped(11));
+    assert_eq!(find_fence_settle_target(&q, F, 3, 0), FenceSettleTarget::WaitReaping);
+
+    let reaping_only = InFlightQueue { reaping: true, ..InFlightQueue::default() };
+    assert_eq!(find_fence_settle_target(&reaping_only, F, 1, 0x5000), FenceSettleTarget::WaitReaping);
+
+    let w = crate::queue::Written::Value(4);
+    let mut a = flight(20, 4);
+    a.writes.push((0x4ff8, w, 8));
+    let mut b = flight(21, 5);
+    b.writes.push((0x4ffc, w, 8));
+    let mut c = flight(22, 6);
+    c.writes.push((0x5008, w, 8));
+    let writes = queue_of(vec![a, b, c]);
+    assert_eq!(find_fence_settle_target(&writes, F, 4, 0x5000), FenceSettleTarget::WaitReaped(21));
+    assert_eq!(find_fence_settle_target(&writes, F, 4, 0), FenceSettleTarget::WaitIdle);
+    assert_eq!(find_fence_settle_target(&writes, F, 4, 0x4ff8), FenceSettleTarget::WaitReaped(21));
+}
+
+#[test]
+fn release_lock_then_settle_frees_the_lock_before_the_settle_wait() {
+    use std::sync::Mutex;
+    use std::sync::mpsc;
+
+    let lock = Mutex::new(());
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let lock = &lock;
+    std::thread::scope(|s| {
+        let submitter = s.spawn(move || {
+            let guard = lock.lock().unwrap();
+            let mut settled = false;
+            release_lock_then_settle(guard, || {
+                entered_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                settled = true;
+            });
+            settled
+        });
+        entered_rx.recv().unwrap();
+        let other = lock.try_lock().expect("execute_lock must be free while the submitter settles");
+        drop(other);
+        go_tx.send(()).unwrap();
+        assert!(submitter.join().unwrap());
+    });
+    assert!(lock.try_lock().is_ok());
+}
+
+#[test]
+fn range_hazard_covers_exact_back_span_and_reaping_ranges() {
+    let mut e = flight(5, 1);
+    e.backs.push(back(5, 0x1000, [100, 3, 128]));
+    let q = queue_of(vec![e]);
+    assert_eq!(scan_range_hazard(&q, None, 0x1000 + 355, 0x1000 + 356, (0, false)), (5, false));
+    assert_eq!(scan_range_hazard(&q, None, 0x1000 + 356, 0x2000, (0, false)), (0, false));
+    assert_eq!(scan_range_hazard(&q, None, 0x0f00, 0x1000, (0, false)), (0, false));
+    assert_eq!(scan_range_hazard(&q, None, 0x1100, 0x1100, (0, false)), (0, false));
+    assert_eq!(scan_range_hazard(&q, None, 0x1000, 0x1010, (7, false)), (7, false));
+
+    let mut reaping = InFlightQueue { reaping: true, ..InFlightQueue::default() };
+    reaping.reaping_ranges.push((0, 0x3000, 0x3100));
+    reaping.reaping_ranges.push((0xabc, 0x4000, 0x4100));
+    assert_eq!(scan_range_hazard(&reaping, None, 0x30f0, 0x3200, (0, false)), (0, true));
+    assert_eq!(scan_range_hazard(&reaping, None, 0x3100, 0x3200, (0, false)), (0, false));
+    assert_eq!(scan_range_hazard(&reaping, Some(0xabc), 0x4000, 0x4010, (0, false)), (0, false));
+    assert_eq!(scan_range_hazard(&reaping, None, 0x4000, 0x4010, (0, false)), (0, true));
+    reaping.reaping = false;
+    assert_eq!(scan_range_hazard(&reaping, None, 0x30f0, 0x3200, (0, false)), (0, false));
+}
+
+#[test]
+fn drain_target_waits_on_the_frame_latency_ring_slot() {
+    assert_eq!(compute_drain_target(0, false, Some(9), [1, 2, 3], 0), Some(9));
+    assert_eq!(compute_drain_target(0, false, None, [1, 2, 3], 0), None);
+    assert_eq!(compute_drain_target(2, true, Some(9), [1, 2, 3], 0), Some(9));
+    assert_eq!(compute_drain_target(1, true, None, [1, 2, 3], 0), None);
+    assert_eq!(compute_drain_target(1, false, Some(9), [9, 7, 8], 0), Some(8));
+    assert_eq!(compute_drain_target(1, false, Some(9), [6, 9, 8], 1), Some(6));
+    assert_eq!(compute_drain_target(2, false, Some(9), [9, 7, 8], 0), Some(7));
+    assert_eq!(compute_drain_target(2, false, Some(9), [6, 7, 9], 2), Some(6));
+    assert_eq!(compute_drain_target(1, false, Some(9), [9, 7, 0], 0), None);
+    assert_eq!(compute_drain_target(2, false, Some(9), [9, 0, 8], 0), None);
+
+    for fl in 0..=3u32 {
+        for capture in [false, true] {
+            for submitted in [None, Some(5u64)] {
+                for cur in 0..3usize {
+                    for ring in [[0u64, 0, 0], [4, 0, 6], [1, 2, 3], [0, 7, 0]] {
+                        let old = if capture || fl == 0 {
+                            submitted
+                        } else if fl == 1 {
+                            let prev = ring[(cur + 2) % 3];
+                            (prev > 0).then_some(prev)
+                        } else {
+                            let prev2 = ring[(cur + 1) % 3];
+                            (prev2 > 0).then_some(prev2)
+                        };
+                        assert_eq!(compute_drain_target(fl, capture, submitted, ring, cur), old);
+                    }
                 }
             }
         }
     }
-    assert!(settled_cases > 0);
-    let idle = resolve_sync_config(None, None, 3, false, false);
-    assert_eq!(plan_settle(false, false, false, needs_readback_settle(idle, false, false)), SettleMode::Async);
 }
 
 #[test]

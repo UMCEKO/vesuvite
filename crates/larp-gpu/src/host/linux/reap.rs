@@ -1,6 +1,103 @@
 #[allow(unused_imports)]
 use super::*;
 
+type Recycle = (Vec<crate::list::Detached>, Vec<usize>);
+
+pub(super) fn drain_ready(q: &mut InFlightQueue, done: u64) -> (Vec<InFlightSubmit>, Vec<(usize, u64)>) {
+    let mut out = Vec::new();
+    while q.entries.front().is_some_and(|e| e.fence_val <= done) {
+        if let Some(entry) = q.entries.pop_front() {
+            out.push(entry);
+        }
+    }
+    if out.is_empty() {
+        let stray = if !q.reaping && !q.reaping_signals.is_empty() {
+            std::mem::take(&mut q.reaping_signals)
+        } else {
+            Vec::new()
+        };
+        return (out, stray);
+    }
+    q.reaping = true;
+    q.reaping_writes.clear();
+    q.reaping_ranges.clear();
+    for e in &out {
+        q.reaping_writes.extend_from_slice(&e.writes);
+        for (sh, a, len) in &e.gpu_writes {
+            q.reaping_ranges.push((Arc::as_ptr(sh) as usize, *a, a.saturating_add(*len)));
+        }
+        for &(_, dst, [row, rows, pitch]) in &e.backs {
+            q.reaping_ranges.push((0, dst, dst.saturating_add(backs_span(row, rows, pitch))));
+        }
+    }
+    (out, Vec::new())
+}
+
+pub(super) fn drain_trailing_signals(in_flight: &Mutex<InFlightQueue>, mut set: impl FnMut(usize, u64)) -> bool {
+    let mut had_trailing = false;
+    loop {
+        let trailing = {
+            let mut q = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if q.reaping_signals.is_empty() {
+                q.reaping = false;
+                q.reaping_writes.clear();
+                q.reaping_ranges.clear();
+                return had_trailing;
+            }
+            std::mem::take(&mut q.reaping_signals)
+        };
+        had_trailing = true;
+        for (fence, value) in trailing {
+            set(fence, value);
+        }
+    }
+}
+
+pub(super) fn retire_ready(
+    in_flight: &Mutex<InFlightQueue>,
+    ready: Vec<InFlightSubmit>,
+    mut finish: impl FnMut(&mut InFlightSubmit),
+    mut set: impl FnMut(usize, u64),
+    mut retired: impl FnMut(u64, u64),
+) -> (Vec<Recycle>, bool) {
+    let mut recycles = Vec::new();
+    let mut should_poke = false;
+    for mut entry in ready {
+        let had_writes = !entry.writes.is_empty();
+        finish(&mut entry);
+        let signals = std::mem::take(&mut entry.signals);
+        if !signals.is_empty() || had_writes {
+            should_poke = true;
+        }
+        for (fence, value) in signals {
+            set(fence, value);
+        }
+        retired(entry.fence_val, entry.submission);
+        if let Some(detached) = entry.detached.take() {
+            recycles.push(detached);
+        }
+    }
+    should_poke |= drain_trailing_signals(in_flight, set);
+    (recycles, should_poke)
+}
+
+pub(super) fn land_back_rows<F: FnMut(usize, usize, usize)>(dst: usize, layout: [usize; 3], mut copy_row: F) -> usize {
+    let [row, rows, pitch] = layout;
+    let span = backs_span(row, rows, pitch);
+    if span == 0 {
+        return 0;
+    }
+    let src_pitch = (row + 255) & !255;
+    for r in 0..rows {
+        copy_row(r * src_pitch, dst.saturating_add(r * pitch), row);
+    }
+    span
+}
+
+fn set_fence(fence: usize, value: u64) {
+    crate::fence::set(fence as crate::object::This, value);
+}
+
 impl Host {
     pub(crate) fn sweep_retired(&self) {
         let done = self.completed_fence_value();
@@ -156,87 +253,53 @@ impl Host {
         }
     }
 
-    pub(super) fn reap_locked(
-        &self,
-        _reap_guard: &std::sync::MutexGuard<'_, ()>,
-    ) -> (Vec<(Vec<crate::list::Detached>, Vec<usize>)>, bool) {
+    pub(super) fn reap_locked(&self, _reap_guard: &std::sync::MutexGuard<'_, ()>) -> (Vec<Recycle>, bool) {
         let done = self.completed_fence_value();
         let (ready, stray_signals) = {
             let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            while q.entries.front().is_some_and(|e| e.fence_val <= done) {
-                if let Some(entry) = q.entries.pop_front() {
-                    out.push(entry);
-                }
-            }
-            if !out.is_empty() {
-                q.reaping = true;
-                q.reaping_writes.clear();
-                q.reaping_ranges.clear();
-                for e in &out {
-                    q.reaping_writes.extend_from_slice(&e.writes);
-                    for (sh, a, len) in &e.gpu_writes {
-                        q.reaping_ranges.push((Arc::as_ptr(sh) as usize, *a, a.saturating_add(*len)));
-                    }
-                    for &(_, dst, [_, rows, pitch]) in &e.backs {
-                        let len = rows.saturating_mul(pitch);
-                        q.reaping_ranges.push((0, dst, dst.saturating_add(len)));
-                    }
-                }
-                (out, Vec::new())
-            } else {
-                let stray = if !q.reaping && !q.reaping_signals.is_empty() {
-                    std::mem::take(&mut q.reaping_signals)
-                } else {
-                    Vec::new()
-                };
-                (out, stray)
-            }
+            drain_ready(&mut q, done)
         };
         let mut recycles = Vec::new();
         let mut should_poke = false;
         if !ready.is_empty() {
-            for mut entry in ready {
-                let had_writes = !entry.writes.is_empty();
-                self.finish_entry_work(&mut entry);
-                let signals = std::mem::take(&mut entry.signals);
-                if !signals.is_empty() || had_writes {
-                    should_poke = true;
-                }
-                for (fence, value) in signals {
-                    crate::fence::set(fence as crate::object::This, value);
-                }
-                self.reaped_fence.fetch_max(entry.fence_val, Ordering::Release);
-                FINISHED.fetch_max(entry.submission, Ordering::Release);
-                if let Some(detached) = entry.detached.take() {
-                    recycles.push(detached);
-                }
-                drop(entry);
-            }
-            loop {
-                let trailing = {
-                    let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                    if q.reaping_signals.is_empty() {
-                        q.reaping = false;
-                        q.reaping_writes.clear();
-                        q.reaping_ranges.clear();
-                        break;
-                    }
-                    std::mem::take(&mut q.reaping_signals)
-                };
-                should_poke = true;
-                for (fence, value) in trailing {
-                    crate::fence::set(fence as crate::object::This, value);
-                }
-            }
+            (recycles, should_poke) = retire_ready(
+                &self.in_flight,
+                ready,
+                |entry| self.finish_entry_work(entry),
+                set_fence,
+                |fence_val, submission| {
+                    self.reaped_fence.fetch_max(fence_val, Ordering::Release);
+                    FINISHED.fetch_max(submission, Ordering::Release);
+                },
+            );
         } else if !stray_signals.is_empty() {
             should_poke = true;
             for (fence, value) in stray_signals {
-                crate::fence::set(fence as crate::object::This, value);
+                set_fence(fence, value);
             }
         }
         self.sweep_retired();
         (recycles, should_poke)
+    }
+
+    fn diag_backs_landing(&self, snap: DiagBackSnap, submission: u64, span: usize) {
+        let mut now = vec![0u8; snap.bytes.len()];
+        let readable = read_title(snap.dst as *const u8, &mut now);
+        let title_changed = readable && now != snap.bytes;
+        let frame_lag = self.present_seq.load(Ordering::Acquire).saturating_sub(snap.present_seq);
+        tracing::info!(
+            submission,
+            dst = snap.dst,
+            span,
+            snap_bytes = snap.bytes.len(),
+            readable,
+            title_changed,
+            shadowed = crate::shadow::find(snap.dst as u64, span as u64).is_some(),
+            heapfed = crate::heapfeed::holds(snap.dst as u64, span as u64),
+            region_owned = crate::regions::owned(snap.dst, span),
+            frame_lag,
+            "diag-backs: landing"
+        );
     }
 
     pub(super) fn finish_entry_work(&self, entry: &mut InFlightSubmit) {
@@ -374,19 +437,24 @@ impl Host {
                 COPY_STAT_READBACK_BYTES.fetch_add(rb_bytes, Ordering::Relaxed);
             }
         }
-        for (buf, dst, [row, rows, pitch]) in backs {
-            if let Some(src) = self.backend.buffer_mapped_ptr(buf.id()) {
-                let src_pitch = (row + 255) & !255;
-                for r in 0..rows {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src.add(r * src_pitch),
-                            (dst as *mut u8).add(r * pitch),
-                            row,
-                        );
-                    }
-                }
+        let mut snaps = if diag_backs_on() { diag_backs_take(entry.submission) } else { Vec::new() };
+        for (buf, dst, layout) in backs {
+            let span = backs_span(layout[0], layout[1], layout[2]);
+            if span == 0 {
+                continue;
             }
+            let Some(src) = self.backend.buffer_mapped_ptr(buf.id()) else {
+                continue;
+            };
+            if let Some(i) = snaps.iter().position(|s| s.dst == dst) {
+                self.diag_backs_landing(snaps.swap_remove(i), entry.submission, span);
+            }
+            crate::watch::our_write(dst, span, || {
+                land_back_rows(dst, layout, |src_off, dst_addr, len| {
+                    // SAFETY: the readback buffer is mapped and holds `rows` rows at the 256-byte pitch.
+                    write_mapped(dst_addr as *mut u8, unsafe { src.add(src_off) }, len);
+                });
+            });
         }
         for (dst, what, bytes) in writes {
             what.write(dst as *mut u8, bytes);

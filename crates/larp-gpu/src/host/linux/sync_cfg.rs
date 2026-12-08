@@ -11,8 +11,15 @@ pub(super) struct SyncConfig {
 
 impl SyncConfig {
     pub(super) fn settles_backs(self) -> bool {
-        self.sync_backs || self.frame_latency > 0
+        self.sync_backs
     }
+}
+
+pub(super) fn backs_span(row: usize, rows: usize, pitch: usize) -> usize {
+    if row == 0 || rows == 0 {
+        return 0;
+    }
+    rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +115,70 @@ pub(crate) fn settle_for_fence() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FenceSettleTarget {
+    None,
+    WaitReaped(u64),
+    WaitReaping,
+    WaitIdle,
+}
+
+pub(super) fn find_fence_settle_target(
+    q: &InFlightQueue,
+    fence: usize,
+    value: u64,
+    fence_addr: usize,
+) -> FenceSettleTarget {
+    let mut write_fence = 0u64;
+    for entry in &q.entries {
+        if entry.signals.iter().any(|&(f, v)| f == fence && v >= value) {
+            return FenceSettleTarget::WaitReaped(entry.fence_val);
+        }
+        if fence_addr != 0
+            && entry.writes.iter().any(|&(at, _, n)| at < fence_addr.saturating_add(8) && fence_addr < at.saturating_add(n))
+        {
+            write_fence = write_fence.max(entry.fence_val);
+        }
+    }
+    if q.reaping {
+        FenceSettleTarget::WaitReaping
+    } else if write_fence > 0 {
+        FenceSettleTarget::WaitReaped(write_fence)
+    } else if !q.entries.is_empty() {
+        FenceSettleTarget::WaitIdle
+    } else {
+        FenceSettleTarget::None
+    }
+}
+
+pub(crate) fn settle_for_fence_value(fence: usize, value: u64, fence_addr: usize) {
+    let Some(h) = host() else {
+        return;
+    };
+    for _ in 0..4 {
+        if crate::fence::value(fence as crate::object::This) >= value {
+            return;
+        }
+        let target = {
+            let q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            find_fence_settle_target(&q, fence, value, fence_addr)
+        };
+        match target {
+            FenceSettleTarget::None => return,
+            FenceSettleTarget::WaitReaped(v) => {
+                h.wait_reaped(v);
+                return;
+            }
+            FenceSettleTarget::WaitIdle => {
+                h.wait_idle();
+                return;
+            }
+            FenceSettleTarget::WaitReaping => drop(h.reap_lock.lock().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+    h.wait_idle();
+}
+
 pub(crate) fn settle_for_suspend() {
     settle_for_fence();
 }
@@ -126,17 +197,23 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     let mut q = h.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    let routed = route_late_signal(&mut q, fence, value);
+    if routed {
+        PROF_LATE_SIGNALS.fetch_add(1, Ordering::Relaxed);
+    }
+    routed
+}
+
+pub(super) fn route_late_signal(q: &mut InFlightQueue, fence: usize, value: u64) -> bool {
     if let Some(last) = q.entries.back_mut() {
         last.signals.push((fence, value));
-        PROF_LATE_SIGNALS.fetch_add(1, Ordering::Relaxed);
-        return true;
-    }
-    if q.reaping {
+        true
+    } else if q.reaping {
         q.reaping_signals.push((fence, value));
-        PROF_LATE_SIGNALS.fetch_add(1, Ordering::Relaxed);
-        return true;
+        true
+    } else {
+        false
     }
-    false
 }
 
 pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
@@ -184,8 +261,8 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
                     unsure_fence = unsure_fence.max(entry.fence_val);
                 }
             }
-            for &(_, dst, [_, rows, pitch]) in &entry.backs {
-                let len = rows.saturating_mul(pitch);
+            for &(_, dst, [row, rows, pitch]) in &entry.backs {
+                let len = backs_span(row, rows, pitch);
                 if dst < end && dst.saturating_add(len) > address {
                     unsure_fence = unsure_fence.max(entry.fence_val);
                 }

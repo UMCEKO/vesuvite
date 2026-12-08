@@ -1,6 +1,21 @@
 #[allow(unused_imports)]
 use super::*;
 
+pub(super) fn compute_drain_target(
+    frame_latency: u32,
+    capture_this_frame: bool,
+    submitted_val: Option<u64>,
+    ring_fences: [u64; 3],
+    cur_ring: usize,
+) -> Option<u64> {
+    if capture_this_frame || frame_latency == 0 {
+        return submitted_val;
+    }
+    let behind = if frame_latency == 1 { 2 } else { 1 };
+    let prev = ring_fences[(cur_ring + behind) % 3];
+    (prev > 0).then_some(prev)
+}
+
 impl Host {
     pub(super) fn run_dump_targets(&self, lists: &[&HostList]) {
         let Some(target_frame) = crate::capture::dump_frame() else {
@@ -277,15 +292,14 @@ impl Host {
         if let Some(v) = submitted_val {
             PRESENT_RING_FENCES[cur_ring].store(v, Ordering::Release);
         }
-        let drain_target = if capture_this_frame || self.sync_config.frame_latency == 0 {
-            submitted_val
-        } else if self.sync_config.frame_latency == 1 {
-            let prev = PRESENT_RING_FENCES[(cur_ring + 2) % 3].load(Ordering::Acquire);
-            (prev > 0).then_some(prev)
-        } else {
-            let prev2 = PRESENT_RING_FENCES[next_ring].load(Ordering::Acquire);
-            (prev2 > 0).then_some(prev2)
-        };
+        let ring_fences = std::array::from_fn(|i| PRESENT_RING_FENCES[i].load(Ordering::Acquire));
+        let drain_target = compute_drain_target(
+            self.sync_config.frame_latency,
+            capture_this_frame,
+            submitted_val,
+            ring_fences,
+            cur_ring,
+        );
         if let Some(v) = drain_target {
             let wt = Instant::now();
             self.wait_fence_raw(v);
