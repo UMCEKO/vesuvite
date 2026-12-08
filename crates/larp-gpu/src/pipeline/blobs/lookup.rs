@@ -1,6 +1,9 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[cfg(target_os = "linux")]
+pub(crate) static LINUX_DRIVER_NS: AtomicU64 = AtomicU64::new(0);
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -128,10 +131,13 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let pso = {
+    let t0 = Instant::now();
+    let (pso, driver_ns) = {
         let _call = call("make", name);
-        match create() {
-            Ok(pso) => pso,
+        let created = create();
+        let driver_ns = t0.elapsed().as_nanos() as u64;
+        match created {
+            Ok(pso) => (pso, driver_ns),
             Err(e) => {
                 if super::vk_cache::linux_probing() && e.is_compile_required() {
                     WARMING.set((WARMING.get().0, true));
@@ -143,13 +149,13 @@ pub(crate) fn pipeline(
     if super::vk_cache::linux_probing() {
         return Ok(pso);
     }
+    LINUX_DRIVER_NS.fetch_add(driver_ns, Relaxed);
     let elapsed = began.elapsed();
     if elapsed.as_secs() >= 5 {
         tracing::info!(ms = elapsed.as_millis() as u64, shader = %label_now(), "pipeline blobs: slow compile");
     }
     COUNTS.without[kind].add(elapsed);
     note_in_play(false, elapsed);
-    linux_note_warmed(name);
     MADE.fetch_add(1, Relaxed);
     save_soon();
     crate::host::trail(|| {

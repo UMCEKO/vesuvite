@@ -280,7 +280,11 @@ pub(crate) fn linux_invalidate_warmed(key: &str) {
 
 #[cfg(target_os = "linux")]
 fn note_warmed(key: &str, fp: Option<[u8; 16]>) {
-    let state = linux_warmed();
+    note_key_warmed_in(linux_warmed(), key, fp);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn note_key_warmed_in(state: &RwLock<WarmedNames>, key: &str, fp: Option<[u8; 16]>) {
     let known = state
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -311,7 +315,7 @@ pub(crate) fn linux_note_key_warmed(key: &str) {
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_note_key_warmed_fp(key: &str, fp: Option<[u8; 16]>) {
     note_warmed(key, fp);
-    if MADE.fetch_add(1, Relaxed) & 1023 == 0 {
+    if NOTED.fetch_add(1, Relaxed) & 1023 == 0 {
         save_soon();
     }
 }
@@ -366,10 +370,26 @@ impl Drop for CompileScopeGuard {
 }
 
 #[cfg(target_os = "linux")]
+static NOTED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
 static PROBE_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 static PROBE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn linux_count_warm_compiled() {
+    MADE.fetch_add(1, Relaxed);
+    save_soon();
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub(crate) fn linux_probe_counts() -> (u64, u64) {
+    (PROBE_HITS.load(Relaxed), PROBE_MISSES.load(Relaxed))
+}
 
 #[cfg(target_os = "linux")]
 thread_local! {

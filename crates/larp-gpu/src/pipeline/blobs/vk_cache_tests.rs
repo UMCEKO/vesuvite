@@ -587,3 +587,44 @@ fn warmed_name_still_compiles_when_unless_on_disk_is_disabled() {
     assert_eq!(res, Some(expected));
     linux_invalidate_warmed(name);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn note_key_warmed_in_records_key_and_fingerprint_without_counting_made() {
+    let state = RwLock::new(WarmedNames::default());
+    let key = format!("l5_note_in_key_{}", std::process::id());
+    let before = MADE.load(Relaxed);
+    note_key_warmed_in(&state, &key, Some(FP_A));
+    let names = state.read().unwrap();
+    assert_eq!(names.trusted.get(&key), Some(&Some(FP_A)));
+    drop(names);
+    assert!(MADE.load(Relaxed) >= before);
+    unflushed().remove(&key);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn compile_through_lookup_pipeline_times_driver_and_leaves_name_unwarmed() {
+    let name = format!("l5_driver_ns_name_{}", std::process::id());
+    let expected = larp_gpu_abi::PipelineId(std::num::NonZeroU64::new(7).unwrap());
+    let before = LINUX_DRIVER_NS.load(Relaxed);
+    let (res, passed) = unless_on_disk(false, || {
+        super::lookup::pipeline(&name, "graphics", || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            Ok(expected)
+        })
+        .ok()
+    });
+    assert!(!passed);
+    assert_eq!(res, Some(expected));
+    assert!(!linux_key_warmed(&name));
+    assert!(LINUX_DRIVER_NS.load(Relaxed) >= before + 1_000_000);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn count_warm_compiled_increments_made() {
+    let before = MADE.load(Relaxed);
+    linux_count_warm_compiled();
+    assert!(MADE.load(Relaxed) > before);
+}

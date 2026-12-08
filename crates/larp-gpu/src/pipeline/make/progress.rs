@@ -165,6 +165,8 @@ pub(super) static FINISHED: AtomicU64 = AtomicU64::new(0);
 pub(super) fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        #[cfg(target_os = "linux")]
+        super::release_prewarm_code();
         say_drained();
     }
 }
@@ -231,6 +233,31 @@ pub(super) fn progress() {
                         created_without_blob = super::super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    crate::shader_cache::mark_generation_complete();
+                    #[cfg(target_os = "linux")]
+                    {
+                        let (probe_hits, probe_misses) = super::super::blobs::linux_probe_counts();
+                        let (peak_bytes, prewarm_spirv_refused) = super::prewarm_code_stats();
+                        tracing::info!(
+                            spirv_reloads = super::super::translate::SPIRV_RELOADS[0].load(Ordering::Relaxed),
+                            spirv_reload_ms = super::super::translate::SPIRV_RELOADS[1].load(Ordering::Relaxed) / 1_000_000,
+                            stage_links_linked = super::super::host::STAGE_LINKS[0].load(Ordering::Relaxed),
+                            stage_links_unchanged = super::super::host::STAGE_LINKS[1].load(Ordering::Relaxed),
+                            stage_links_failed = super::super::host::STAGE_LINKS[2].load(Ordering::Relaxed),
+                            stage_jobs_fast = super::LIB_FAST.load(Ordering::Relaxed),
+                            stage_libs_warmed = super::super::host::WARM_LIBS[0].load(Ordering::Relaxed),
+                            stage_libs_failed = super::super::host::WARM_LIBS[1].load(Ordering::Relaxed),
+                            probe_hits,
+                            probe_misses,
+                            translation_ms = super::super::translate::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000,
+                            translation_wait_ms = super::super::translate::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000,
+                            driver_warm_ms = super::super::host::WARM_DRIVER_NS.load(Ordering::Relaxed) / 1_000_000,
+                            driver_compile_ms = super::super::blobs::LINUX_DRIVER_NS.load(Ordering::Relaxed) / 1_000_000,
+                            prewarm_spirv_peak_mb = peak_bytes / (1024 * 1024),
+                            prewarm_spirv_refused,
+                            "pipelines: prewarm summary"
+                        );
+                    }
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }

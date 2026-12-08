@@ -41,6 +41,9 @@ pub(super) fn worker_count() -> (usize, usize) {
     };
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
+        #[cfg(target_os = "linux")]
+        None => (default, linux_hold_workers_for(logical, ram_gib)),
+        #[cfg(not(target_os = "linux"))]
         None => (default, hold_workers_for(logical, ram_gib)),
     };
     tracing::info!(workers, while_held, logical, background, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -108,6 +111,18 @@ pub(super) fn memory_cap(ram_gib: Option<u64>) -> usize {
 /// else then, and the workers stay below its threads' priority.
 pub(super) fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// The most workers a Linux host's memory lets compile at once: about 2 GiB each after a 12 GiB reserve.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_memory_cap(ram_gib: Option<u64>) -> usize {
+    ram_gib.map_or(8, |r| (r.saturating_sub(12) / 2).clamp(2, 64) as usize)
+}
+
+/// [`hold_workers_for`] on Linux: up to 64 workers, bounded by [`linux_memory_cap`], never below the steady count.
+#[cfg(target_os = "linux")]
+pub(super) fn linux_hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    logical.clamp(2, 64).min(linux_memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -276,7 +291,7 @@ pub(super) fn parse_raise_in_hold(value: Option<&str>) -> bool {
     }
 }
 
-pub(super) const RAISE_IN_HOLD_DEFAULT: bool = false;
+pub(super) const RAISE_IN_HOLD_DEFAULT: bool = cfg!(target_os = "linux");
 
 /// Whether a worker runs at normal priority for the pipeline it makes next.
 pub(super) fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
@@ -447,7 +462,38 @@ pub(super) fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_prewarm_yield, should_yield_background};
+    use super::{RAISE_IN_HOLD_DEFAULT, parse_prewarm_yield, should_yield_background};
+    #[cfg(target_os = "linux")]
+    use super::{default_workers_for, linux_hold_workers_for};
+
+    #[test]
+    fn raise_in_hold_defaults_on_only_on_linux() {
+        assert_eq!(RAISE_IN_HOLD_DEFAULT, cfg!(target_os = "linux"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hold_workers_scale_with_memory_and_threads() {
+        assert_eq!(linux_hold_workers_for(32, Some(61)), 24);
+        assert_eq!(linux_hold_workers_for(32, Some(31)), 12);
+        assert_eq!(linux_hold_workers_for(16, Some(61)), 16);
+        assert_eq!(linux_hold_workers_for(64, Some(125)), 56);
+        assert_eq!(linux_hold_workers_for(64, Some(253)), 64);
+        assert_eq!(linux_hold_workers_for(12, Some(15)), 4);
+        assert_eq!(linux_hold_workers_for(1, None), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hold_workers_stay_between_the_steady_count_and_the_thread_cap() {
+        for logical in 1..=96usize {
+            for ram in [None, Some(0), Some(8), Some(15), Some(31), Some(61), Some(125), Some(253), Some(1024)] {
+                let hold = linux_hold_workers_for(logical, ram);
+                assert!(hold >= default_workers_for(logical, ram), "logical {logical} ram {ram:?}");
+                assert!(hold <= logical.max(2).min(64), "logical {logical} ram {ram:?}");
+            }
+        }
+    }
 
     #[test]
     fn yields_only_during_a_foreground_burst_with_enough_busy_workers() {

@@ -14,6 +14,10 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -35,6 +39,14 @@ pub fn use_shader_cache(dir: PathBuf) {
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+/// Marks the end of a generation pass in the shader cache, if there is one.
+#[allow(dead_code)]
+pub(crate) fn mark_generation_complete() {
+    if let Some(cache) = CACHE.get() {
+        cache.mark_generation_complete();
     }
 }
 
@@ -426,99 +438,128 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(target_os = "linux")]
-const SPIRV_MAGIC: &[u8; 4] = b"VSP1";
+const SPIRV_MAGIC: &[u8; 4] = b"VSP2";
 
+/// What a SPIR-V entry's key takes from its container besides the container itself.
 #[cfg(target_os = "linux")]
-pub(crate) fn spirv_shader(container: &[u8]) -> Result<SpirvShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit_spirv::translate_spirv(c).map_err(|e| e.to_string());
-    spirv_translation(container, "shader.spv", translate)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpirvKeyMeta {
+    /// `larp_shader::emit::differs_by_diagnostics` of the container.
+    pub(crate) diagnostics: bool,
+    /// `larp_shader::emit::rules_for` of the container.
+    pub(crate) rules: [u8; 32],
 }
 
+/// What the pipeline reads of a container's console programs, kept in its SPIR-V entry.
 #[cfg(target_os = "linux")]
-pub(crate) fn spirv_shader_quad_masked(container: &[u8]) -> Result<SpirvShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit_spirv::translate_spirv_quad_masked(c).map_err(|e| e.to_string());
-    spirv_translation(container, "shader-quad-mask.spv", translate)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NativeMeta {
+    pub(crate) used: Vec<larp_shader::UsedResource>,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) stores_images: bool,
+    pub(crate) threads: Option<[u32; 3]>,
 }
 
+/// A SPIR-V translation, its code held once in `bytes` (`shader.spirv` is empty).
 #[cfg(target_os = "linux")]
-fn spirv_translation(
+pub(crate) struct CachedSpirv {
+    pub(crate) shader: SpirvShader,
+    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) native: NativeMeta,
+    /// Its shader cache entry; none without a shader cache or when the entry did not read back.
+    pub(crate) cache_path: Option<PathBuf>,
+    /// None without a shader cache, which is the only reader of it.
+    pub(crate) key_meta: Option<SpirvKeyMeta>,
+}
+
+/// The SPIR-V translation of `container` and `compute_native` of it (run only on a miss), cached.
+#[cfg(target_os = "linux")]
+pub(crate) fn spirv_shader_split(
     container: &[u8],
-    id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<SpirvShader, String> + Send + Sync,
-) -> Result<SpirvShader, String> {
-    match CACHE.get() {
-        Some(cache) => cached_spirv(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
-            container,
-            translate,
-        ),
-        None => translate(container),
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct TranslateSpirv<F> {
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
-
-#[cfg(target_os = "linux")]
-impl<F: Fn(&[u8]) -> Result<SpirvShader, String> + Send + Sync> Converter for TranslateSpirv<F> {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-    fn version(&self) -> u32 {
-        1
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode spirv");
-        Ok(encode_spirv(&shader))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn cached_spirv(
-    cache: &Cache,
-    id: &'static str,
-    build: &[u8; 32],
-    wave32: bool,
-    diagnostics: bool,
-    rules: &[u8; 32],
-    container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<SpirvShader, String> + Send + Sync,
-) -> Result<SpirvShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    let converter = TranslateSpirv { id, translate, ran: AtomicBool::new(false) };
+    quad_masked: bool,
+    precomputed_meta: Option<SpirvKeyMeta>,
+    compute_native: impl Fn(&[u8]) -> Result<NativeMeta, String> + Send + Sync,
+) -> Result<CachedSpirv, String> {
+    let translate = |c: &[u8]| {
+        if quad_masked {
+            larp_shader::emit_spirv::translate_spirv_quad_masked(c)
+        } else {
+            larp_shader::emit_spirv::translate_spirv(c)
+        }
+        .map_err(|e| e.to_string())
+    };
+    let Some(cache) = CACHE.get() else {
+        return uncached_spirv(container, translate, &compute_native, None);
+    };
+    let key_meta = precomputed_meta.unwrap_or_else(|| SpirvKeyMeta {
+        diagnostics: larp_shader::emit::differs_by_diagnostics(container),
+        rules: larp_shader::emit::rules_for(container),
+    });
+    let mut header = [0u8; KEYED];
+    header[..32].copy_from_slice(build());
+    header[32] = u8::from(larp_shader::emit::host_uses_wave32());
+    header[33] = u8::from(key_meta.diagnostics);
+    header[34..].copy_from_slice(&key_meta.rules);
+    let id = if quad_masked { "shader-quad-mask.spv" } else { "shader.spv" };
+    let ran = AtomicBool::new(false);
     for _ in 0..2 {
-        let path = cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
+        let path = cache
+            .get_or_convert_parts(id, 2, &[&header, container], || {
+                ran.store(true, Ordering::Relaxed);
+                let shader = translate(container).map_err(anyhow::Error::msg)?;
+                let native = compute_native(container).map_err(anyhow::Error::msg)?;
+                let _zone = larp_tracy::zone!("shader cache: encode spirv");
+                Ok(encode_spirv(&shader, &native))
+            })
+            .map_err(|e| format!("{e:#}"))?;
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read spirv");
-            std::fs::read(&path).ok().and_then(|b| decode_spirv(&b))
+            std::fs::read(&path).ok().and_then(|b| decode_spirv_split(&b))
         };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+        if let Some((shader, bytes, native)) = read {
+            let (counter, what) = if ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache (spirv): {what}");
-            return Ok(shader);
+            return Ok(CachedSpirv { shader, bytes, native, cache_path: Some(path), key_meta: Some(key_meta) });
         }
         tracing::debug!(path = %path.display(), "shader cache (spirv): entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    uncached_spirv(container, translate, &compute_native, Some(key_meta))
+}
+
+#[cfg(target_os = "linux")]
+fn uncached_spirv(
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<SpirvShader, String>,
+    compute_native: &impl Fn(&[u8]) -> Result<NativeMeta, String>,
+    key_meta: Option<SpirvKeyMeta>,
+) -> Result<CachedSpirv, String> {
+    let mut shader = translate(container)?;
+    let native = compute_native(container)?;
+    let bytes = Arc::from(shader.spirv_bytes());
+    shader.spirv = Vec::new();
+    Ok(CachedSpirv { shader, bytes, native, cache_path: None, key_meta })
+}
+
+/// The SPIR-V code of the entry at `path`, read without its translation's other fields.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_spirv_bytes_from_path(path: &Path) -> Option<Arc<[u8]>> {
+    let bytes = std::fs::read(path).ok()?;
+    let (magic, rest) = bytes.split_first_chunk::<4>()?;
+    let (stage, rest) = rest.split_first_chunk::<4>()?;
+    let (n, rest) = rest.split_first_chunk::<4>()?;
+    if magic != SPIRV_MAGIC || STAGES.get(u32::from_le_bytes(*stage) as usize).is_none() {
+        return None;
+    }
+    let len = (u32::from_le_bytes(*n) as usize).checked_mul(4)?;
+    Some(Arc::from(rest.get(..len)?))
 }
 
 #[cfg(target_os = "linux")]
@@ -541,7 +582,52 @@ fn encode_semantics(out: &mut Vec<u8>, sems: &[IoSemantic]) {
 }
 
 #[cfg(target_os = "linux")]
-fn encode_spirv(s: &SpirvShader) -> Vec<u8> {
+fn resource_code(kind: larp_shader::ResourceType) -> u32 {
+    use larp_shader::ResourceType;
+    match kind {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(v) => 4 + u32::from(v),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resource_type(code: u32) -> Option<larp_shader::ResourceType> {
+    use larp_shader::ResourceType;
+    Some(match code {
+        0 => ResourceType::Srv,
+        1 => ResourceType::Sampler,
+        2 => ResourceType::Cbv,
+        3 => ResourceType::Uav,
+        x => ResourceType::Other(u8::try_from(x - 4).ok()?),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn encode_native(out: &mut Vec<u8>, n: &NativeMeta) {
+    out.extend((n.used.len() as u32).to_le_bytes());
+    for u in &n.used {
+        for v in [resource_code(u.kind), root_code(u.root), u.table_offset_dwords, u.lower_bound, u.stride] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend([u.dwords, u.user_data, u.slot]);
+    }
+    out.extend([u8::from(n.stores), u8::from(n.stores_by_address), u8::from(n.stores_images)]);
+    match n.threads {
+        Some(threads) => {
+            out.push(1);
+            for v in threads {
+                out.extend(v.to_le_bytes());
+            }
+        }
+        None => out.push(0),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn encode_spirv(s: &SpirvShader, native: &NativeMeta) -> Vec<u8> {
     let mut out = SPIRV_MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -647,11 +733,13 @@ fn encode_spirv(s: &SpirvShader) -> Vec<u8> {
     encode_semantics(&mut out, &s.input_semantics);
     encode_semantics(&mut out, &s.output_semantics);
     encode_semantics(&mut out, &s.prim_output_semantics);
+    encode_native(&mut out, native);
     out
 }
 
+/// An entry's translation, its code copied once into the returned bytes (`spirv` left empty).
 #[cfg(target_os = "linux")]
-fn decode_spirv(bytes: &[u8]) -> Option<SpirvShader> {
+fn decode_spirv_split(bytes: &[u8]) -> Option<(SpirvShader, Arc<[u8]>, NativeMeta)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -702,10 +790,6 @@ fn decode_spirv(bytes: &[u8]) -> Option<SpirvShader> {
     let stage = *STAGES.get(r.word()? as usize)?;
     let n = r.word()? as usize;
     let raw_spv = r.take(n.checked_mul(4)?)?;
-    let mut spirv = Vec::with_capacity(n);
-    for chunk in raw_spv.chunks_exact(4) {
-        spirv.push(u32::from_le_bytes(chunk.try_into().ok()?));
-    }
     let workgroup_size = match r.byte()? {
         0 => None,
         1 => Some([r.word()?, r.word()?, r.word()?]),
@@ -800,9 +884,35 @@ fn decode_spirv(bytes: &[u8]) -> Option<SpirvShader> {
     let input_semantics = r.semantics()?;
     let output_semantics = r.semantics()?;
     let prim_output_semantics = r.semantics()?;
-    r.0.is_empty().then_some(SpirvShader {
+    let n = r.word()? as usize;
+    let mut used = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        used.push(larp_shader::UsedResource {
+            kind: resource_type(r.word()?)?,
+            root: root_type(r.word()?),
+            table_offset_dwords: r.word()?,
+            lower_bound: r.word()?,
+            stride: r.word()?,
+            dwords: r.byte()?,
+            user_data: r.byte()?,
+            slot: r.byte()?,
+        });
+    }
+    let stores = r.byte()? != 0;
+    let stores_by_address = r.byte()? != 0;
+    let stores_images = r.byte()? != 0;
+    let threads = match r.byte()? {
+        0 => None,
+        1 => Some([r.word()?, r.word()?, r.word()?]),
+        _ => return None,
+    };
+    if !r.0.is_empty() {
+        return None;
+    }
+    let native = NativeMeta { used, stores, stores_by_address, stores_images, threads };
+    let shader = SpirvShader {
         stage,
-        spirv,
+        spirv: Vec::new(),
         entry_point: "main",
         workgroup_size,
         required_subgroup_size,
@@ -828,16 +938,49 @@ fn decode_spirv(bytes: &[u8]) -> Option<SpirvShader> {
         input_semantics,
         output_semantics,
         prim_output_semantics,
-    })
+    };
+    Some((shader, Arc::from(raw_spv), native))
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn spirv_encode_decode_round_trip() {
-        let orig = SpirvShader {
+    fn native() -> NativeMeta {
+        use larp_shader::{ResourceType, UsedResource};
+        let used = |kind, root, slot| UsedResource {
+            kind,
+            root,
+            table_offset_dwords: 12,
+            lower_bound: 3,
+            stride: 8,
+            dwords: 8,
+            user_data: 4,
+            slot,
+        };
+        NativeMeta {
+            used: vec![
+                used(ResourceType::Srv, RootType::Table, 0),
+                used(ResourceType::Sampler, RootType::ImmediateSampler, 1),
+                used(ResourceType::Cbv, RootType::Descriptor, 2),
+                used(ResourceType::Uav, RootType::ResourceHeap, 3),
+                used(ResourceType::Other(250), RootType::Other(7), 4),
+            ],
+            stores: true,
+            stores_by_address: false,
+            stores_images: true,
+            threads: Some([8, 4, 2]),
+        }
+    }
+
+    fn temp_entry(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("larp-vsp2-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).expect("write test entry");
+        path
+    }
+
+    fn sample() -> SpirvShader {
+        SpirvShader {
             stage: HwStage::Ms,
             spirv: vec![0x0723_0203, 0x0001_0600, 0x1234_5678],
             entry_point: "main",
@@ -920,11 +1063,53 @@ mod tests {
                 per_primitive: true,
                 var_id: 33,
             }],
-        };
-        let encoded = encode_spirv(&orig);
-        let decoded = decode_spirv(&encoded).expect("decode_spirv");
+        }
+    }
+
+    #[test]
+    fn spirv_encode_decode_round_trip() {
+        let mut orig = sample();
+        let encoded = encode_spirv(&orig, &native());
+        let (decoded, bytes, decoded_native) = decode_spirv_split(&encoded).expect("decode_spirv_split");
+        assert!(decoded.spirv.is_empty(), "the code is held once, in the bytes");
+        assert_eq!(&bytes[..], orig.spirv_bytes());
+        assert_eq!(decoded_native, native());
+        orig.spirv = Vec::new();
         assert_eq!(decoded, orig);
-        assert!(decode_spirv(&encoded[..encoded.len() - 1]).is_none());
+        assert!(decode_spirv_split(&encoded[..encoded.len() - 1]).is_none());
+        let mut longer = encoded.clone();
+        longer.push(0);
+        assert!(decode_spirv_split(&longer).is_none());
+        let mut native = native();
+        native.threads = None;
+        native.used.clear();
+        let (_, _, decoded_native) = decode_spirv_split(&encode_spirv(&decoded, &native)).expect("no threads, no used");
+        assert_eq!(decoded_native, native);
+    }
+
+    #[test]
+    fn spirv_bytes_read_straight_from_an_entry() {
+        let code = vec![0x0723_0203, 0x0001_0600, 0xdead_beef, 0x1234_5678];
+        let shader = SpirvShader { spirv: code, ..sample() };
+        let encoded = encode_spirv(&shader, &native());
+        let path = temp_entry("whole", &encoded);
+        assert_eq!(read_spirv_bytes_from_path(&path).as_deref(), Some(shader.spirv_bytes()));
+        let truncated = temp_entry("truncated", &encoded[..12 + 4 * 3]);
+        assert!(read_spirv_bytes_from_path(&truncated).is_none(), "code cut short");
+        let mut wrong = encoded.clone();
+        wrong[..4].copy_from_slice(b"VSP1");
+        let old = temp_entry("old", &wrong);
+        assert!(read_spirv_bytes_from_path(&old).is_none(), "an older entry");
+        let mut wrong = encoded.clone();
+        wrong[4..8].copy_from_slice(&99u32.to_le_bytes());
+        let stage = temp_entry("stage", &wrong);
+        assert!(read_spirv_bytes_from_path(&stage).is_none(), "no such stage");
+        let short = temp_entry("short", &encoded[..10]);
+        assert!(read_spirv_bytes_from_path(&short).is_none(), "header cut short");
+        assert!(read_spirv_bytes_from_path(&path.with_extension("missing")).is_none());
+        for p in [path, truncated, old, stage, short] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
