@@ -112,6 +112,51 @@ impl State {
         (dyn_slot, true)
     }
 
+    /// What the slow path resolves `key` to, read from its memoized facts with no decode, when the slow path would mirror, refresh and allocate nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn fast_slot(
+        &self,
+        key: u64,
+        dst_slot: u32,
+        host_count: u32,
+        made_key: impl FnOnce() -> u64,
+        keeps: impl FnOnce() -> bool,
+        heap_key: usize,
+        stores: bool,
+    ) -> Option<(u32, CachedSlot)> {
+        // Kind 1 (`descriptor::encode::CONSTANT`) keys name a `View::Constant` whole, which only the slow path resolves.
+        if key == 0 || key >> 62 == 1 {
+            return None;
+        }
+        let f = self.view_facts.get(&key)?;
+        if f.structure || f.constant {
+            return None;
+        }
+        let seen = self.seen_refresh_rw.contains(&key) || (!stores && self.seen_refresh_ro.contains(&key));
+        if !(f.trivial_refresh || seen) {
+            return None;
+        }
+        let hit = if dst_slot < host_count {
+            if made_key() != key {
+                return None;
+            }
+            (dst_slot, cached_slot_from(f, dst_slot, key, key, keeps(), true))
+        } else {
+            let &cached = self.overflow_slots.get(&(heap_key, dst_slot, key))?;
+            (cached, cached_slot_from(f, dst_slot, key, 0, false, false))
+        };
+        crate::descriptor::key_alive(key).then_some(hit)
+    }
+
+    /// `view`'s facts, memoized for `key` when [`Self::fast_slot`] may answer for it.
+    fn note_view_facts(&mut self, key: u64, view: &crate::descriptor::View) -> ViewFacts {
+        let f = view_facts(view);
+        if !f.constant && !f.structure {
+            self.view_facts.insert(key, f);
+        }
+        f
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_table_slot(
         &mut self,
@@ -125,8 +170,17 @@ impl State {
         h: u64,
         stores: bool,
     ) -> (u32, Option<CachedSlot>) {
-        let (key, view) = crate::descriptor::view_with_key(h);
+        let dumping = crate::capture::is_dumping_now();
+        dump_count(dumping, DumpCount::ResolvedSlots, 1);
+        let key = record_key(h);
         let host_count = host.count();
+        if let Some((slot_out, cs)) =
+            self.fast_slot(key, dst_slot, host_count, || host.made_key(dst_slot), || host.keeps(dst_slot), heap_key, stores)
+        {
+            dump_count(dumping, DumpCount::FastSlots, 1);
+            return (slot_out, Some(cs));
+        }
+        let view = (key != 0).then(|| crate::descriptor::view_of_key(key)).flatten();
         let title_null = host.title_null();
         let Some(view) = view else {
             if dst_slot < host_count && host.made_key(dst_slot) != 0 {
@@ -210,7 +264,8 @@ impl State {
                 }),
             );
         }
-        let is_structure = crate::descriptor::structure_address(&view).is_some();
+        let facts = self.note_view_facts(key, &view);
+        let is_structure = facts.structure;
         if dst_slot < host_count {
             if host.made_key(dst_slot) != key || key == 0 {
                 if key == 0 || !self.failed_mirrors.contains(&(heap_key, dst_slot, key)) {
@@ -230,48 +285,10 @@ impl State {
             if !cacheable {
                 return (slot_out, None);
             }
-            let (addr_start, addr_end) = view_span(&view);
-            let mut flags = SLOT_CHECK_HOST;
-            if keeps {
-                flags |= SLOT_KEEPS;
-            }
-            if is_resource_view(&view) {
-                flags |= SLOT_RESOURCE_VIEW;
-            }
-            if view.is_buffer() {
-                flags |= SLOT_BUFFER;
-            }
-            return (
-                slot_out,
-                Some(CachedSlot {
-                    dst_slot,
-                    record_key: key,
-                    made_key,
-                    addr_start,
-                    addr_end,
-                    flags,
-                }),
-            );
+            return (slot_out, Some(cached_slot_from(&facts, dst_slot, key, made_key, keeps, true)));
         }
         let ok_refresh = self.refresh_view(list, key, &view, stores);
-        let build_overflow_cs = || {
-            let (addr_start, addr_end) = view_span(&view);
-            let mut flags = 0u8;
-            if is_resource_view(&view) {
-                flags |= SLOT_RESOURCE_VIEW;
-            }
-            if view.is_buffer() {
-                flags |= SLOT_BUFFER;
-            }
-            CachedSlot {
-                dst_slot,
-                record_key: key,
-                made_key: 0,
-                addr_start,
-                addr_end,
-                flags,
-            }
-        };
+        let build_overflow_cs = || cached_slot_from(&facts, dst_slot, key, 0, false, false);
         if key != 0
             && !is_structure
             && let Some(&cached) = self.overflow_slots.get(&(heap_key, dst_slot, key))
@@ -279,6 +296,7 @@ impl State {
             return (cached, ok_refresh.then(build_overflow_cs));
         }
         if let Some(dyn_slot) = host.dynamic(1) {
+            dump_count(dumping, DumpCount::DynMakes, 1);
             let reusable = host.make_dynamic_on(list, dyn_slot, h, key, &view);
             list.hold_dyn_slot(heap_key, dyn_slot);
             if key != 0 && reusable {
@@ -377,23 +395,26 @@ impl State {
 
                     let mut cache_hit = None;
                     let mut remove_stale = false;
+                    let mut miss = if cache_key.is_some() { DumpCount::MissCold } else { DumpCount::MissNoKey };
                     if let Some(key) = cache_key
                         && let Some(entry) = self.built_tables.get_mut(&key)
                     {
                         let host_count = host.count();
-                        if min_clamped <= entry.words_len
-                            && validate_built_table_with(
-                                &self.built_table_slots,
-                                entry,
-                                seq,
-                                ended,
-                                opened,
-                                |slot| vh.handle(slot),
-                                |slot| (slot < host_count).then(|| (host.made_key(slot), host.keeps(slot))),
-                            )
-                        {
+                        if min_clamped > entry.words_len {
+                            miss = DumpCount::MissShort;
+                            remove_stale = true;
+                        } else if validate_built_table_with(
+                            &self.built_table_slots,
+                            entry,
+                            seq,
+                            ended,
+                            opened,
+                            |slot| vh.handle(slot),
+                            |slot| (slot < host_count).then(|| (host.made_key(slot), host.keeps(slot))),
+                        ) {
                             cache_hit = Some((key, entry.version, entry.words_start, entry.words_len));
                         } else {
+                            miss = DumpCount::MissStale;
                             remove_stale = true;
                         }
                     }
@@ -419,6 +440,7 @@ impl State {
                     if dumping {
                         DUMP_TABLE_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
                     }
+                    dump_count(dumping, miss, 1);
 
                     let mut tf_entries = std::mem::take(&mut self.scratch_tf_entries);
                     tf_entries.clear();
@@ -574,8 +596,26 @@ impl State {
                         let k = u.table_offset_dwords / 8;
                         let dst_slot = first + k;
                         if let Some(h) = vh.handle(dst_slot) {
-                            let (key, view) = crate::descriptor::view_with_key(h);
+                            dump_count(dumping, DumpCount::ResolvedSlots, 1);
+                            let key = record_key(h);
+                            if dst_slot < host_count
+                                && let Some((_, cs)) = self.fast_slot(
+                                    key,
+                                    dst_slot,
+                                    host_count,
+                                    || host.made_key(dst_slot),
+                                    || host.keeps(dst_slot),
+                                    heap_key,
+                                    stores,
+                                )
+                            {
+                                dump_count(dumping, DumpCount::FastSlots, 1);
+                                direct_views.push(cs);
+                                continue;
+                            }
+                            let view = (key != 0).then(|| crate::descriptor::view_of_key(key)).flatten();
                             if let Some(view) = view {
+                                let facts = self.note_view_facts(key, &view);
                                 if dst_slot < host_count && (host.made_key(dst_slot) != key || key == 0) {
                                     if key == 0 || !self.failed_mirrors.contains(&(heap_key, dst_slot, key)) {
                                         let mirrored = mirror_timed(host, dst_slot, h);
@@ -600,28 +640,10 @@ impl State {
                                     && ok_refresh
                                     && key != 0
                                     && !uncached_cbv
-                                    && crate::descriptor::structure_address(&view).is_none()
+                                    && !facts.structure
                                     && (made_key == key || (made_key == 0 && !keeps))
                                 {
-                                    let (addr_start, addr_end) = view_span(&view);
-                                    let mut flags = SLOT_CHECK_HOST;
-                                    if keeps {
-                                        flags |= SLOT_KEEPS;
-                                    }
-                                    if is_resource_view(&view) {
-                                        flags |= SLOT_RESOURCE_VIEW;
-                                    }
-                                    if view.is_buffer() {
-                                        flags |= SLOT_BUFFER;
-                                    }
-                                    direct_views.push(CachedSlot {
-                                        dst_slot,
-                                        record_key: key,
-                                        made_key,
-                                        addr_start,
-                                        addr_end,
-                                        flags,
-                                    });
+                                    direct_views.push(cached_slot_from(&facts, dst_slot, key, made_key, keeps, true));
                                 } else {
                                     verifiable = false;
                                 }
@@ -758,3 +780,6 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

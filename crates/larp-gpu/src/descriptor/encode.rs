@@ -133,6 +133,30 @@ pub(super) fn view_slot_read(i: usize, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether [`view_slot_read`] finds a view at `i` for `generation`, reading no more than the tag.
+#[cfg(target_os = "linux")]
+pub(super) fn view_slot_alive(i: usize, generation: u32) -> bool {
+    use std::sync::atomic::{Ordering, fence};
+    let Some(page) = VIEW_PAGES.get(i >> VIEW_PAGE_SHIFT).and_then(|c| c.get()) else {
+        return false;
+    };
+    let slot = &page[i & (VIEW_PAGE - 1)];
+    loop {
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let current = slot.generation.load(Ordering::Relaxed);
+        let tag = if current == generation { slot.words[0].load(Ordering::Relaxed) } else { 0 };
+        fence(Ordering::Acquire);
+        if slot.seq.load(Ordering::Relaxed) == s1 {
+            return current == generation && (1..=9).contains(&tag);
+        }
+        std::hint::spin_loop();
+    }
+}
+
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps

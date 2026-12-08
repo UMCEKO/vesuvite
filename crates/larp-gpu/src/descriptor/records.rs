@@ -449,6 +449,34 @@ pub(super) fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Whether record key `key` (`generation << 32 | i`) names a view: `view_of_key(key).is_some()` without the decode.
+#[cfg(target_os = "linux")]
+pub(crate) fn key_alive(key: u64) -> bool {
+    let (i, generation) = (key as u32, (key >> 32) as u32);
+    match generation >> KIND_SHIFT {
+        0 => {
+            if generation == 0 {
+                return false;
+            }
+            let idx = i as usize;
+            if idx < VIEW_PAGES_MAX * VIEW_PAGE {
+                return view_slot_alive(idx, generation);
+            }
+            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            views.list.get(idx).is_some_and(|(_, current)| *current == generation)
+        }
+        CONSTANT => true,
+        PLACED | MIP => shape_at((payload(i, generation) >> PLACED_ADDRESS_BITS) as usize).is_some(),
+        _ => false,
+    }
+}
+
+/// The view record key `key` (`generation << 32 | i`) names.
+#[cfg(target_os = "linux")]
+pub(crate) fn view_of_key(key: u64) -> Option<View> {
+    view_at(key as u32, (key >> 32) as u32)
+}
+
 /// Diagnostics: what the record at a handle names ([`named`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) enum Named {
@@ -529,4 +557,164 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
 pub(super) fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod key_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[repr(align(32))]
+    #[derive(Clone, Copy)]
+    struct AlignedSlot([u32; 8]);
+
+    fn key_of(view: View) -> u64 {
+        let [i, generation] = words_for(view);
+        (u64::from(generation) << 32) | u64::from(i)
+    }
+
+    fn key_words(kind: u32, payload: u64) -> u64 {
+        let [i, generation] = kind_words(kind, payload);
+        (u64::from(generation) << 32) | u64::from(i)
+    }
+
+    fn parity(key: u64) -> bool {
+        let alive = key_alive(key);
+        assert_eq!(alive, view_of_key(key).is_some(), "key {key:#x}");
+        alive
+    }
+
+    fn placed_view(tag: u32) -> View {
+        let mut desc = [0u32; 16];
+        desc[1] = 4;
+        desc[2] = tag;
+        desc[10] = 0x1000;
+        View::Placed(false, [0; 14], desc)
+    }
+
+    #[test]
+    fn key_alive_constant_key_from_a_view_heap_record() {
+        let mut backing = vec![AlignedSlot([0; 8]); 32];
+        let mut heap = crate::descriptor::test_view_heap();
+        heap.start = backing.as_mut_ptr() as u64;
+        let handle = heap.handle(4).unwrap();
+        let desc = [0x00C0_1000u32, 0, 256, 0];
+        create_cbv(std::ptr::null(), std::ptr::from_ref(&desc), handle);
+        let (key, view) = view_with_key(handle);
+        assert_eq!(key >> 62, 1);
+        assert_eq!(view, Some(View::Constant(0x00C0_1000, 256)));
+        assert!(parity(key));
+        assert!(key_alive(key));
+    }
+
+    #[test]
+    fn key_alive_placed_keys_follow_their_shape() {
+        let key = key_of(placed_view(0x7A57_0001));
+        assert_eq!((key >> 62) as u32, PLACED);
+        assert!(parity(key));
+        assert!(key_alive(key));
+        let unknown = key_words(PLACED, ((SHAPES as u64) - 1) << PLACED_ADDRESS_BITS | 0x1000);
+        assert!(!parity(unknown));
+    }
+
+    #[test]
+    fn key_alive_mip_key_with_known_shape() {
+        let placed = key_of(placed_view(0x7A57_0002));
+        let shape = payload(placed as u32, (placed >> 32) as u32) >> PLACED_ADDRESS_BITS;
+        let key = key_words(MIP, shape << PLACED_ADDRESS_BITS | 5);
+        assert_eq!((key >> 62) as u32, MIP);
+        assert!(parity(key));
+        assert!(key_alive(key));
+        assert!(!parity(key_words(MIP, ((SHAPES as u64) - 1) << PLACED_ADDRESS_BITS | 5)));
+    }
+
+    #[test]
+    fn key_alive_table_entry_keys() {
+        let sampler = key_of(View::Sampler([0x5A3B_0001; 13]));
+        assert_eq!(sampler >> 62, 0);
+        assert!(parity(sampler));
+        assert!(key_alive(sampler));
+
+        const FAKE: usize = 0xD5E1_0000_1000;
+        let shader = key_of(View::Shader(FAKE, None));
+        assert!(parity(shader));
+        assert!(key_alive(shader));
+        forget(FAKE);
+        assert!(!parity(shader));
+        assert!(!key_alive(shader));
+    }
+
+    #[test]
+    fn key_alive_rejects_generation_zero_and_stale_generations() {
+        let live = key_of(View::Sampler([0x5A3B_0002; 13]));
+        let i = live & 0xffff_ffff;
+        assert!(!parity(i));
+        let generation = (live >> 32) as u32;
+        let other = (u64::from(generation.wrapping_add(1) & GENERATIONS).max(1) << 32) | i;
+        assert!(!parity(other));
+        assert!(parity(live));
+    }
+
+    #[test]
+    fn key_alive_table_entries_beyond_the_view_pages_and_missing_pages() {
+        let beyond = (VIEW_PAGES_MAX * VIEW_PAGE) as u64;
+        assert!(!parity((1 << 32) | beyond));
+        assert!(!parity((1 << 32) | u64::from(u32::MAX)));
+        assert!(!parity((1 << 32) | ((VIEW_PAGES_MAX * VIEW_PAGE) as u64 - 1)));
+    }
+
+    #[test]
+    fn view_slot_alive_agrees_with_view_slot_read() {
+        let view = View::Sampler([0x5A3B_0003; 13]);
+        let [i, generation] = words_for(view);
+        let i = i as usize;
+        assert!(view_slot_alive(i, generation));
+        assert_eq!(view_slot_alive(i, generation), view_slot_read(i, generation).is_some());
+        assert!(!view_slot_alive(i, generation.wrapping_add(1)));
+        assert!(!view_slot_alive(VIEW_PAGES_MAX * VIEW_PAGE, 1));
+        assert!(!view_slot_alive(usize::MAX >> 1, 1));
+    }
+
+    #[test]
+    fn key_alive_is_monotonic_while_resources_are_forgotten() {
+        const BASE: usize = 0xD5E2_0000_0000;
+        const ROUNDS: usize = 3000;
+        let keys = std::sync::Mutex::new(Vec::<u64>::new());
+        let done = AtomicBool::new(false);
+        let checked = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0..ROUNDS {
+                    for r in 0..8 {
+                        let key = key_of(View::Shader(BASE + r, Some([round as u32; 10])));
+                        keys.lock().unwrap().push(key);
+                    }
+                    for r in 0..8 {
+                        forget(BASE + r);
+                    }
+                }
+                done.store(true, Ordering::Release);
+            });
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let (mut seen, mut dead) = (Vec::<u64>::new(), std::collections::HashSet::<u64>::new());
+                    let mut last = false;
+                    while !last {
+                        last = done.load(Ordering::Acquire);
+                        seen.extend_from_slice(&keys.lock().unwrap()[seen.len()..]);
+                        for &key in &seen {
+                            if key_alive(key) {
+                                assert!(!dead.contains(&key), "key {key:#x} came back to life");
+                            } else {
+                                dead.insert(key);
+                            }
+                        }
+                        checked.fetch_add(seen.len(), Ordering::Relaxed);
+                    }
+                    assert!(seen.iter().all(|&key| !key_alive(key)), "every view was forgotten");
+                });
+            }
+        });
+        assert!(checked.load(Ordering::Relaxed) > 0);
+    }
 }

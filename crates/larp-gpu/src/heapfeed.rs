@@ -443,7 +443,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
 /// The fed heap, if it holds title memory `[start, start + len)`: another
 /// title buffer inside the heap's shares its copy.
 pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
-    holds(start, len).then(|| feed().heap.as_ref().map(|h| h.shadow.clone())).flatten()
+    // No lock: `fill` sets `FED` to `heap`'s Arc before it publishes `RANGE` (`:428-432`).
+    held(holds(start, len), &FED)
+}
+
+/// What `fed` holds if `within`, with no lock ([`holding`]).
+fn held<T: Clone>(within: bool, fed: &OnceLock<T>) -> Option<T> {
+    if within { fed.get().cloned() } else { None }
 }
 
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
@@ -926,3 +932,19 @@ pub use report::*;
 mod handoff;
 #[allow(unused_imports)]
 pub use handoff::*;
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    #[test]
+    fn held_answers_only_within_and_once_set() {
+        let fed: OnceLock<Arc<u32>> = OnceLock::new();
+        assert!(held(true, &fed).is_none());
+        assert!(held(false, &fed).is_none());
+        let one = Arc::new(1);
+        fed.set(one.clone()).unwrap();
+        assert!(held(true, &fed).is_some_and(|got| Arc::ptr_eq(&got, &one)));
+        assert!(held(false, &fed).is_none());
+    }
+}

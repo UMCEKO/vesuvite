@@ -294,6 +294,31 @@ static DUMP_BACKEND_SETTERS_NS: AtomicU64 = AtomicU64::new(0);
 static DUMP_TABLE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static DUMP_TABLE_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum DumpCount {
+    MissNoKey,
+    MissCold,
+    MissShort,
+    MissStale,
+    ResolvedSlots,
+    FastSlots,
+    DynMakes,
+    RefreshBuffer,
+    RefreshTexture,
+    RefreshPlaced,
+    RefreshConstant,
+}
+
+static DUMP_COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+#[inline]
+fn dump_count(dumping: bool, c: DumpCount, n: u64) {
+    if dumping {
+        DUMP_COUNTS[c as usize].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 struct DumpTimer(Option<(std::time::Instant, &'static AtomicU64)>);
 
 impl DumpTimer {
@@ -340,6 +365,9 @@ pub(crate) fn reset_dump_cpu_stats() {
     DUMP_BACKEND_SETTERS_NS.store(0, Ordering::Relaxed);
     DUMP_TABLE_CACHE_HITS.store(0, Ordering::Relaxed);
     DUMP_TABLE_CACHE_MISSES.store(0, Ordering::Relaxed);
+    for c in &DUMP_COUNTS {
+        c.store(0, Ordering::Relaxed);
+    }
 }
 
 pub(crate) fn log_dump_cpu_stats(frame: u64) {
@@ -361,6 +389,7 @@ pub(crate) fn log_dump_cpu_stats(frame: u64) {
     let backend_setters_ns = DUMP_BACKEND_SETTERS_NS.load(Ordering::Relaxed);
     let table_cache_hits = DUMP_TABLE_CACHE_HITS.load(Ordering::Relaxed);
     let table_cache_misses = DUMP_TABLE_CACHE_MISSES.load(Ordering::Relaxed);
+    let n = |c: DumpCount| DUMP_COUNTS[c as usize].load(Ordering::Relaxed);
     tracing::info!(
         frame,
         bind_total_ms = format_args!("{:.3}", bind_ns as f64 / 1e6),
@@ -381,6 +410,17 @@ pub(crate) fn log_dump_cpu_stats(frame: u64) {
         backend_setters_ms = format_args!("{:.3}", backend_setters_ns as f64 / 1e6),
         table_cache_hits,
         table_cache_misses,
+        miss_no_key = n(DumpCount::MissNoKey),
+        miss_cold = n(DumpCount::MissCold),
+        miss_short = n(DumpCount::MissShort),
+        miss_stale = n(DumpCount::MissStale),
+        resolved_slots = n(DumpCount::ResolvedSlots),
+        fast_slots = n(DumpCount::FastSlots),
+        dyn_makes = n(DumpCount::DynMakes),
+        refresh_buffer = n(DumpCount::RefreshBuffer),
+        refresh_texture = n(DumpCount::RefreshTexture),
+        refresh_placed = n(DumpCount::RefreshPlaced),
+        refresh_constant = n(DumpCount::RefreshConstant),
         "draw: dumped frame CPU breakdown"
     );
 }
@@ -513,6 +553,50 @@ struct CachedSlot {
     flags: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewFacts {
+    flags: u8,
+    structure: bool,
+    constant: bool,
+    trivial_refresh: bool,
+    addr_start: u64,
+    addr_end: u64,
+}
+
+fn view_facts(view: &crate::descriptor::View) -> ViewFacts {
+    use crate::descriptor::View;
+    let mut flags = 0;
+    if is_resource_view(view) {
+        flags |= SLOT_RESOURCE_VIEW;
+    }
+    if view.is_buffer() {
+        flags |= SLOT_BUFFER;
+    }
+    let trivial_refresh = matches!(
+        view,
+        View::Sampler(_)
+            | View::ConsoleSampler(_)
+            | View::Constant(0, _)
+            | View::Constant(_, 0)
+            | View::Shader(0, _)
+            | View::Unordered(0, _, _)
+    );
+    let (addr_start, addr_end) = view_span(view);
+    ViewFacts {
+        flags,
+        structure: crate::descriptor::structure_address(view).is_some(),
+        constant: matches!(view, View::Constant(..)),
+        trivial_refresh,
+        addr_start,
+        addr_end,
+    }
+}
+
+fn cached_slot_from(f: &ViewFacts, dst_slot: u32, record_key: u64, made_key: u64, keeps: bool, check_host: bool) -> CachedSlot {
+    let host = if check_host { SLOT_CHECK_HOST | if keeps { SLOT_KEEPS } else { 0 } } else { 0 };
+    CachedSlot { dst_slot, record_key, made_key, addr_start: f.addr_start, addr_end: f.addr_end, flags: f.flags | host }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct BuiltTable {
     version: u64,
@@ -619,12 +703,9 @@ fn validate_cached_slot(
     let Some(h) = handle_of(cs.dst_slot) else {
         return false;
     };
-    if check_ended && (cs.flags & SLOT_RESOURCE_VIEW) != 0 {
-        let (cur_key, cur_view) = crate::descriptor::view_with_key(h);
-        if cur_key != cs.record_key || cur_view.is_none() {
-            return false;
-        }
-    } else if record_key(h) != cs.record_key {
+    if record_key(h) != cs.record_key
+        || (check_ended && (cs.flags & SLOT_RESOURCE_VIEW) != 0 && !crate::descriptor::key_alive(cs.record_key))
+    {
         return false;
     }
     if (cs.flags & SLOT_CHECK_HOST) != 0 {
@@ -645,14 +726,37 @@ fn validate_cached_slot(
     true
 }
 
+fn validate_slots(
+    slots: &[CachedSlot],
+    built_seq: u64,
+    check_ended: bool,
+    check_seq: bool,
+    mut handle_of: impl FnMut(u32) -> Option<u64>,
+    mut host_slot: impl FnMut(u32) -> Option<(u64, bool)>,
+) -> bool {
+    // One change-log lookup over the hull; a miss there is a miss for every slot's span (the log's overflow answer does not depend on the range).
+    let check_seq = check_seq && span_hull(slots).is_some_and(|hull| crate::descriptor::stage::met_since(built_seq, hull));
+    slots.iter().all(|cs| validate_cached_slot(cs, built_seq, check_ended, check_seq, &mut handle_of, &mut host_slot))
+}
+
+fn span_hull(slots: &[CachedSlot]) -> Option<(u64, u64)> {
+    slots
+        .iter()
+        .filter(|cs| cs.addr_end > cs.addr_start)
+        .fold(None, |hull, cs| match hull {
+            None => Some((cs.addr_start, cs.addr_end)),
+            Some((lo, hi)) => Some((lo.min(cs.addr_start), hi.max(cs.addr_end))),
+        })
+}
+
 fn validate_built_table_with(
     slots: &[CachedSlot],
     entry: &mut BuiltTable,
     seq: u64,
     ended: u64,
     opened: u64,
-    mut handle_of: impl FnMut(u32) -> Option<u64>,
-    mut host_slot: impl FnMut(u32) -> Option<(u64, bool)>,
+    handle_of: impl FnMut(u32) -> Option<u64>,
+    host_slot: impl FnMut(u32) -> Option<(u64, bool)>,
 ) -> bool {
     if opened != entry.built_opened && entry.has_buffers {
         return false;
@@ -664,10 +768,8 @@ fn validate_built_table_with(
     let Some(slice) = slots.get(start..end) else {
         return false;
     };
-    for cs in slice {
-        if !validate_cached_slot(cs, entry.built_seq, check_ended, check_seq, &mut handle_of, &mut host_slot) {
-            return false;
-        }
+    if !validate_slots(slice, entry.built_seq, check_ended, check_seq, handle_of, host_slot) {
+        return false;
     }
     entry.built_seq = seq;
     entry.built_ended = ended;
@@ -725,6 +827,7 @@ pub(crate) struct State {
     seen_refresh_list_id: u64,
     seen_refresh_seq: u64,
     built_tables: crate::host::FastMap<TableCacheKey, BuiltTable>,
+    view_facts: crate::host::FastMap<u64, ViewFacts>,
     next_table_version: u64,
     built_table_words: Vec<u32>,
     built_table_slots: Vec<CachedSlot>,
@@ -802,3 +905,6 @@ pub use depth::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod validate_tests;
