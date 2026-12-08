@@ -2,32 +2,20 @@
 use super::*;
 
 impl Host {
-    pub(super) fn card_sync_unmapped(
+    pub(super) fn record_card_direct(
         &self,
-        seq: u64,
-        entries: &[(&Arc<crate::shadow::Shadow>, BufferId, Option<*mut u8>, &[(usize, usize)])],
-    ) {
-        use larp_gpu_abi::{BarrierAccess, BarrierSync, GlobalBarrier};
-        let Ok(cmd) = self.backend.create_cmd_list(QueueKind::Graphics, true) else {
-            tracing::warn!("host: card_sync_before unmapped fallback failed to create command list");
-            return;
-        };
-        let before = GlobalBarrier {
-            sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
-            access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0],
-        };
-        let trailing = GlobalBarrier {
-            sync: [BarrierSync::COPY.0, BarrierSync::ALL.0],
-            access: [BarrierAccess::COPY_DEST.0, BarrierAccess::COMMON.0],
-        };
-        self.backend.cmd_barrier(cmd, &[before], &[], &[]);
+        cmd: CmdListHandle,
+        dirty: &[(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+        picks: &[(usize, BufferId)],
+    ) -> (u64, u64) {
         let mut sync_cnt = 0u64;
         let mut sync_bytes = 0u64;
         let mut batcher = CopyRegionBatcher::new();
         let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
             self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
         };
-        for &(shadow, staging, _, ranges) in entries {
+        for &(idx, staging) in picks {
+            let (shadow, ranges) = &dirty[idx];
             for &(a, b) in ranges {
                 if b > a {
                     let len = (b - a) as u64;
@@ -46,13 +34,7 @@ impl Host {
             crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
         }
         batcher.flush(&mut emit);
-        self.backend.cmd_barrier(cmd, &[trailing], &[], &[]);
-        self.submit_and_wait_cmd(cmd);
-        self.card_send_submitted.fetch_max(seq, Ordering::Release);
-        if vk_stats_on() && sync_cnt > 0 {
-            COPY_STAT_CARD_SYNC_CNT.fetch_add(sync_cnt, Ordering::Relaxed);
-            COPY_STAT_CARD_SYNC_BYTES.fetch_add(sync_bytes, Ordering::Relaxed);
-        }
+        (sync_cnt, sync_bytes)
     }
 
     pub(super) fn reserve_card_ring(&self, total: u64) -> Option<(BufferId, *mut u8, RingReserve)> {

@@ -204,6 +204,63 @@ pub(super) struct InFlightQueue {
 
 pub(super) static LATE_POKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
+pub(super) struct StagedGfx(Mutex<Vec<CmdListHandle>>);
+
+impl StagedGfx {
+    pub(super) const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    pub(super) fn push(&self, cmd: CmdListHandle) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+    }
+
+    pub(super) fn take(&self) -> Vec<CmdListHandle> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+}
+
+pub(super) static STAGED_GFX: StagedGfx = StagedGfx::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum SubmitSource {
+    Main = 0,
+    Copy = 1,
+    Staged = 2,
+    Present = 3,
+    Wait = 4,
+    Bridge = 5,
+    Sparse = 6,
+    Other = 7,
+}
+
+impl SubmitSource {
+    pub(super) const N: usize = 8;
+}
+
+pub(super) struct SubmitTally([AtomicU64; SubmitSource::N]);
+
+impl SubmitTally {
+    pub(super) const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; SubmitSource::N])
+    }
+
+    pub(super) fn note(&self, s: SubmitSource) {
+        self.0[s as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn take(&self) -> [u64; SubmitSource::N] {
+        std::array::from_fn(|i| self.0[i].swap(0, Ordering::Relaxed))
+    }
+}
+
+pub(super) static SUBMIT_TALLY: SubmitTally = SubmitTally::new();
+
 pub(super) fn poke_late_helper() {
     start_reaper();
     let mut poked = LATE_POKE.0.lock().unwrap_or_else(|e| e.into_inner());

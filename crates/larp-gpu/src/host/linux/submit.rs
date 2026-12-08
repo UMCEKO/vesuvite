@@ -29,7 +29,6 @@ impl Host {
                 }
             }
         }
-        self.sweep_retired();
         ok
     }
 
@@ -39,6 +38,17 @@ impl Host {
         lists: &[CmdListHandle],
         wait_copy: bool,
         track_gfx_work: bool,
+    ) -> BackendResult<u64> {
+        self.submit_graphics_tagged(queue, lists, wait_copy, track_gfx_work, SubmitSource::Other)
+    }
+
+    pub(super) fn submit_graphics_tagged(
+        &self,
+        queue: QueueKind,
+        lists: &[CmdListHandle],
+        wait_copy: bool,
+        track_gfx_work: bool,
+        source: SubmitSource,
     ) -> BackendResult<u64> {
         let _guard = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cur = self.fence_value.load(Ordering::Acquire);
@@ -76,11 +86,16 @@ impl Host {
             self.gfx_waited_copy.store(value, Ordering::Release);
         }
         *last_q = (Some(queue), false);
+        SUBMIT_TALLY.note(source);
         Ok(plan.next)
     }
 
     pub(crate) fn submit(&self, queue: QueueKind, lists: &[CmdListHandle]) -> BackendResult<u64> {
-        self.submit_graphics_raw(queue, lists, true, true)
+        self.submit_as(queue, lists, SubmitSource::Other)
+    }
+
+    pub(super) fn submit_as(&self, queue: QueueKind, lists: &[CmdListHandle], source: SubmitSource) -> BackendResult<u64> {
+        self.submit_graphics_tagged(queue, lists, true, true, source)
     }
 
     pub(super) fn wait_copy_fence(&self, value: u64) {
@@ -140,6 +155,7 @@ impl Host {
         );
         PROF_EXEC_SUBMIT_NS.fetch_add(st.elapsed().as_nanos() as u64, Ordering::Relaxed);
         submit_res?;
+        SUBMIT_TALLY.note(SubmitSource::Copy);
         if plan.gfx_wait_copy {
             self.copy_fence_value.store(next_copy, Ordering::Release);
         }
@@ -176,6 +192,7 @@ impl Host {
                 &wait_buf[..wait_len],
                 &[(self.fence, bridge_v)],
             )?;
+            SUBMIT_TALLY.note(SubmitSource::Bridge);
             self.fence_value.store(bridge_v, Ordering::Release);
             self.gfx_submitted_value.store(bridge_v, Ordering::Release);
             self.gfx_waited_copy.store(pending_copy, Ordering::Release);
@@ -185,6 +202,7 @@ impl Host {
         let next = cur + 1;
         let wait = (cur > 0).then_some((self.fence, cur));
         self.backend.queue_bind_sparse(queue, ops, wait, Some((self.fence, next)))?;
+        SUBMIT_TALLY.note(SubmitSource::Sparse);
         self.fence_value.store(next, Ordering::Release);
         self.sparse_fence_value.store(next, Ordering::Release);
         *last_q = (Some(queue), true);
@@ -202,25 +220,36 @@ impl Host {
             self.backend.destroy_cmd_list(cmd);
             return false;
         }
-        match self.submit_closed_async(cmd) {
-            Ok(_) => true,
-            Err(e) => {
-                tracing::warn!(error = %e, "host: async upload submit failed");
-                self.backend.destroy_cmd_list(cmd);
-                false
-            }
+        STAGED_GFX.push(cmd);
+        true
+    }
+
+    pub(super) fn retire_cmds_at(&self, v: u64, cmds: &[CmdListHandle]) {
+        if cmds.is_empty() {
+            return;
+        }
+        let mut retired = self.retired_cmd_lists.lock().unwrap_or_else(|e| e.into_inner());
+        retired.extend(cmds.iter().map(|&cmd| (v, cmd)));
+    }
+
+    pub(super) fn destroy_cmds(&self, cmds: &[CmdListHandle]) {
+        for &cmd in cmds {
+            self.backend.destroy_cmd_list(cmd);
         }
     }
 
-    pub(crate) fn submit_closed_async(&self, cmd: CmdListHandle) -> BackendResult<u64> {
-        let v = self.submit_graphics_raw(QueueKind::Graphics, &[cmd], false, false)?;
-        self.retired_cmd_lists.lock().unwrap_or_else(|e| e.into_inner()).push_back((v, cmd));
+    pub(super) fn submit_closed_async(&self, cmds: &[CmdListHandle]) -> BackendResult<u64> {
+        if cmds.is_empty() {
+            return Ok(0);
+        }
+        let v = self.submit_graphics_tagged(QueueKind::Graphics, cmds, false, false, SubmitSource::Staged)?;
+        self.retire_cmds_at(v, cmds);
         Ok(v)
     }
 
     pub(super) fn submit_and_wait_cmd(&self, cmd: CmdListHandle) {
         let _ = self.backend.close_cmd_list(cmd);
-        if let Ok(v) = self.submit(QueueKind::Graphics, &[cmd]) {
+        if let Ok(v) = self.submit_as(QueueKind::Graphics, &[cmd], SubmitSource::Wait) {
             self.wait_fence_raw(v);
         }
         self.backend.destroy_cmd_list(cmd);

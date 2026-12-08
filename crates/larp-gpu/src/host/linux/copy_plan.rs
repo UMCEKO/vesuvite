@@ -185,6 +185,37 @@ pub(super) fn plan_gfx_submit(input: GfxSubmitInput) -> GfxSubmitPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreBatch {
+    Empty,
+    Merge,
+    Separate,
+}
+
+pub(super) fn plan_pre_batch(staged: usize, copy_wait_pending: bool, per_list: bool) -> PreBatch {
+    if staged == 0 {
+        PreBatch::Empty
+    } else if per_list || copy_wait_pending {
+        PreBatch::Separate
+    } else {
+        PreBatch::Merge
+    }
+}
+
+pub(super) fn compose_gfx_batch(
+    pre: &[CmdListHandle],
+    side: Option<CmdListHandle>,
+    lists: impl IntoIterator<Item = CmdListHandle>,
+    behind: Option<CmdListHandle>,
+) -> Vec<CmdListHandle> {
+    let mut batch = Vec::with_capacity(pre.len() + 2);
+    batch.extend_from_slice(pre);
+    batch.extend(side);
+    batch.extend(lists);
+    batch.extend(behind);
+    batch
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Repeat {
     pub(crate) syncs: bool,

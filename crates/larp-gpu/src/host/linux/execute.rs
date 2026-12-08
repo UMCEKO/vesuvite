@@ -227,6 +227,66 @@ impl Host {
         async_probe_note(queue, n, t0);
     }
 
+    fn finish_inline(
+        &self,
+        mut flight: InFlightSubmit,
+        lists: &[&HostList],
+        this_submission: u64,
+        copy_val: Option<u64>,
+        ok: bool,
+    ) {
+        if ok {
+            self.reap_in_flight();
+            self.run_dump_targets(lists);
+            let had_trailing = {
+                let _guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    q.reaping = true;
+                }
+                self.finish_entry_work(&mut flight);
+                self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
+                FINISHED.fetch_max(this_submission, Ordering::Release);
+                let mut had_trailing = false;
+                loop {
+                    let trailing = {
+                        let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.reaping_signals.is_empty() {
+                            q.reaping = false;
+                            q.reaping_writes.clear();
+                            q.reaping_ranges.clear();
+                            break;
+                        }
+                        std::mem::take(&mut q.reaping_signals)
+                    };
+                    had_trailing = true;
+                    for (fence, value) in trailing {
+                        crate::fence::set(fence as crate::object::This, value);
+                    }
+                }
+                drop(flight);
+                self.sweep_retired();
+                had_trailing
+            };
+            if had_trailing {
+                poke_late_helper();
+            }
+        } else {
+            if let Some(cv) = copy_val {
+                self.wait_copy_fence(cv);
+            }
+            if let Some(c) = flight.copy_cmd.take() {
+                self.backend.destroy_cmd_list(c);
+            }
+            if let Some(s) = flight.side_cmd.take() {
+                self.backend.destroy_cmd_list(s);
+            }
+            if let Some(b) = flight.behind_cmd.take() {
+                self.backend.destroy_cmd_list(b);
+            }
+        }
+    }
+
     pub(super) fn execute_inner(&self, batch: ExecBatch<'_>) {
         PROF_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
         let exec_guard = self.execute_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,6 +299,7 @@ impl Host {
             PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         let prep_t0 = Instant::now();
+        let mut settle_after: Option<u64> = None;
         let pending_async: Option<InFlightSubmit> = {
             let detached_runs: Vec<&HostList>;
             let lists: &[&HostList] = match &batch {
@@ -327,11 +388,10 @@ impl Host {
             let has_dump = crate::capture::dump_frame_active()
                 || crate::capture::is_dumping_now()
                 || (crate::capture::dump_frame().is_some() && lists.iter().any(|l| l.has_dump_or_probe()));
-            let sync_readback = (self.sync_config.settles_backs() && has_backs)
-                || (self.sync_config.sync_mapped && has_mapped);
-            let force_sync = sync_submit_on() || sync_each || has_dump || sync_readback;
+            let readback = needs_readback_settle(self.sync_config, has_backs, has_mapped);
+            let settle = plan_settle(sync_each, sync_submit_on(), has_dump, readback);
             PROF_EXEC_PREP_NS.fetch_add(prep_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            if force_sync {
+            if settle != SettleMode::Async {
                 if has_backs {
                     PROF_SYNC_BACKS.fetch_add(1, Ordering::Relaxed);
                 }
@@ -345,11 +405,19 @@ impl Host {
                     PROF_SYNC_OTHER.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if sync_each {
+            let staged = STAGED_GFX.take();
+            let pre = plan_pre_batch(staged.len(), self.has_unwaited_copy(), settle == SettleMode::PerList);
+            if pre == PreBatch::Separate
+                && let Err(e) = self.submit_closed_async(&staged)
+            {
+                tracing::error!(error = %e, "host: staged submit failed");
+                self.destroy_cmds(&staged);
+            }
+            if settle == SettleMode::PerList {
                 let mut ok = true;
                 let mut last_fence = 0u64;
                 if let Some(scmd) = flight.side_cmd.take() {
-                    match self.submit(QueueKind::Graphics, &[scmd]) {
+                    match self.submit_as(QueueKind::Graphics, &[scmd], SubmitSource::Main) {
                         Ok(v) => {
                             self.commit_side_send(&mut side, v);
                             last_fence = last_fence.max(v);
@@ -370,7 +438,7 @@ impl Host {
                 }
                 if ok {
                     for (orig_idx, l) in lists.iter().enumerate() {
-                        match self.submit(QueueKind::Graphics, &[l.list]) {
+                        match self.submit_as(QueueKind::Graphics, &[l.list], SubmitSource::Main) {
                             Ok(v) => {
                                 l.note_submitted(v);
                                 last_fence = last_fence.max(v);
@@ -392,9 +460,9 @@ impl Host {
                     }
                 }
                 if ok
-                    && let Some(b) = behind
+                    && let Some(b) = flight.behind_cmd
                 {
-                    match self.submit(QueueKind::Graphics, &[b]) {
+                    match self.submit_as(QueueKind::Graphics, &[b], SubmitSource::Main) {
                         Ok(v) => {
                             last_fence = last_fence.max(v);
                             let wt = Instant::now();
@@ -411,149 +479,52 @@ impl Host {
                         }
                     }
                 }
-                if ok {
-                    flight.fence_val = last_fence;
-                    self.reap_in_flight();
-                    self.run_dump_targets(lists);
-                    let had_trailing = {
-                        let _guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        {
-                            let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                            q.reaping = true;
-                        }
-                        self.finish_entry_work(&mut flight);
-                        self.reaped_fence.fetch_max(flight.fence_val, Ordering::Release);
-                        FINISHED.fetch_max(this_submission, Ordering::Release);
-                        let mut had_trailing = false;
-                        loop {
-                            let trailing = {
-                                let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                                if q.reaping_signals.is_empty() {
-                                    q.reaping = false;
-                                    q.reaping_writes.clear();
-                                    q.reaping_ranges.clear();
-                                    break;
-                                }
-                                std::mem::take(&mut q.reaping_signals)
-                            };
-                            had_trailing = true;
-                            for (fence, value) in trailing {
-                                crate::fence::set(fence as crate::object::This, value);
-                            }
-                        }
-                        drop(flight);
-                        self.sweep_retired();
-                        had_trailing
-                    };
-                    if had_trailing {
-                        poke_late_helper();
-                    }
-                } else {
-                    if let Some(cv) = copy_val {
-                        self.wait_copy_fence(cv);
-                    }
-                    if let Some(c) = flight.copy_cmd.take() {
-                        self.backend.destroy_cmd_list(c);
-                    }
-                    if let Some(b) = flight.behind_cmd.take() {
-                        self.backend.destroy_cmd_list(b);
-                    }
-                }
+                flight.fence_val = last_fence;
+                self.finish_inline(flight, lists, this_submission, copy_val, ok);
                 None
             } else {
-                let mut handles = Vec::with_capacity(
-                    lists.len() + usize::from(flight.side_cmd.is_some()) + usize::from(behind.is_some()),
+                let pre_slice: &[CmdListHandle] = if pre == PreBatch::Merge { &staged } else { &[] };
+                let handles = compose_gfx_batch(
+                    pre_slice,
+                    flight.side_cmd,
+                    lists.iter().map(|l| l.list),
+                    flight.behind_cmd,
                 );
-                if let Some(s) = flight.side_cmd {
-                    handles.push(s);
-                }
-                handles.extend(lists.iter().map(|l| l.list));
-                if let Some(b) = behind {
-                    handles.push(b);
-                }
-                match self.submit(QueueKind::Graphics, &handles) {
+                match self.submit_as(QueueKind::Graphics, &handles, SubmitSource::Main) {
                     Ok(v) => {
+                        if pre == PreBatch::Merge {
+                            self.retire_cmds_at(v, &staged);
+                        }
                         self.commit_side_send(&mut side, v);
                         for l in lists {
                             l.note_submitted(v);
                         }
                         flight.fence_val = v;
-                        if force_sync {
-                            let wt = Instant::now();
-                            let ok = self.wait_fence_lists(v, lists);
-                            PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                            if !ok {
-                                tracing::error!(fence = v, "host: wait_fence failed");
+                        match settle {
+                            SettleMode::Async => Some(flight),
+                            SettleMode::Reaped => {
+                                settle_after = Some(v);
+                                Some(flight)
                             }
-                            if ok {
-                                self.reap_in_flight();
-                                self.run_dump_targets(lists);
-                                let had_trailing = {
-                                    let _guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-                                    {
-                                        let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                                        q.reaping = true;
-                                    }
-                                    self.finish_entry_work(&mut flight);
-                                    self.reaped_fence.fetch_max(v, Ordering::Release);
-                                    FINISHED.fetch_max(this_submission, Ordering::Release);
-                                    let mut had_trailing = false;
-                                    loop {
-                                        let trailing = {
-                                            let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                                            if q.reaping_signals.is_empty() {
-                                                q.reaping = false;
-                                                q.reaping_writes.clear();
-                                                q.reaping_ranges.clear();
-                                                break;
-                                            }
-                                            std::mem::take(&mut q.reaping_signals)
-                                        };
-                                        had_trailing = true;
-                                        for (fence, value) in trailing {
-                                            crate::fence::set(fence as crate::object::This, value);
-                                        }
-                                    }
-                                    drop(flight);
-                                    self.sweep_retired();
-                                    had_trailing
-                                };
-                                if had_trailing {
-                                    poke_late_helper();
+                            SettleMode::Inline => {
+                                let wt = Instant::now();
+                                let ok = self.wait_fence_lists(v, lists);
+                                PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                if !ok {
+                                    tracing::error!(fence = v, "host: wait_fence failed");
                                 }
-                            } else {
-                                if let Some(cv) = copy_val {
-                                    self.wait_copy_fence(cv);
-                                }
-                                if let Some(c) = flight.copy_cmd.take() {
-                                    self.backend.destroy_cmd_list(c);
-                                }
-                                if let Some(s) = flight.side_cmd.take() {
-                                    self.backend.destroy_cmd_list(s);
-                                }
-                                if let Some(b) = flight.behind_cmd.take() {
-                                    self.backend.destroy_cmd_list(b);
-                                }
+                                self.finish_inline(flight, lists, this_submission, copy_val, ok);
+                                None
                             }
-                            None
-                        } else {
-                            Some(flight)
+                            SettleMode::PerList => unreachable!(),
                         }
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "host: submit failed");
-                        if let Some(cv) = copy_val {
-                            self.wait_copy_fence(cv);
+                        if pre == PreBatch::Merge {
+                            self.destroy_cmds(&staged);
                         }
-                        if let Some(c) = flight.copy_cmd.take() {
-                            self.backend.destroy_cmd_list(c);
-                        }
-                        if let Some(s) = flight.side_cmd.take() {
-                            self.backend.destroy_cmd_list(s);
-                        }
-                        if let Some(b) = flight.behind_cmd.take() {
-                            self.backend.destroy_cmd_list(b);
-                        }
+                        self.finish_inline(flight, lists, this_submission, copy_val, false);
                         None
                     }
                 }
@@ -570,9 +541,18 @@ impl Host {
                     self.in_flight_notify.notify_one();
                 }
                 start_reaper();
+                debug_assert!(STAGED_GFX.is_empty());
+                if let Some(v) = settle_after {
+                    let wt = Instant::now();
+                    if !self.wait_reaped(v) {
+                        tracing::error!(fence = v, "host: wait_reaped failed");
+                    }
+                    PROF_WAIT_SYNC_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 drop(exec_guard);
             }
             None => {
+                debug_assert!(STAGED_GFX.is_empty());
                 drop(exec_guard);
                 if let ExecBatch::Detached(d, o) = batch {
                     crate::list::recycle(d, &o);

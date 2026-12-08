@@ -29,6 +29,7 @@ impl Host {
         enum CardUploadTarget {
             Ring(BufferId, *mut u8, RingReserve),
             Temp(OwnedBuffer, *mut u8),
+            Direct(Vec<(usize, BufferId)>),
         }
 
         let mut card_mapped_plan: Option<(
@@ -40,9 +41,9 @@ impl Host {
 
         if let Some((seq, dirty)) = card_dirty_batch {
             let mut total = 0u64;
-            let mut entries = Vec::with_capacity(dirty.len());
+            let mut picks: Vec<(usize, BufferId)> = Vec::with_capacity(dirty.len());
             let mut all_mapped = true;
-            for (shadow, ranges) in &dirty {
+            for (idx, (shadow, ranges)) in dirty.iter().enumerate() {
                 let Some((&staging, _, _)) = shadow.card_sides() else {
                     continue;
                 };
@@ -54,11 +55,10 @@ impl Host {
                 }
                 if shadow_bytes > 0 {
                     total = total.saturating_add(shadow_bytes);
-                    let src_ptr = self.backend.buffer_mapped_ptr(staging);
-                    if src_ptr.is_none() {
+                    if self.backend.buffer_mapped_ptr(staging).is_none() {
                         all_mapped = false;
                     }
-                    entries.push((shadow, staging, src_ptr, ranges.as_slice()));
+                    picks.push((idx, staging));
                 }
             }
             if total == 0 {
@@ -82,10 +82,10 @@ impl Host {
                     }
                     card_mapped_plan = Some((seq, dirty, ptrs, target));
                 } else {
-                    self.card_sync_unmapped(seq, &entries);
+                    card_mapped_plan = Some((seq, dirty, Vec::new(), CardUploadTarget::Direct(picks)));
                 }
             } else {
-                self.card_sync_unmapped(seq, &entries);
+                card_mapped_plan = Some((seq, dirty, Vec::new(), CardUploadTarget::Direct(picks)));
             }
         }
 
@@ -164,7 +164,8 @@ impl Host {
         }
 
         if has_buf_copies {
-            let read = if slab_copies.is_empty() { 0 } else { BarrierAccess::COPY_SOURCE.0 };
+            let direct = matches!(&card_mapped_plan, Some((_, _, _, CardUploadTarget::Direct(_))));
+            let read = if slab_copies.is_empty() && !direct { 0 } else { BarrierAccess::COPY_SOURCE.0 };
             let before = GlobalBarrier {
                 sync: [BarrierSync::ALL.0, BarrierSync::COPY.0],
                 access: [BarrierAccess::COMMON.0, BarrierAccess::COPY_DEST.0 | read],
@@ -179,52 +180,62 @@ impl Host {
             }
 
             if let Some((seq, dirty, ptrs, target)) = card_mapped_plan {
-                let (up_id, up_ptr, base_off, reserve_opt, temp_opt) = match target {
-                    CardUploadTarget::Ring(id, ptr, res) => (id, ptr, res.offset, Some(res), None),
-                    CardUploadTarget::Temp(buf, ptr) => (buf.id(), ptr, 0, None, Some(buf)),
+                let staged = match target {
+                    CardUploadTarget::Ring(id, ptr, res) => Ok((id, ptr, res.offset, Some(res), None)),
+                    CardUploadTarget::Temp(buf, ptr) => Ok((buf.id(), ptr, 0, None, Some(buf))),
+                    CardUploadTarget::Direct(picks) => Err(picks),
                 };
-                let mut off = 0u64;
-                let mut sync_cnt = 0u64;
-                let mut batcher = CopyRegionBatcher::new();
-                let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
-                    self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
-                };
-                for (idx, src_ptr) in ptrs {
-                    let (shadow, ranges) = &dirty[idx];
-                    for &(a, b) in ranges {
-                        if b > a {
-                            let bytes = b - a;
-                            let len = bytes as u64;
-                            // SAFETY: staging covers [a, b) and upload slice is mapped for all dirty bytes.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    src_ptr.add(a),
-                                    up_ptr.add((base_off + off) as usize),
-                                    bytes,
-                                );
-                            }
-                            batcher.push(
-                                shadow.buffer,
-                                up_id,
-                                CopyBufferRegion { dst_offset: a as u64, src_offset: base_off + off, size: len },
-                                &mut emit,
-                            );
-                            COPY_BYTES.fetch_add(len, Ordering::Relaxed);
-                            crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
-                            off += len;
-                            sync_cnt += 1;
-                        }
+                match staged {
+                    Err(picks) => {
+                        batch.card_sync_stats = self.record_card_direct(cmd, &dirty, &picks);
+                        batch.card_seq = Some(seq);
+                        batch.held.push(Box::new(dirty));
                     }
-                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                    Ok((up_id, up_ptr, base_off, reserve_opt, temp_opt)) => {
+                        let mut off = 0u64;
+                        let mut sync_cnt = 0u64;
+                        let mut batcher = CopyRegionBatcher::new();
+                        let mut emit = |dst, src, regions: &[CopyBufferRegion]| {
+                            self.backend.cmd_copy_buffer_regions(cmd, dst, src, regions);
+                        };
+                        for (idx, src_ptr) in ptrs {
+                            let (shadow, ranges) = &dirty[idx];
+                            for &(a, b) in ranges {
+                                if b > a {
+                                    let bytes = b - a;
+                                    let len = bytes as u64;
+                                    // SAFETY: staging covers [a, b) and upload slice is mapped for all dirty bytes.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            src_ptr.add(a),
+                                            up_ptr.add((base_off + off) as usize),
+                                            bytes,
+                                        );
+                                    }
+                                    batcher.push(
+                                        shadow.buffer,
+                                        up_id,
+                                        CopyBufferRegion { dst_offset: a as u64, src_offset: base_off + off, size: len },
+                                        &mut emit,
+                                    );
+                                    COPY_BYTES.fetch_add(len, Ordering::Relaxed);
+                                    crate::shadow::CARD_STATS[0].fetch_add(len, Ordering::Relaxed);
+                                    off += len;
+                                    sync_cnt += 1;
+                                }
+                            }
+                            crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        }
+                        batcher.flush(&mut emit);
+                        batch.card_seq = Some(seq);
+                        batch.card_ring_reserve = reserve_opt;
+                        batch.card_sync_stats = (sync_cnt, off);
+                        if let Some(temp_buf) = temp_opt {
+                            batch.held.push(Box::new(temp_buf));
+                        }
+                        batch.held.push(Box::new(dirty));
+                    }
                 }
-                batcher.flush(&mut emit);
-                batch.card_seq = Some(seq);
-                batch.card_ring_reserve = reserve_opt;
-                batch.card_sync_stats = (sync_cnt, off);
-                if let Some(temp_buf) = temp_opt {
-                    batch.held.push(Box::new(temp_buf));
-                }
-                batch.held.push(Box::new(dirty));
             }
 
             if !slab_copies.is_empty() {
