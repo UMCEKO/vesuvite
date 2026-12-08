@@ -256,7 +256,7 @@ impl Host {
         self.backend.cmd_barrier(cmd, &[], &[to_final], &[]);
         let _ = self.backend.close_cmd_list(cmd);
         let capture_this_frame = want_capture || sync_submit_on() || crate::capture::is_dumping_now();
-        let submitted_val = match self.submit_graphics_raw(QueueKind::Graphics, &[cmd], false, false) {
+        let submitted_val = match self.submit_graphics_tagged(QueueKind::Graphics, &[cmd], false, false, SubmitSource::Present) {
             Ok(v) => {
                 let mut pool = self.present_pool.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = pool.slots.get_mut(slot_idx) {
@@ -313,7 +313,7 @@ impl Host {
                 };
                 self.backend.cmd_barrier(pcmd, &[], &[to_present], &[]);
                 let _ = self.backend.close_cmd_list(pcmd);
-                if let Ok(v) = self.submit_graphics_raw(QueueKind::Graphics, &[pcmd], false, false) {
+                if let Ok(v) = self.submit_graphics_tagged(QueueKind::Graphics, &[pcmd], false, false, SubmitSource::Present) {
                     let wt = Instant::now();
                     self.wait_fence_raw(v);
                     PROF_PRESENT_WAIT_NS.fetch_add(wt.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -397,8 +397,12 @@ impl Host {
                 let desc_flip_waits = dfw.saturating_sub(PREV_DESC_STATS[2].swap(dfw, Ordering::Relaxed));
                 let desc_flip_skips = dfs.saturating_sub(PREV_DESC_STATS[3].swap(dfs, Ordering::Relaxed));
                 let (race_copies, race_bytes) = crate::shadow::Shadow::race_stats();
+                let t = SUBMIT_TALLY.take();
+                let per_frame = |s: SubmitSource| t[s as usize] as f64 / n;
+                let (sub_main, sub_copy, sub_pre, sub_present) = (per_frame(SubmitSource::Main), per_frame(SubmitSource::Copy), per_frame(SubmitSource::Staged), per_frame(SubmitSource::Present));
+                let (sub_wait, sub_bridge, sub_sparse, sub_other) = (per_frame(SubmitSource::Wait), per_frame(SubmitSource::Bridge), per_frame(SubmitSource::Sparse), per_frame(SubmitSource::Other));
                 tracing::info!(
-                    "fps_telemetry: frame={frame} fps={fps:.1} frame_ms={frame_ms:.2} rss_mb={rss_mb:.0} in_flight={in_flight} exec_calls={exec_calls:.1} prep_ms={prep_ms:.2} submit_ms={submit_ms:.2} sync_ms={sync_ms:.2} hazard_ms={hazard_ms:.2} late_met_ms={late_met_ms:.2} reset_ms={reset_ms:.2} idle_ms={idle_ms:.2} present_wait_ms={present_wait_ms:.2} reap_ms={reap_ms:.2} sync_cnts=[b={b},m={m},c={c},o={o},idle={idle_c},haz={haz_c},lsig={lsig_c}] desc_writes={desc_writes} desc_replayed={desc_replayed} desc_flip_waits={desc_flip_waits} desc_flip_skips={desc_flip_skips} race_copies={race_copies} race_bytes={race_bytes}"
+                    "fps_telemetry: frame={frame} fps={fps:.1} frame_ms={frame_ms:.2} rss_mb={rss_mb:.0} in_flight={in_flight} exec_calls={exec_calls:.1} prep_ms={prep_ms:.2} submit_ms={submit_ms:.2} sync_ms={sync_ms:.2} hazard_ms={hazard_ms:.2} late_met_ms={late_met_ms:.2} reset_ms={reset_ms:.2} idle_ms={idle_ms:.2} present_wait_ms={present_wait_ms:.2} reap_ms={reap_ms:.2} sync_cnts=[b={b},m={m},c={c},o={o},idle={idle_c},haz={haz_c},lsig={lsig_c}] desc_writes={desc_writes} desc_replayed={desc_replayed} desc_flip_waits={desc_flip_waits} desc_flip_skips={desc_flip_skips} race_copies={race_copies} race_bytes={race_bytes} submits=[main={sub_main:.1},copy={sub_copy:.1},pre={sub_pre:.1},present={sub_present:.1},wait={sub_wait:.1},bridge={sub_bridge:.1},sparse={sub_sparse:.1},other={sub_other:.1}]"
                 );
                 if vk_stats_on() {
                     let mb_per_frame = |bytes: u64| (bytes as f64) / (1024.0 * 1024.0) / n;

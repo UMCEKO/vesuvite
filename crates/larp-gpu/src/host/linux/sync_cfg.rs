@@ -15,6 +15,30 @@ impl SyncConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettleMode {
+    Async,
+    Reaped,
+    Inline,
+    PerList,
+}
+
+pub(super) fn needs_readback_settle(cfg: SyncConfig, has_backs: bool, has_mapped: bool) -> bool {
+    (cfg.settles_backs() && has_backs) || (cfg.sync_mapped && has_mapped)
+}
+
+pub(super) fn plan_settle(per_list: bool, sync_submit: bool, has_dump: bool, readback: bool) -> SettleMode {
+    if per_list {
+        SettleMode::PerList
+    } else if sync_submit || has_dump {
+        SettleMode::Inline
+    } else if readback {
+        SettleMode::Reaped
+    } else {
+        SettleMode::Async
+    }
+}
+
 pub(super) fn resolve_sync_config(
     frame_latency_env: Option<&str>,
     sync_mode_env: Option<&str>,

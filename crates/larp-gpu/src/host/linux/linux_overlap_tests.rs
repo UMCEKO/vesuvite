@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use super::{
-    CopyRegionBatcher, CopySyncInput, CopySyncPlan, GfxSubmitInput, GfxSubmitPlan, HostList, SyncConfig,
-    UploadRingState, can_sweep_retired, intern_pipeline_name, plan_copy_sync, plan_gfx_submit,
-    resolve_sync_config, retire_present_lag, sparse_needs_copy_bridge,
+    CopyRegionBatcher, CopySyncInput, CopySyncPlan, GfxSubmitInput, GfxSubmitPlan, HostList, PreBatch,
+    SettleMode, StagedGfx, SubmitSource, SubmitTally, SyncConfig, UploadRingState, can_sweep_retired,
+    compose_gfx_batch, intern_pipeline_name, needs_readback_settle, plan_copy_sync, plan_gfx_submit,
+    plan_pre_batch, plan_settle, resolve_sync_config, retire_present_lag, sparse_needs_copy_bridge,
 };
-use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion, QueueKind};
+use larp_gpu_abi::{BufferId, CmdListHandle, CopyBufferRegion, DEFAULT_FRAME_LATENCY, QueueKind};
 
 #[test]
 fn frame_latency_defaults_and_slot_clamping() {
@@ -440,6 +441,144 @@ fn sparse_needs_copy_bridge_triggers_only_for_unwaited_copy_work() {
     assert!(!sparse_needs_copy_bridge(3, 4));
     assert!(sparse_needs_copy_bridge(1, 0));
     assert!(sparse_needs_copy_bridge(5, 4));
+}
+
+fn cmd(n: u32) -> CmdListHandle {
+    CmdListHandle::from_parts(n, 1)
+}
+
+#[test]
+fn plan_pre_batch_merges_only_without_copy_wait() {
+    assert_eq!(plan_pre_batch(0, false, false), PreBatch::Empty);
+    assert_eq!(plan_pre_batch(0, true, false), PreBatch::Empty);
+    assert_eq!(plan_pre_batch(0, false, true), PreBatch::Empty);
+    assert_eq!(plan_pre_batch(2, false, false), PreBatch::Merge);
+    assert_eq!(plan_pre_batch(2, true, false), PreBatch::Separate);
+    assert_eq!(plan_pre_batch(2, false, true), PreBatch::Separate);
+    assert_eq!(plan_pre_batch(2, true, true), PreBatch::Separate);
+}
+
+#[test]
+fn compose_gfx_batch_orders_staged_side_lists_behind() {
+    let (pre0, pre1, side, list0, list1, behind) = (cmd(10), cmd(11), cmd(12), cmd(13), cmd(14), cmd(15));
+    assert_eq!(
+        compose_gfx_batch(&[pre0, pre1], Some(side), [list0, list1], Some(behind)),
+        vec![pre0, pre1, side, list0, list1, behind]
+    );
+    assert_eq!(compose_gfx_batch(&[], Some(side), [list0, list1], Some(behind)), vec![side, list0, list1, behind]);
+    assert_eq!(compose_gfx_batch(&[pre0, pre1], None, [list0, list1], Some(behind)), vec![pre0, pre1, list0, list1, behind]);
+    assert_eq!(compose_gfx_batch(&[pre0, pre1], Some(side), [list0, list1], None), vec![pre0, pre1, side, list0, list1]);
+    assert_eq!(compose_gfx_batch(&[pre0, pre1], Some(side), [], Some(behind)), vec![pre0, pre1, side, behind]);
+    assert_eq!(compose_gfx_batch(&[], None, [], None), Vec::<CmdListHandle>::new());
+}
+
+#[test]
+fn merged_staged_work_becomes_tracked_and_copy_waits_it() {
+    let merged = plan_gfx_submit(GfxSubmitInput { pending_copy: 3, waited_copy: 3, ..gfx_input(true, true) });
+    assert_eq!(merged.wait_copy_value, None);
+    assert_eq!(merged.new_waited_copy, None);
+    assert_eq!(merged.new_gfx_submitted, Some(merged.next));
+    let copy = plan_copy_sync(CopySyncInput {
+        phase_count: 1,
+        sparse_sent: 0,
+        sparse_waited: 0,
+        prior_gfx_value: merged.next,
+        has_unwaited_copy: false,
+    });
+    assert_eq!(copy.wait_prior_gfx, Some(merged.next));
+}
+
+#[test]
+fn separate_staged_submit_leaves_copy_wait_to_main() {
+    let staged = plan_gfx_submit(GfxSubmitInput { pending_copy: 5, waited_copy: 2, ..gfx_input(false, false) });
+    assert_eq!(staged.wait_copy_value, None);
+    assert_eq!(staged.new_waited_copy, None);
+    assert_eq!(staged.new_gfx_submitted, None);
+    let main = plan_gfx_submit(GfxSubmitInput { cur: staged.next, pending_copy: 5, waited_copy: 2, ..gfx_input(true, true) });
+    assert_eq!(main.wait_copy_value, Some(5));
+    assert_eq!(main.new_waited_copy, Some(5));
+    assert_eq!(main.new_gfx_submitted, Some(main.next));
+}
+
+#[test]
+fn plan_settle_matrix() {
+    for sync_submit in [false, true] {
+        for has_dump in [false, true] {
+            for readback in [false, true] {
+                assert_eq!(plan_settle(true, sync_submit, has_dump, readback), SettleMode::PerList);
+            }
+        }
+    }
+    for readback in [false, true] {
+        assert_eq!(plan_settle(false, true, false, readback), SettleMode::Inline);
+        assert_eq!(plan_settle(false, false, true, readback), SettleMode::Inline);
+        assert_eq!(plan_settle(false, true, true, readback), SettleMode::Inline);
+    }
+    assert_eq!(plan_settle(false, false, false, true), SettleMode::Reaped);
+    assert_eq!(plan_settle(false, false, false, false), SettleMode::Async);
+}
+
+#[test]
+fn readback_settle_never_async_for_any_latency_or_mode() {
+    assert_eq!(DEFAULT_FRAME_LATENCY, 0);
+    assert!(resolve_sync_config(Some("1"), None, 3, false, false).settles_backs());
+    assert!(resolve_sync_config(Some("2"), None, 3, false, false).settles_backs());
+    let mut settled_cases = 0usize;
+    for lat in [None, Some("0"), Some("1"), Some("2")] {
+        for mode in [None, Some("ring"), Some("backs"), Some("both"), Some("mapped"), Some("nolatesig")] {
+            for slots in [1u32, 3] {
+                let cfg = resolve_sync_config(lat, mode, slots, false, false);
+                if cfg.settles_backs() {
+                    settled_cases += 1;
+                    let readback = needs_readback_settle(cfg, true, false);
+                    assert!(readback, "lat={lat:?} mode={mode:?} slots={slots}");
+                    assert_eq!(plan_settle(false, false, false, readback), SettleMode::Reaped, "lat={lat:?} mode={mode:?} slots={slots}");
+                }
+            }
+        }
+    }
+    assert!(settled_cases > 0);
+    let idle = resolve_sync_config(None, None, 3, false, false);
+    assert_eq!(plan_settle(false, false, false, needs_readback_settle(idle, false, false)), SettleMode::Async);
+}
+
+#[test]
+fn staged_gfx_is_fifo_and_take_empties() {
+    let staged = StagedGfx::new();
+    assert!(staged.is_empty());
+    let (a, b, c) = (cmd(21), cmd(22), cmd(23));
+    staged.push(a);
+    staged.push(b);
+    staged.push(c);
+    assert!(!staged.is_empty());
+    assert_eq!(staged.take(), vec![a, b, c]);
+    assert!(staged.is_empty());
+    assert!(staged.take().is_empty());
+}
+
+#[test]
+fn submit_tally_counts_per_source_and_take_resets() {
+    let tally = SubmitTally::new();
+    let sources = [
+        (SubmitSource::Main, 1u64),
+        (SubmitSource::Copy, 2),
+        (SubmitSource::Staged, 3),
+        (SubmitSource::Present, 4),
+        (SubmitSource::Wait, 5),
+        (SubmitSource::Bridge, 6),
+        (SubmitSource::Sparse, 7),
+        (SubmitSource::Other, 8),
+    ];
+    for (source, count) in sources {
+        for _ in 0..count {
+            tally.note(source);
+        }
+    }
+    let taken = tally.take();
+    for (source, count) in sources {
+        assert_eq!(taken[source as usize], count, "{source:?}");
+    }
+    assert_eq!(tally.take(), [0; SubmitSource::N]);
 }
 
 mod refresh_batch {
