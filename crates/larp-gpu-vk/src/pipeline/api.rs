@@ -211,11 +211,7 @@ impl PipelineManager {
                 + self.pre_rast_libs.len()
                 + self.frag_libs.len()
                 + self.frag_out_libs.len();
-            tracing::info!(
-                evicted = 0,
-                remaining,
-                "trimmed unpinned Vulkan GPL libraries (disabled by LARP_VK_TRIM_LIBS=0)"
-            );
+            tracing::debug!(evicted = 0, remaining, "Vulkan GPL library trim disabled by LARP_VK_TRIM_LIBS=0");
             return (0, remaining);
         }
         let (vi_evicted, vi_remaining) = self.vi_libs.retain_shared_or_pinned();
@@ -224,18 +220,19 @@ impl PipelineManager {
         let (frag_out_evicted, frag_out_remaining) = self.frag_out_libs.retain_shared_or_pinned();
         let evicted = vi_evicted + pre_rast_evicted + frag_evicted + frag_out_evicted;
         let remaining = vi_remaining + pre_rast_remaining + frag_remaining + frag_out_remaining;
-        if evicted > 0 {
-            trim_glibc_heap();
+        if after_trim(evicted, trim_glibc_heap) {
+            tracing::info!(
+                evicted,
+                remaining,
+                vi_remaining,
+                pre_rast_remaining,
+                frag_remaining,
+                frag_out_remaining,
+                "trimmed unpinned Vulkan GPL libraries"
+            );
+        } else {
+            tracing::debug!(remaining, "no unpinned Vulkan GPL libraries to trim");
         }
-        tracing::info!(
-            evicted,
-            remaining,
-            vi_remaining,
-            pre_rast_remaining,
-            frag_remaining,
-            frag_out_remaining,
-            "trimmed unpinned Vulkan GPL libraries"
-        );
         (evicted, remaining)
     }
 
@@ -559,6 +556,15 @@ impl PipelineManager {
     }
 }
 
+/// Runs `trim_heap` only after an eviction; returns whether the trim is worth an info line.
+fn after_trim(evicted: usize, trim_heap: impl FnOnce()) -> bool {
+    if evicted == 0 {
+        return false;
+    }
+    trim_heap();
+    true
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn trim_glibc_heap() {
     unsafe {
@@ -568,3 +574,23 @@ fn trim_glibc_heap() {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_glibc_heap() {}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::after_trim;
+    use std::cell::Cell;
+
+    #[test]
+    fn no_eviction_skips_the_heap_trim_and_the_info_line() {
+        let trims = Cell::new(0);
+        assert!(!after_trim(0, || trims.set(trims.get() + 1)));
+        assert_eq!(trims.get(), 0);
+    }
+
+    #[test]
+    fn an_eviction_trims_the_heap_once_and_logs() {
+        let trims = Cell::new(0);
+        assert!(after_trim(3, || trims.set(trims.get() + 1)));
+        assert_eq!(trims.get(), 1);
+    }
+}

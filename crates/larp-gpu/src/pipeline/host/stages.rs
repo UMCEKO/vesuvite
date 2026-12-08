@@ -711,6 +711,96 @@ pub(super) fn record_warmed_stages(pre_rast: Option<WarmPreRastKey>, frag: WarmF
     }
 }
 
+#[cfg(target_os = "linux")]
+type WarmedSets = (
+    Option<&'static std::sync::RwLock<std::collections::HashSet<WarmPreRastKey>>>,
+    Option<&'static std::sync::RwLock<std::collections::HashSet<WarmFragKey>>>,
+);
+
+#[cfg(target_os = "linux")]
+fn clear_sets(sets: WarmedSets) {
+    if let Some(set) = sets.0 {
+        *set.write().unwrap_or_else(|e| e.into_inner()) = std::collections::HashSet::new();
+    }
+    if let Some(set) = sets.1 {
+        *set.write().unwrap_or_else(|e| e.into_inner()) = std::collections::HashSet::new();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn forget_after_trim(evicted: usize, clear: impl FnOnce()) {
+    if evicted > 0 {
+        clear();
+    }
+}
+
+/// Forgets every warmed stage key and frees the sets' tables, never allocating a set that was not started.
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_warmed_stages() {
+    clear_sets((WARMED_PRE_RAST.get(), WARMED_FRAG.get()));
+}
+
+/// The warmed keys name libraries a trim that evicted some may have dropped.
+#[cfg(target_os = "linux")]
+pub(crate) fn forget_warmed_after_trim(evicted: usize) {
+    forget_after_trim(evicted, clear_warmed_stages);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod warmed_clear_tests {
+    use super::{WarmFragKey, WarmPreRastKey, clear_sets, forget_after_trim};
+    use std::collections::HashSet;
+    use std::sync::RwLock;
+
+    fn leaked_sets() -> (&'static RwLock<HashSet<WarmPreRastKey>>, &'static RwLock<HashSet<WarmFragKey>>) {
+        let pre = WarmPreRastKey {
+            stage0_hash: "clear_vs".to_owned(),
+            is_mesh: false,
+            is_rect_topo: false,
+            rect_ps_hash: None,
+            rect_quad: false,
+            fill_mode: 3,
+            depth_clip_enable: true,
+        };
+        let frag = WarmFragKey {
+            ps_hash: Some("clear_ps".to_owned()),
+            producer: Some("clear_vs".to_owned()),
+            ps_from_stage0: false,
+            quad: false,
+            dsv_format_raw: 0,
+            sample_count: 1,
+            sample_mask: u32::MAX,
+            alpha_to_coverage: false,
+        };
+        (
+            Box::leak(Box::new(RwLock::new(HashSet::from([pre])))),
+            Box::leak(Box::new(RwLock::new(HashSet::from([frag])))),
+        )
+    }
+
+    fn lens(pre: &RwLock<HashSet<WarmPreRastKey>>, frag: &RwLock<HashSet<WarmFragKey>>) -> (usize, usize) {
+        (pre.read().unwrap().len(), frag.read().unwrap().len())
+    }
+
+    #[test]
+    fn an_eviction_clears_both_sets_and_none_keeps_them() {
+        let (pre, frag) = leaked_sets();
+        forget_after_trim(0, || clear_sets((Some(pre), Some(frag))));
+        assert_eq!(lens(pre, frag), (1, 1));
+        forget_after_trim(2, || clear_sets((Some(pre), Some(frag))));
+        assert_eq!(lens(pre, frag), (0, 0));
+    }
+
+    #[test]
+    fn clearing_skips_sets_that_were_never_started() {
+        let (pre, frag) = leaked_sets();
+        clear_sets((None, Some(frag)));
+        assert_eq!(lens(pre, frag), (1, 0));
+        clear_sets((Some(pre), None));
+        assert_eq!(lens(pre, frag), (0, 0));
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod lib_fp_tests {
     use std::borrow::Cow;

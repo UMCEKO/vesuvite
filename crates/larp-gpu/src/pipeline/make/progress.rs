@@ -161,14 +161,114 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 pub(super) static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// One left the queue made.
+/// One left the queue made, on a title thread ([`make_here`]).
 pub(super) fn finished() {
-    FINISHED.fetch_add(1, Ordering::Relaxed);
+    finished_inner(false);
+}
+
+/// One left the queue made, on a pipeline worker.
+pub(super) fn finished_from_worker() {
+    finished_inner(true);
+}
+
+fn finished_inner(from_worker: bool) {
+    let finished = FINISHED.fetch_add(1, Ordering::Relaxed) + 1;
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         #[cfg(target_os = "linux")]
         super::release_prewarm_code();
         say_drained();
+        #[cfg(target_os = "linux")]
+        TRIM.on_drained(from_worker, finished, mono_ms(), trim_libraries_now);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (from_worker, finished);
+}
+
+/// Pipelines that must finish after a trim before the next one.
+#[cfg(target_os = "linux")]
+pub(super) const TRIM_MIN_FINISHED: u64 = 64;
+
+/// The least time between two trims of the GPL stage libraries.
+#[cfg(target_os = "linux")]
+pub(super) const TRIM_COOLDOWN_MS: u64 = 30_000;
+
+/// Whether a drained queue is worth a trim: a real batch finished since the last one (`last_ms` 0: none yet) and its cooldown over.
+#[cfg(target_os = "linux")]
+pub(super) fn should_trim_libraries(finished_since: u64, now_ms: u64, last_ms: u64) -> bool {
+    finished_since >= TRIM_MIN_FINISHED && (last_ms == 0 || now_ms.saturating_sub(last_ms) >= TRIM_COOLDOWN_MS)
+}
+
+/// Milliseconds on the process's monotonic clock, never 0.
+#[cfg(target_os = "linux")]
+pub(super) fn mono_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// When the GPL stage libraries are trimmed: on a worker as the queue drains, and for a title thread's drain on the progress thread ([`TrimGate::run_pending`]).
+#[cfg(target_os = "linux")]
+pub(super) struct TrimGate {
+    finished_at_trim: AtomicU64,
+    last_ms: AtomicU64,
+    pending: AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) static TRIM: TrimGate = TrimGate::new();
+
+#[cfg(target_os = "linux")]
+impl TrimGate {
+    pub(super) const fn new() -> Self {
+        Self { finished_at_trim: AtomicU64::new(0), last_ms: AtomicU64::new(0), pending: AtomicBool::new(false) }
+    }
+
+    /// The queue drained: a worker trims when due; a title thread or cooldown defers to the progress thread.
+    pub(super) fn on_drained(&self, from_worker: bool, finished: u64, now_ms: u64, trim: impl FnOnce()) {
+        let since = finished.saturating_sub(self.finished_at_trim.load(Ordering::Relaxed));
+        if since < TRIM_MIN_FINISHED {
+            return;
+        }
+        let seen = self.last_ms.load(Ordering::Relaxed);
+        if !from_worker || !should_trim_libraries(since, now_ms, seen) {
+            self.pending.store(true, Ordering::Release);
+            return;
+        }
+        if self.last_ms.compare_exchange(seen, now_ms, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            self.finished_at_trim.store(finished, Ordering::Relaxed);
+            self.pending.store(false, Ordering::Release);
+            trim();
+        }
+    }
+
+    /// Runs a trim left pending by a title thread or cooldown, on the calling (progress) thread.
+    pub(super) fn run_pending(&self, finished: u64, now_ms: u64, trim: impl FnOnce()) {
+        if !self.pending.load(Ordering::Acquire) {
+            return;
+        }
+        let since = finished.saturating_sub(self.finished_at_trim.load(Ordering::Relaxed));
+        if since < TRIM_MIN_FINISHED {
+            self.pending.store(false, Ordering::Release);
+            return;
+        }
+        let seen = self.last_ms.load(Ordering::Relaxed);
+        if !should_trim_libraries(since, now_ms, seen) {
+            return;
+        }
+        if self.pending.swap(false, Ordering::AcqRel)
+            && self.last_ms.compare_exchange(seen, now_ms, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        {
+            self.finished_at_trim.store(finished, Ordering::Relaxed);
+            trim();
+        }
+    }
+}
+
+/// Trims the unpinned GPL stage libraries and forgets the warmed stage keys they backed.
+#[cfg(target_os = "linux")]
+pub(super) fn trim_libraries_now() {
+    let (evicted, remaining) = super::super::host::HostPipeline::trim_pipeline_libraries();
+    super::super::host::forget_warmed_after_trim(evicted);
+    tracing::debug!(evicted, remaining, "pipelines: trimmed unpinned GPL stage libraries");
 }
 
 /// Starts the thread that shows the queue's progress across the top of
@@ -191,6 +291,10 @@ pub(super) fn progress() {
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            #[cfg(target_os = "linux")]
+            if WAITING.load(Ordering::Relaxed) == 0 {
+                TRIM.run_pending(FINISHED.load(Ordering::Relaxed), mono_ms(), trim_libraries_now);
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -314,3 +418,77 @@ pub(super) fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 pub(super) static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(all(test, target_os = "linux"))]
+mod trim_tests {
+    use super::{TRIM_COOLDOWN_MS, TRIM_MIN_FINISHED, TrimGate, should_trim_libraries};
+    use std::cell::Cell;
+
+    fn drained(gate: &TrimGate, from_worker: bool, finished: u64, now_ms: u64) -> u32 {
+        let runs = Cell::new(0);
+        gate.on_drained(from_worker, finished, now_ms, || runs.set(runs.get() + 1));
+        runs.get()
+    }
+
+    #[test]
+    fn the_gate_rejects_trickles_and_enforces_the_cooldown() {
+        assert!(!should_trim_libraries(TRIM_MIN_FINISHED - 1, 1, 0));
+        assert!(should_trim_libraries(TRIM_MIN_FINISHED, 1, 0));
+        let last = 1_000;
+        assert!(!should_trim_libraries(TRIM_MIN_FINISHED, last + TRIM_COOLDOWN_MS - 1, last));
+        assert!(should_trim_libraries(TRIM_MIN_FINISHED, last + TRIM_COOLDOWN_MS, last));
+        assert!(!should_trim_libraries(TRIM_MIN_FINISHED - 1, last + TRIM_COOLDOWN_MS, last));
+    }
+
+    #[test]
+    fn a_worker_trims_a_real_batch_once_per_cooldown() {
+        let gate = TrimGate::new();
+        assert_eq!(drained(&gate, true, 10, 5), 0);
+        assert_eq!(drained(&gate, true, 70, 5), 1);
+        assert_eq!(drained(&gate, true, 200, 6), 0);
+        assert_eq!(drained(&gate, true, 70 + TRIM_MIN_FINISHED - 1, 5 + TRIM_COOLDOWN_MS), 0);
+        assert_eq!(drained(&gate, true, 70 + TRIM_MIN_FINISHED, 5 + TRIM_COOLDOWN_MS), 1);
+    }
+
+    #[test]
+    fn a_title_thread_never_trims_and_leaves_it_pending() {
+        let gate = TrimGate::new();
+        assert_eq!(drained(&gate, false, 500, 5), 0);
+        let runs = Cell::new(0);
+        gate.run_pending(500, 6, || runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 1);
+        gate.run_pending(900, 7, || runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn a_title_thread_below_the_gate_marks_nothing() {
+        let gate = TrimGate::new();
+        assert_eq!(drained(&gate, false, 3, 5), 0);
+        let runs = Cell::new(0);
+        gate.run_pending(500, 6, || runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 0);
+    }
+
+    #[test]
+    fn a_pending_trim_is_dropped_when_a_worker_trimmed_meanwhile() {
+        let gate = TrimGate::new();
+        assert_eq!(drained(&gate, false, 500, 5), 0);
+        assert_eq!(drained(&gate, true, 510, 6), 1);
+        let runs = Cell::new(0);
+        gate.run_pending(520, 7, || runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 0);
+    }
+
+    #[test]
+    fn a_drain_inside_cooldown_defers_until_cooldown_expires() {
+        let gate = TrimGate::new();
+        assert_eq!(drained(&gate, true, 70, 5), 1);
+        assert_eq!(drained(&gate, true, 200, 10), 0);
+        let runs = Cell::new(0);
+        gate.run_pending(200, 5 + TRIM_COOLDOWN_MS - 1, || runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 0);
+        gate.run_pending(200, 5 + TRIM_COOLDOWN_MS, || runs.set(runs.get() + 1));
+        assert_eq!(runs.get(), 1);
+    }
+}

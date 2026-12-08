@@ -204,7 +204,7 @@ pub(super) fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished_from_worker();
                     }
                 });
             if let Err(e) = spawned {
@@ -312,13 +312,7 @@ pub(super) fn say_drained() {
     use super::super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         #[cfg(target_os = "linux")]
-        {
-            super::super::blobs::flush_now_async();
-            let (evicted, remaining) = super::super::host::HostPipeline::trim_pipeline_libraries();
-            if evicted > 0 {
-                tracing::info!(evicted, remaining, "pipelines: trimmed unpinned GPL stage libraries");
-            }
-        }
+        super::super::blobs::flush_now_async();
         let (from_blob, compiled) = super::super::blobs::in_play_counts();
         let kept = super::super::kept();
         tracing::debug!(
