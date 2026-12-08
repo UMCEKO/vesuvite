@@ -329,7 +329,7 @@ impl Host {
             let has_dump = crate::capture::dump_frame_active()
                 || crate::capture::is_dumping_now()
                 || (crate::capture::dump_frame().is_some() && lists.iter().any(|l| l.has_dump_or_probe()));
-            let sync_readback = (self.sync_config.sync_backs && has_backs)
+            let sync_readback = (self.sync_config.settles_backs() && has_backs)
                 || (self.sync_config.sync_mapped && has_mapped);
             let force_sync = sync_submit_on() || sync_each || has_dump || sync_readback;
             PROF_EXEC_PREP_NS.fetch_add(prep_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);

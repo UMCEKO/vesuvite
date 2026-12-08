@@ -82,6 +82,20 @@ fn frame_latency_comma_separated_modes_keep_flags_and_latency() {
 }
 
 #[test]
+fn readback_submits_settle_inline_whenever_frames_overlap() {
+    assert!(!resolve_sync_config(None, None, 3, false, false).settles_backs());
+    assert!(!resolve_sync_config(Some("0"), None, 3, false, false).settles_backs());
+    assert!(resolve_sync_config(Some("1"), None, 3, false, false).settles_backs());
+    assert!(resolve_sync_config(Some("2"), None, 3, false, false).settles_backs());
+    assert!(resolve_sync_config(None, Some("ring"), 3, false, false).settles_backs());
+    assert!(resolve_sync_config(None, Some("backs"), 3, false, false).settles_backs());
+    assert!(resolve_sync_config(None, Some("both"), 3, false, false).settles_backs());
+    assert!(!resolve_sync_config(None, Some("mapped"), 3, false, false).settles_backs());
+    assert!(!resolve_sync_config(Some("1"), None, 1, false, false).settles_backs());
+    assert!(!resolve_sync_config(Some("1"), None, 3, true, false).settles_backs());
+}
+
+#[test]
 fn frame_latency_precedence_legacy_aliases_and_orthogonal_flags() {
     assert_eq!(resolve_sync_config(None, Some("present0"), 3, false, false).frame_latency, 0);
     assert_eq!(resolve_sync_config(None, Some("present1"), 3, false, false).frame_latency, 1);
