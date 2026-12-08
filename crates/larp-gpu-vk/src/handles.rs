@@ -1,6 +1,9 @@
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+#[cfg(test)]
+mod bench;
+
 const BASE_SHIFT: usize = 6;
 const BASE_SIZE: usize = 1 << BASE_SHIFT;
 const NUM_BUCKETS: usize = 26;
@@ -218,8 +221,9 @@ impl<T> HandleTable<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     use super::{HandleTable, next_generation, slot_location};
@@ -453,5 +457,121 @@ mod tests {
         }
         assert_eq!(table.len(), 0);
         assert!(table.drain_all().is_empty());
+    }
+
+    #[test]
+    fn concurrent_stale_handles_never_observe_reused_slots() {
+        const THREADS: usize = 8;
+        const ITERS: usize = 20_000;
+        const SHARED: usize = 16;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Tagged {
+            id: u64,
+            check: u64,
+        }
+
+        impl Tagged {
+            fn new(id: u64) -> Self {
+                Self {
+                    id,
+                    check: !id.rotate_left(17),
+                }
+            }
+
+            fn is_valid(&self) -> bool {
+                self.check == !self.id.rotate_left(17)
+            }
+        }
+
+        let table = HandleTable::<Tagged>::new();
+        let shared: Vec<Mutex<Option<(TestHandle, u64)>>> =
+            (0..SHARED).map(|_| Mutex::new(None)).collect();
+        let next_id = AtomicU64::new(1);
+        let max_generation = AtomicU32::new(0);
+        let stale_checks = AtomicU64::new(0);
+
+        thread::scope(|s| {
+            for tid in 0..THREADS as u64 {
+                let (table, shared, next_id, max_generation, stale_checks) =
+                    (&table, &shared, &next_id, &max_generation, &stale_checks);
+                s.spawn(move || {
+                    let mut retired: VecDeque<(TestHandle, u64)> = VecDeque::new();
+                    let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (tid + 1);
+                    for _ in 0..ITERS {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let slot = &shared[rng as usize % SHARED];
+                        match (rng >> 32) % 4 {
+                            0 => {
+                                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                                let h = table.insert(make_handle, Tagged::new(id));
+                                max_generation.fetch_max(h.1, Ordering::Relaxed);
+                                let evicted = slot.lock().unwrap().replace((h, id));
+                                if let Some((old_h, old_id)) = evicted {
+                                    let removed = table.remove(old_h, handle_parts);
+                                    assert_eq!(removed, Some(Tagged::new(old_id)));
+                                    retired.push_back((old_h, old_id));
+                                }
+                            }
+                            1 => {
+                                let taken = slot.lock().unwrap().take();
+                                if let Some((h, id)) = taken {
+                                    let removed = table.remove(h, handle_parts);
+                                    assert_eq!(removed.map(|t| t.id), Some(id));
+                                    assert_eq!(table.remove(h, handle_parts), None);
+                                    retired.push_back((h, id));
+                                }
+                            }
+                            _ => {
+                                let published = *slot.lock().unwrap();
+                                if let Some((h, id)) = published {
+                                    if let Some(v) = table.get(h, handle_parts) {
+                                        assert!(v.is_valid());
+                                        assert_eq!(
+                                            v.id, id,
+                                            "live handle resolved to another value"
+                                        );
+                                    }
+                                    let seen = table.with(h, handle_parts, |v| {
+                                        assert!(v.is_valid());
+                                        v.id
+                                    });
+                                    assert!(seen.is_none_or(|seen| seen == id));
+                                }
+                            }
+                        }
+                        for &(old_h, old_id) in retired.iter().rev().take(4) {
+                            let stale = table.with(old_h, handle_parts, |v| v.id);
+                            assert_eq!(
+                                stale, None,
+                                "stale handle for id {old_id} resolved to {stale:?}"
+                            );
+                            assert!(table.get(old_h, handle_parts).is_none());
+                            stale_checks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if retired.len() > 64 {
+                            retired.pop_front();
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut live = 0;
+        for slot in &shared {
+            if let Some((h, id)) = slot.lock().unwrap().take() {
+                assert_eq!(table.remove(h, handle_parts).map(|t| t.id), Some(id));
+                live += 1;
+            }
+        }
+        assert!(live <= SHARED);
+        assert_eq!(table.len(), 0);
+        assert!(
+            max_generation.load(Ordering::Relaxed) > 2,
+            "slots were never reused"
+        );
+        assert!(stale_checks.load(Ordering::Relaxed) > 10_000);
     }
 }
